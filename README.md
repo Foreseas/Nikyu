@@ -22,47 +22,97 @@ Measured with exact `o200k_base` token counts on real tool outputs ([details](do
 - **Not lossless:** a summary can drop detail you later need (for example one passing test's name). Recovery is byte-exact and checked by SHA-256, but each `nikyu read` costs tokens.
 - **No API-bill claim:** counts cover tool-output text only, not provider framing, caching or output tokens.
 
-## Install prebuilt binary
+## Install
 
-No Rust needed. Each [release](https://github.com/Foreseas/Nikyu/releases) has one archive per platform and a `SHA256SUMS` file. Download with the GitHub CLI (`gh auth login` first):
+Nikyu is one binary named `nikyu`. Install it once, globally, and use it in any project; no clone is needed. Windows comes first, Linux and macOS follow.
 
-| Platform | Download |
-| --- | --- |
-| Windows x64 | `gh release download v0.1.1 --repo Foreseas/Nikyu --pattern '*x86_64-pc-windows-msvc.zip' --pattern SHA256SUMS` |
-| Linux x64 | `gh release download v0.1.1 --repo Foreseas/Nikyu --pattern '*x86_64-unknown-linux-gnu.tar.gz' --pattern SHA256SUMS` |
-| macOS arm64 | `gh release download v0.1.1 --repo Foreseas/Nikyu --pattern '*aarch64-apple-darwin.tar.gz' --pattern SHA256SUMS` |
-| macOS x64 | `gh release download v0.1.1 --repo Foreseas/Nikyu --pattern '*x86_64-apple-darwin.tar.gz' --pattern SHA256SUMS` |
+### Windows (PowerShell)
 
-Windows (PowerShell): check the hash, unpack, and put `nikyu.exe` on PATH for your user:
+**Prebuilt binary** (no Rust needed). The release is public, so no login or GitHub CLI is required. This downloads the archive, verifies its SHA-256 against `SHA256SUMS`, installs `nikyu.exe` into `%LOCALAPPDATA%\Programs\nikyu` and puts that folder on your user PATH:
 
 ```powershell
-$zip = Get-Item nikyu-*-x86_64-pc-windows-msvc.zip
-(Get-FileHash $zip).Hash.ToLower()            # must equal the line in SHA256SUMS
-Select-String -Path SHA256SUMS -Pattern $zip.Name
-Expand-Archive $zip -DestinationPath "$env:LOCALAPPDATA\Programs" -Force
-$dir = "$env:LOCALAPPDATA\Programs\$($zip.BaseName)"
-[Environment]::SetEnvironmentVariable('Path', "$dir;" + [Environment]::GetEnvironmentVariable('Path', 'User'), 'User')
-& "$dir
-ikyu.exe" --version                  # new terminals find plain nikyu
+$v    = (Invoke-RestMethod https://api.github.com/repos/Foreseas/Nikyu/releases/latest).tag_name.TrimStart('v')
+$name = "nikyu-$v-x86_64-pc-windows-msvc"
+$base = "https://github.com/Foreseas/Nikyu/releases/download/v$v"
+$tmp  = Join-Path $env:TEMP "nikyu-$v"
+New-Item -ItemType Directory -Force $tmp | Out-Null
+Invoke-WebRequest "$base/$name.zip" -OutFile "$tmp\$name.zip"
+Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS"
+$want = ((Select-String -Path "$tmp\SHA256SUMS" -Pattern "$name.zip" -SimpleMatch).Line -split '\s+')[0]
+$have = (Get-FileHash "$tmp\$name.zip" -Algorithm SHA256).Hash.ToLower()
+if ($have -ne $want) { throw "SHA-256 mismatch: expected $want, got $have" }
+Expand-Archive "$tmp\$name.zip" -DestinationPath $tmp -Force
+$dir = Join-Path $env:LOCALAPPDATA 'Programs\nikyu'
+New-Item -ItemType Directory -Force $dir | Out-Null
+Copy-Item "$tmp\$name\nikyu.exe" $dir -Force
+$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+if (($userPath -split ';') -notcontains $dir) {
+    [Environment]::SetEnvironmentVariable('Path', "$dir;$userPath", 'User')
+}
+& "$dir\nikyu.exe" --version                  # new terminals find plain nikyu
 ```
 
-Linux and macOS (sh):
+**From source** with Cargo (see the [build requirements](#build-requirements-for-source-installs)):
 
-```sh
-sha256sum --ignore-missing -c SHA256SUMS      # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
-tar -xzf nikyu-*.tar.gz
-mkdir -p ~/.local/bin && cp nikyu-*/nikyu ~/.local/bin/   # ~/.local/bin must be on PATH
+```powershell
+cargo install --git https://github.com/Foreseas/Nikyu --locked nikyu
 nikyu --version
 ```
 
+Cargo installs `nikyu.exe` into `%USERPROFILE%\.cargo\bin`, which rustup already puts on PATH.
+
+### Linux and macOS (sh)
+
+Prebuilt binary; pick `T` for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` or `x86_64-apple-darwin`):
+
+```sh
+V=$(curl -fsSL https://api.github.com/repos/Foreseas/Nikyu/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
+T=x86_64-unknown-linux-gnu
+curl -fsSLO "https://github.com/Foreseas/Nikyu/releases/download/v$V/nikyu-$V-$T.tar.gz"
+curl -fsSLO "https://github.com/Foreseas/Nikyu/releases/download/v$V/SHA256SUMS"
+sha256sum --ignore-missing -c SHA256SUMS      # macOS: shasum -a 256 --ignore-missing -c SHA256SUMS
+tar -xzf "nikyu-$V-$T.tar.gz"
+mkdir -p ~/.local/bin && cp "nikyu-$V-$T/nikyu" ~/.local/bin/   # ~/.local/bin must be on PATH
+nikyu --version
+```
+
+From source: `cargo install --git https://github.com/Foreseas/Nikyu --locked nikyu` (installs into `~/.cargo/bin`).
+
 The binaries are built by `.github/workflows/release.yml` when a `v*` tag is pushed. macOS may quarantine a downloaded binary; `xattr -d com.apple.quarantine ~/.local/bin/nikyu` clears it.
+
+### Update
+
+- Source install: `cargo install --git https://github.com/Foreseas/Nikyu --locked --force nikyu`
+- Prebuilt binary: run the same download commands again; they replace the installed binary.
+
+### Build requirements for source installs
+
+- **Rust 1.98 or newer** (`rustup update stable`, then check `rustc --version`). `cargo install --git` builds with your active toolchain: the pin in `rust-toolchain.toml` only applies inside a clone of the repository.
+- **Windows:** the default MSVC toolchain with the Visual Studio C++ Build Tools ("Desktop development with C++"), which is what the release binaries use. A GNU-host Rust toolchain also needs MinGW-w64 tools, including `dlltool`; without them the build stops with `error calling dlltool 'dlltool.exe': program not found`. In that case use the prebuilt binary or switch to the MSVC toolchain.
+- **Linux and macOS:** a C compiler and linker (build-essential, or the Xcode command line tools).
+
+### Use it from an MCP host
+
+With the global binary on PATH, the host entry needs no repository path. Only the project root changes per project (see [docs/MCP.md](docs/MCP.md) and the [example](examples/mcp.json)):
+
+```json
+{
+  "mcpServers": {
+    "nikyu": {
+      "command": "nikyu",
+      "args": ["mcp", "--root", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+If the host does not search PATH, give the full path instead: `C:/Users/YOU/.cargo/bin/nikyu.exe` (Cargo install) or `C:/Users/YOU/AppData/Local/Programs/nikyu/nikyu.exe` (prebuilt) on Windows, `/home/YOU/.cargo/bin/nikyu` or `/home/YOU/.local/bin/nikyu` on Linux.
 
 ## Quickstart
 
-Install Rust and your platform's native linker (see [building](docs/USAGE.md)), then:
+After [installing](#install) `nikyu` globally, run it from any project folder:
 
 ```sh
-cargo install --path crates/cli --locked
 nikyu doctor
 
 nikyu run -- cargo test                  # wrap a command, keep its exit status
@@ -101,6 +151,18 @@ A compacted output starts with a marker such as `[nikyu: 140 lines omitted; orig
 | `nikyu prune` | Delete expired records of the session |
 | `nikyu doctor` | Check store access, encoding and capabilities |
 | `nikyu mcp --root DIR` | Stdio MCP server confined to DIR: `nikyu_file`, `nikyu_read`, `nikyu_stats` ([docs/MCP.md](docs/MCP.md), [example](examples/mcp.json)) |
+
+## Development
+
+To work on Nikyu itself, clone the repository (the toolchain is pinned in `rust-toolchain.toml`; details in [docs/USAGE.md](docs/USAGE.md)):
+
+```sh
+git clone https://github.com/Foreseas/Nikyu
+cd Nikyu
+cargo build --locked
+cargo test --workspace --all-features --locked
+cargo install --path crates/cli --locked   # optional: install your local build globally
+```
 
 ## Documentation
 

@@ -1,7 +1,7 @@
 {
   "mcpServers": {
     "nikyu": {
-      "command": "/absolute/path/to/nikyu",
+      "command": "nikyu",
       "args": ["--session", "project-session", "mcp", "--root", "/absolute/path/to/project"]
     }
   }
