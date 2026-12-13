@@ -1,0 +1,9 @@
+/target/
+/.nikyu/
+/.codebase-memory/
+__pycache__/
+.pytest_cache/
+*.log
+.env
+.env.*
+!.env.example

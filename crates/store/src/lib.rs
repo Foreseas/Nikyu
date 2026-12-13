@@ -1,0 +1,966 @@
+//! Project/session-scoped originals, atomic records, expiry, and local metrics.
+use anyhow::{Context, Result, bail, ensure};
+use nikyu_core::{Compacted, Report};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+const MAX_RECORD_BYTES: u64 = 64 * 1024;
+const MAX_SOURCE_BYTES: u64 = 16 * 1024 * 1024;
+const DEFAULT_QUOTA: u64 = 128 * 1024 * 1024;
+/// Print a `nikyu:`-prefixed warning on stderr. Never panics: a closed or
+/// broken stderr (for example `2>&1 | head`) must not change an exit status.
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)*) => {
+        $crate::warn_args(::std::format_args!($($arg)*))
+    };
+}
+
+#[doc(hidden)]
+pub fn warn_args(args: std::fmt::Arguments<'_>) {
+    let _ = writeln!(io::stderr().lock(), "nikyu: {args}");
+}
+
+/// Longest wait for another process holding the session lock.
+pub const DEFAULT_LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_BACKOFF_START: Duration = Duration::from_millis(10);
+const LOCK_BACKOFF_MAX: Duration = Duration::from_millis(250);
+/// Writes prune expired records at most this often per session.
+pub const DEFAULT_PRUNE_INTERVAL: Duration = Duration::from_secs(60);
+/// Unix seconds of the last completed prune, one per session directory.
+const PRUNE_MARKER: &str = ".last-prune";
+
+/// The session lock stayed held by another process for the whole wait.
+/// Callers decide how to fall back; the error itself makes no promise.
+#[derive(Debug)]
+pub struct StoreBusy {
+    pub waited: Duration,
+}
+
+impl std::fmt::Display for StoreBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "store is busy: another nikyu process held the session lock for {:.1} s",
+            self.waited.as_secs_f64()
+        )
+    }
+}
+
+impl std::error::Error for StoreBusy {}
+
+/// True when `error` (or any cause) is a [`StoreBusy`] timeout.
+pub fn is_busy(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| cause.is::<StoreBusy>())
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Record {
+    pub schema: u8,
+    pub handle: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub sha256: String,
+    pub archived: bool,
+    pub report: Report,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct Stats {
+    pub records: usize,
+    pub compactions: usize,
+    pub original_bytes: usize,
+    pub emitted_bytes: usize,
+    pub by_encoding: std::collections::BTreeMap<String, TokenTotals>,
+}
+
+#[derive(Debug, Default, Serialize)]
+pub struct TokenTotals {
+    pub original_tokens: usize,
+    pub emitted_tokens: usize,
+    pub saved_tokens: usize,
+}
+
+#[derive(Debug)]
+pub struct Store {
+    dir: PathBuf,
+    ttl: u64,
+    quota: u64,
+    lock_timeout: Duration,
+    prune_interval: Duration,
+}
+
+fn now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+pub fn handle() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+pub fn hash(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn valid_handle(handle: &str) -> bool {
+    handle.len() == 32
+        && handle
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+}
+
+fn secure_dir(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "store path is not a regular directory: {}",
+            path.display()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                secure_dir(parent)?;
+            }
+            let builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            let builder = {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = builder;
+                builder.mode(0o700);
+                builder
+            };
+            match builder.create(path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(path)?;
+                    ensure!(
+                        meta.is_dir() && !meta.file_type().is_symlink(),
+                        "unsafe store directory"
+                    );
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    }
+    Ok(())
+}
+
+fn regular_file(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !meta.file_type().is_symlink(),
+        "refusing non-regular store file"
+    );
+    Ok(())
+}
+
+/// A regular file that is not a symlink. Never follows links.
+fn is_regular(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !meta.file_type().is_symlink())
+}
+
+fn file_name(path: &Path) -> &str {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+}
+
+/// `<handle>.json.corrupt-<suffix>` or `<handle>.txt.corrupt-<suffix>`.
+fn is_quarantined(name: &str) -> bool {
+    name.split_once(".corrupt-").is_some_and(|(base, _)| {
+        base.strip_suffix(".json")
+            .or_else(|| base.strip_suffix(".txt"))
+            .is_some_and(valid_handle)
+    })
+}
+
+/// Result of reading one metadata record.
+enum Loaded {
+    Record(Record),
+    /// Not parseable as a record: moved to quarantine.
+    Corrupt(String),
+    /// Readable but not usable by this version (schema, handle, size, file type): left in place.
+    Skipped(String),
+}
+
+/// A record that was quarantined because its metadata could not be parsed.
+#[derive(Debug)]
+pub struct QuarantinedRecord {
+    pub handle: String,
+}
+
+impl std::fmt::Display for QuarantinedRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "source {} was quarantined as corrupt; it cannot be recovered by handle",
+            self.handle
+        )
+    }
+}
+
+impl std::error::Error for QuarantinedRecord {}
+
+impl Store {
+    pub fn open(root: &Path, session: &str) -> Result<Self> {
+        ensure!(
+            !session.is_empty()
+                && session.len() <= 64
+                && session
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
+            "session must contain 1-64 letters, digits, '-' or '_'"
+        );
+        let dir = root.join("sessions").join(session);
+        secure_dir(root)?;
+        secure_dir(&root.join("sessions"))?;
+        secure_dir(&dir)?;
+        Ok(Self {
+            dir,
+            ttl: 24 * 3600,
+            quota: DEFAULT_QUOTA,
+            lock_timeout: DEFAULT_LOCK_TIMEOUT,
+            prune_interval: DEFAULT_PRUNE_INTERVAL,
+        })
+    }
+
+    /// Bound the wait for a session lock held by another process.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
+    /// Minimum time between prunes triggered by writes. `prune` always runs,
+    /// and a write that would exceed the quota prunes first regardless.
+    pub fn with_prune_interval(mut self, interval: Duration) -> Self {
+        self.prune_interval = interval;
+        self
+    }
+
+    pub fn with_limits(mut self, ttl_seconds: u64, quota_bytes: u64) -> Self {
+        self.ttl = ttl_seconds;
+        self.quota = quota_bytes;
+        self
+    }
+
+    fn lock(&self) -> Result<File> {
+        secure_dir(self.dir.parent().unwrap().parent().unwrap())?;
+        secure_dir(self.dir.parent().unwrap())?;
+        secure_dir(&self.dir)?;
+        let path = self.dir.join(".lock");
+        match fs::symlink_metadata(&path) {
+            Ok(_) => regular_file(&path)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e.into()),
+        }
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(path)?;
+        // Concurrent agent tool calls are normal: wait with bounded backoff
+        // instead of failing on the first contended attempt.
+        let start = Instant::now();
+        let mut delay = LOCK_BACKOFF_START;
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&file) {
+                Ok(()) => return Ok(file),
+                Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                    let waited = start.elapsed();
+                    if waited >= self.lock_timeout {
+                        return Err(StoreBusy { waited }.into());
+                    }
+                    std::thread::sleep(delay.min(self.lock_timeout - waited));
+                    delay = (delay * 2).min(LOCK_BACKOFF_MAX);
+                }
+                Err(e) => return Err(anyhow::Error::new(e).context("cannot lock store session")),
+            }
+        }
+    }
+
+    /// Metadata records named `<handle>.json`. Other files, directories and
+    /// symlinks are ignored and never followed.
+    fn paths(&self) -> Result<Vec<PathBuf>> {
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|e| e == "json")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(valid_handle)
+                && is_regular(&path)
+            {
+                paths.push(path);
+            }
+        }
+        Ok(paths)
+    }
+
+    fn load_path(&self, path: &Path) -> Result<Loaded> {
+        if !is_regular(path) {
+            return Ok(Loaded::Skipped("not a regular file".into()));
+        }
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_RECORD_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Ok(Loaded::Skipped("oversized store record".into()));
+        }
+        // Only a parse failure means corrupt. A readable record from another
+        // schema or with a mismatched handle is left alone.
+        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(e) => return Ok(Loaded::Corrupt(e.to_string())),
+        };
+        if value.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
+            return Ok(Loaded::Skipped("unsupported store schema".into()));
+        }
+        let record: Record = match serde_json::from_value(value) {
+            Ok(record) => record,
+            Err(e) => return Ok(Loaded::Corrupt(e.to_string())),
+        };
+        if Some(record.handle.as_str()) != path.file_stem().and_then(|s| s.to_str()) {
+            return Ok(Loaded::Skipped("store handle mismatch".into()));
+        }
+        Ok(Loaded::Record(record))
+    }
+
+    /// Load a record for iteration under the session lock. Corrupt metadata is
+    /// quarantined and reported on stderr. Unusable records (another schema, a
+    /// mismatched handle, an oversized file) are skipped and left alone; they
+    /// are reported only when `report_skipped` is set (explicit `prune`), so a
+    /// record from a newer Nikyu does not warn on every `stats` or `run`.
+    fn load_locked(&self, path: &Path, report_skipped: bool) -> Result<Option<Record>> {
+        match self.load_path(path)? {
+            Loaded::Record(record) => Ok(Some(record)),
+            Loaded::Corrupt(reason) => {
+                // Skipped either way; a failed rename was already reported.
+                let _ = self.quarantine(path, &reason);
+                Ok(None)
+            }
+            Loaded::Skipped(reason) => {
+                if report_skipped {
+                    warn!("skipping store record {}: {reason}", file_name(path));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Move `<id>.json` and its `<id>.txt` aside as `*.corrupt-<unix seconds>[-n]`.
+    /// Caller holds the session lock. Never overwrites, never follows symlinks;
+    /// a failed rename only warns and leaves the files in place. Returns
+    /// whether the metadata record was actually moved aside.
+    fn quarantine(&self, json: &Path, reason: &str) -> bool {
+        let name = file_name(json).to_owned();
+        let txt = json.with_extension("txt");
+        let has_txt = is_regular(&txt);
+        let stamp = now();
+        let mut suffix = format!("corrupt-{stamp}");
+        let mut n = 0;
+        while [json, txt.as_path()].iter().any(|path| {
+            fs::symlink_metadata(self.dir.join(format!("{}.{suffix}", file_name(path)))).is_ok()
+        }) {
+            n += 1;
+            suffix = format!("corrupt-{stamp}-{n}");
+        }
+        let target = |path: &Path| self.dir.join(format!("{}.{suffix}", file_name(path)));
+        // The original first: if it cannot move, keep the pair together.
+        if has_txt && let Err(e) = fs::rename(&txt, target(&txt)) {
+            warn!("could not quarantine corrupt store record {name}: {e}; skipping it");
+            return false;
+        }
+        match fs::rename(json, target(json)) {
+            Ok(()) => {
+                warn!(
+                    "quarantined corrupt store record {name} as {}: {reason}",
+                    file_name(&target(json))
+                );
+                true
+            }
+            Err(e) => {
+                warn!("could not quarantine corrupt store record {name}: {e}; skipping it");
+                if has_txt {
+                    // Restore the pair; a leftover quarantined original is pruned by age.
+                    let _ = fs::rename(target(&txt), &txt);
+                }
+                false
+            }
+        }
+    }
+
+    pub fn record(&self, id: &str, original: &str, result: &Compacted) -> Result<()> {
+        self.record_batch(&[(id, original, result)])
+    }
+
+    /// Persist several results under one session lock with one prune and one
+    /// quota check. All or nothing: on any failure the written files are removed
+    /// again (see `rollback`); a file that cannot be removed is reported.
+    pub fn record_batch(&self, entries: &[(&str, &str, &Compacted)]) -> Result<()> {
+        let mut prepared = Vec::with_capacity(entries.len());
+        let mut records = Vec::with_capacity(entries.len());
+        for &(id, original, result) in entries {
+            ensure!(valid_handle(id), "invalid source handle");
+            ensure!(
+                original.len() as u64 <= MAX_SOURCE_BYTES,
+                "original exceeds 16 MiB"
+            );
+            ensure!(
+                !result.report.changed || result.source.as_deref() == Some(id),
+                "source handle mismatch"
+            );
+            ensure!(
+                prepared
+                    .iter()
+                    .all(|(other, ..): &(&str, _, _)| *other != id),
+                "duplicate source handle in batch"
+            );
+            let record = Record {
+                schema: 1,
+                handle: id.to_owned(),
+                created_at: now(),
+                expires_at: now().saturating_add(self.ttl),
+                sha256: hash(original.as_bytes()),
+                archived: result.report.changed,
+                report: result.report.clone(),
+            };
+            let bytes = serde_json::to_vec(&record)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_RECORD_BYTES,
+                "record exceeds storage limit"
+            );
+            prepared.push((id, original, (record.archived, bytes)));
+            records.push(record);
+        }
+        let _lock = self.lock()?;
+        let pruned = self.prune_due();
+        if pruned {
+            self.prune_locked(PruneMode::Write)?;
+        }
+        // Waiting for the lock and pruning can take seconds. Stamp the records only now,
+        // so that an emitted handle never starts out already expired or aged.
+        let stamp = now();
+        for ((.., (_, bytes)), record) in prepared.iter_mut().zip(&mut records) {
+            record.created_at = stamp;
+            record.expires_at = stamp.saturating_add(self.ttl);
+            *bytes = serde_json::to_vec(&*record)?;
+            ensure!(
+                bytes.len() as u64 <= MAX_RECORD_BYTES,
+                "record exceeds storage limit"
+            );
+        }
+        for (id, ..) in &prepared {
+            ensure!(
+                !self.dir.join(format!("{id}.json")).try_exists()?
+                    && !self.dir.join(format!("{id}.txt")).try_exists()?,
+                "source handle already exists"
+            );
+        }
+        let needed = prepared
+            .iter()
+            .fold(0u64, |total, (_, original, (archived, bytes))| {
+                let source = if *archived { original.len() as u64 } else { 0 };
+                total
+                    .saturating_add(bytes.len() as u64)
+                    .saturating_add(source)
+            });
+        let mut used = self.used_bytes()?;
+        if used.saturating_add(needed) > self.quota && !pruned {
+            // Expired records may be holding the space: prune before refusing.
+            self.prune_locked(PruneMode::Write)?;
+            used = self.used_bytes()?;
+        }
+        ensure!(
+            used.saturating_add(needed) <= self.quota,
+            "session storage quota exceeded; prune expired records or choose a new session"
+        );
+        let mut written: Vec<Written> = Vec::new();
+        for (id, original, (archived, bytes)) in &prepared {
+            let source_path = self.dir.join(format!("{id}.txt"));
+            let metadata_path = self.dir.join(format!("{id}.json"));
+            let mut entry = Written::default();
+            let step = (|| -> Result<()> {
+                if *archived {
+                    self.persist(&source_path, original.as_bytes())?;
+                    entry.source = Some(source_path);
+                }
+                self.persist(&metadata_path, bytes)?;
+                entry.metadata = Some(metadata_path);
+                Ok(())
+            })();
+            written.push(entry);
+            if let Err(error) = step {
+                rollback(&written, |path| fs::remove_file(path));
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    /// Every regular file counts, including quarantined and foreign files;
+    /// directories and symlinks are ignored. Directory-entry metadata never
+    /// follows symlinks and, on Windows, needs no extra open per file.
+    fn used_bytes(&self) -> Result<u64> {
+        fs::read_dir(&self.dir)?.try_fold(0u64, |total, entry| -> Result<u64> {
+            let meta = entry?.metadata()?;
+            Ok(if meta.is_file() && !meta.file_type().is_symlink() {
+                total.saturating_add(meta.len())
+            } else {
+                total
+            })
+        })
+    }
+
+    /// Whether a write should prune now. Caller holds the session lock. A
+    /// missing, unreadable, non-regular or future-dated marker means due.
+    fn prune_due(&self) -> bool {
+        let path = self.dir.join(PRUNE_MARKER);
+        if !is_regular(&path) {
+            return true;
+        }
+        let Some(last) = fs::read_to_string(&path)
+            .ok()
+            .and_then(|text| text.trim().parse::<u64>().ok())
+        else {
+            return true;
+        };
+        let now = now();
+        last > now || now - last >= self.prune_interval.as_secs()
+    }
+
+    /// Record a completed prune. Best effort: on failure the next write
+    /// prunes again. Never writes through a symlink or other non-regular entry.
+    fn mark_pruned(&self) {
+        let path = self.dir.join(PRUNE_MARKER);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_file() => return,
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return,
+            _ => (),
+        }
+        let _ = fs::write(&path, now().to_string());
+    }
+
+    fn persist(&self, path: &Path, bytes: &[u8]) -> Result<()> {
+        let mut temp = tempfile::Builder::new()
+            .prefix("staging-")
+            .tempfile_in(&self.dir)?;
+        temp.write_all(bytes)?;
+        temp.as_file().sync_all()?;
+        temp.persist_noclobber(path)
+            .context("cannot persist original; refusing to emit a recovery handle")?;
+        Ok(())
+    }
+
+    pub fn read(&self, id: &str) -> Result<String> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let metadata = self.dir.join(format!("{id}.json"));
+        let quarantined = || -> Result<bool> {
+            let prefix = format!("{id}.json.corrupt-");
+            for entry in fs::read_dir(&self.dir)? {
+                if entry?
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with(&prefix))
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
+        let record = match fs::symlink_metadata(&metadata) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if quarantined()? {
+                    return Err(QuarantinedRecord { handle: id.into() }.into());
+                }
+                bail!("source missing or unavailable in this session");
+            }
+            _ => match self.load_path(&metadata)? {
+                Loaded::Record(record) => record,
+                Loaded::Corrupt(reason) => {
+                    if self.quarantine(&metadata, &reason) {
+                        return Err(QuarantinedRecord { handle: id.into() }.into());
+                    }
+                    bail!(
+                        "source record is corrupt and could not be quarantined: {reason}; \
+                         it cannot be recovered by handle"
+                    );
+                }
+                Loaded::Skipped(reason) => {
+                    bail!("source missing or unavailable in this session: {reason}")
+                }
+            },
+        };
+        ensure!(record.expires_at > now(), "source expired");
+        ensure!(record.archived, "unchanged output has no archived original");
+        let path = self.dir.join(format!("{id}.txt"));
+        regular_file(&path)?;
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(MAX_SOURCE_BYTES + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() as u64 <= MAX_SOURCE_BYTES,
+            "archived source exceeds size limit"
+        );
+        let original = String::from_utf8(bytes).context("original is not UTF-8")?;
+        ensure!(
+            hash(original.as_bytes()) == record.sha256,
+            "original failed SHA-256 integrity check"
+        );
+        Ok(original)
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        let _lock = self.lock()?;
+        let mut stats = Stats::default();
+        for path in self.paths()? {
+            let Some(record) = self.load_locked(&path, false)? else {
+                continue;
+            };
+            if record.expires_at <= now() {
+                continue;
+            }
+            stats.records += 1;
+            stats.compactions += usize::from(record.report.changed);
+            stats.original_bytes += record.report.original_bytes;
+            stats.emitted_bytes += record.report.emitted_bytes;
+            let label = format!("{:?}/{}", record.report.tokenizer, record.report.count_kind);
+            let totals = stats.by_encoding.entry(label).or_default();
+            totals.original_tokens += record.report.original_tokens;
+            totals.emitted_tokens += record.report.emitted_tokens;
+            totals.saved_tokens += record.report.saved_tokens();
+        }
+        Ok(stats)
+    }
+
+    pub fn prune(&self) -> Result<usize> {
+        let _lock = self.lock()?;
+        self.prune_locked(PruneMode::Explicit)
+    }
+
+    fn prune_locked(&self, mode: PruneMode) -> Result<usize> {
+        self.prune_with(mode, |path| fs::remove_file(path))
+    }
+
+    /// Delete expired records, expired orphans and old quarantined files.
+    /// Every candidate is attempted. Files that cannot be read or deleted are
+    /// collected: a write-triggered prune only warns about them, so one stuck
+    /// file cannot block every write, while `prune` reports them as an error.
+    /// A write-triggered prune sets the marker even after failures: a file
+    /// that stays locked would otherwise cost a full prune and a warning on
+    /// every write, and quota pressure prunes regardless of the marker.
+    /// `prune` with failures leaves the marker alone.
+    fn prune_with(
+        &self,
+        mode: PruneMode,
+        mut remove: impl FnMut(&Path) -> io::Result<()>,
+    ) -> Result<usize> {
+        let mut removed = 0;
+        let mut failures: Vec<String> = Vec::new();
+        for path in self.paths()? {
+            let record = match self.load_locked(&path, mode == PruneMode::Explicit) {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(e) => {
+                    failures.push(format!("{}: {e:#}", file_name(&path)));
+                    continue;
+                }
+            };
+            if record.expires_at <= now() {
+                // Metadata first: a leftover original is an orphan, pruned by age.
+                if let Err(e) = remove(&path) {
+                    failures.push(format!("{}: {e}", file_name(&path)));
+                    continue;
+                }
+                removed += 1;
+                let source = path.with_extension("txt");
+                // Never follow or delete a symlink in place of the original.
+                if is_regular(&source)
+                    && let Err(e) = remove(&source)
+                {
+                    failures.push(format!("{}: {e}", file_name(&source)));
+                }
+            }
+        }
+        // A process crash between blob and metadata publication can leave an
+        // orphan. Only recognized, expired staging files, handle blobs and
+        // quarantined records qualify; non-regular entries are never touched.
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            let name = file_name(&path);
+            let blob = path.extension().is_some_and(|s| s == "txt")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(valid_handle)
+                && fs::symlink_metadata(path.with_extension("json")).is_err();
+            if (blob || name.starts_with("staging-") || is_quarantined(name)) && is_regular(&path) {
+                let age = match age_seconds(&path, name) {
+                    Ok(age) => age,
+                    Err(e) => {
+                        failures.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                };
+                if age >= self.ttl {
+                    match remove(&path) {
+                        Ok(()) => removed += 1,
+                        Err(e) => failures.push(format!("{name}: {e}")),
+                    }
+                }
+            }
+        }
+        if failures.is_empty() {
+            self.mark_pruned();
+            return Ok(removed);
+        }
+        match mode {
+            PruneMode::Write => {
+                for failure in &failures {
+                    warn!(
+                        "could not prune expired store file {failure}; retrying with the next prune"
+                    );
+                }
+                self.mark_pruned();
+                Ok(removed)
+            }
+            PruneMode::Explicit => bail!(
+                "removed {removed} expired records, but could not prune {} file(s): {}",
+                failures.len(),
+                failures.join("; ")
+            ),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PruneMode {
+    /// `prune`: report skipped records, fail if a file cannot be deleted.
+    Explicit,
+    /// Triggered by a write: stay quiet about skipped records, only warn.
+    Write,
+}
+
+/// Unix seconds in a quarantine suffix `.corrupt-<seconds>[-<n>]`.
+fn quarantine_stamp(name: &str) -> Option<u64> {
+    let (_, suffix) = name.split_once(".corrupt-")?;
+    suffix.split('-').next()?.parse().ok()
+}
+
+/// Age of a prune candidate. A quarantined file counts from the time in its
+/// name: a rename keeps the old modification time, which would otherwise let
+/// the same prune quarantine and delete a long-untouched record. A time in
+/// the future (clock change, hand-made name) falls back to the modification
+/// time, so the file still expires eventually.
+fn age_seconds(path: &Path, name: &str) -> io::Result<u64> {
+    let current = now();
+    if is_quarantined(name)
+        && let Some(stamp) = quarantine_stamp(name)
+        && stamp <= current
+    {
+        return Ok(current.saturating_sub(stamp));
+    }
+    Ok(fs::metadata(path)?
+        .modified()?
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs())
+}
+
+/// Files one batch entry has written so far.
+#[derive(Default)]
+struct Written {
+    source: Option<PathBuf>,
+    metadata: Option<PathBuf>,
+}
+
+/// Undo a partially written batch entry by entry, newest first. Within an
+/// entry the metadata goes first and the original only once its metadata is
+/// gone, so no remaining record ever points at a removed original. A file that
+/// cannot be removed is reported and the other entries are still rolled back.
+/// Returns how many files were left behind.
+fn rollback(written: &[Written], mut remove: impl FnMut(&Path) -> io::Result<()>) -> usize {
+    let mut left = 0;
+    for entry in written.iter().rev() {
+        if let Some(metadata) = &entry.metadata
+            && let Err(e) = remove(metadata)
+        {
+            let kept = if entry.source.is_some() {
+                left += 2;
+                " and its original"
+            } else {
+                left += 1;
+                ""
+            };
+            warn!(
+                "could not roll back store record {}: {e}; keeping it{kept} (pruned when expired)",
+                file_name(metadata)
+            );
+            continue;
+        }
+        if let Some(source) = &entry.source
+            && let Err(e) = remove(source)
+        {
+            left += 1;
+            warn!(
+                "could not roll back store original {}: {e}; it is unreferenced and pruned by age",
+                file_name(source)
+            );
+        }
+    }
+    left
+}
+
+/// Select one-based inclusive source lines without changing their bytes/newlines.
+pub fn lines(text: &str, start: usize, end: usize) -> Result<String> {
+    ensure!(
+        start > 0 && end >= start,
+        "line range must be START:END, one-based and inclusive"
+    );
+    // Iterate instead of indexing every line: a 16 MiB source of short lines would
+    // otherwise allocate a slice per line just to select a small range.
+    let selected: String = text
+        .split_inclusive('\n')
+        .skip(start - 1)
+        .take(end - start + 1)
+        .collect();
+    if selected.is_empty() {
+        bail!(
+            "start line exceeds source length ({})",
+            text.split_inclusive('\n').count()
+        );
+    }
+    Ok(selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(source: Option<&str>, metadata: &str) -> Written {
+        Written {
+            source: source.map(PathBuf::from),
+            metadata: Some(PathBuf::from(metadata)),
+        }
+    }
+
+    fn batch() -> Vec<Written> {
+        vec![
+            entry(Some("a.txt"), "a.json"),
+            entry(Some("b.txt"), "b.json"),
+            entry(None, "c.json"),
+        ]
+    }
+
+    /// Roll back `batch()`, failing on `failing`; returns attempts and files left.
+    fn roll(failing: &str) -> (Vec<String>, usize) {
+        let mut attempts = Vec::new();
+        let left = rollback(&batch(), |path| {
+            attempts.push(file_name(path).to_owned());
+            if file_name(path) == failing {
+                Err(std::io::ErrorKind::PermissionDenied.into())
+            } else {
+                Ok(())
+            }
+        });
+        (attempts, left)
+    }
+
+    #[test]
+    fn a_failed_write_prune_still_sets_the_marker_and_explicit_prune_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path(), "s")
+            .unwrap()
+            .with_limits(0, 1 << 20);
+        let id = handle();
+        let result = nikyu_core::compact(
+            &"same repeated log line\n".repeat(50),
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &id,
+            &nikyu_core::Policy::default(),
+        );
+        store
+            .record(&id, &"same repeated log line\n".repeat(50), &result)
+            .unwrap();
+        let marker = store.dir.join(PRUNE_MARKER);
+        fs::remove_file(&marker).unwrap();
+        let stuck = |_: &Path| -> io::Result<()> { Err(io::ErrorKind::PermissionDenied.into()) };
+
+        // A stuck file costs one warning per interval, not one per write.
+        assert_eq!(store.prune_with(PruneMode::Write, stuck).unwrap(), 0);
+        assert!(marker.exists());
+        assert!(!store.prune_due());
+        fs::remove_file(&marker).unwrap();
+        let error = store.prune_with(PruneMode::Explicit, stuck).unwrap_err();
+        assert!(format!("{error:#}").contains("could not prune 1 file(s)"));
+        assert!(!marker.exists());
+
+        assert_eq!(store.prune_locked(PruneMode::Write).unwrap(), 1);
+        assert!(marker.exists());
+        assert!(!store.dir.join(format!("{id}.json")).exists());
+        assert!(!store.dir.join(format!("{id}.txt")).exists());
+    }
+
+    #[test]
+    fn quarantine_stamps_are_read_from_the_suffix() {
+        assert_eq!(
+            quarantine_stamp("a.json.corrupt-1700000000"),
+            Some(1_700_000_000)
+        );
+        assert_eq!(
+            quarantine_stamp("a.txt.corrupt-1700000000-2"),
+            Some(1_700_000_000)
+        );
+        assert_eq!(quarantine_stamp("a.json.corrupt-x"), None);
+    }
+
+    #[test]
+    fn rollback_keeps_an_original_whose_metadata_stays_and_continues() {
+        // b.json stays, so b.txt is never touched; a is still rolled back.
+        let (attempts, left) = roll("b.json");
+        assert_eq!(attempts, ["c.json", "b.json", "a.json", "a.txt"]);
+        assert_eq!(left, 2);
+    }
+
+    #[test]
+    fn rollback_continues_after_an_original_cannot_be_removed() {
+        let (attempts, left) = roll("b.txt");
+        assert_eq!(attempts, ["c.json", "b.json", "b.txt", "a.json", "a.txt"]);
+        assert_eq!(left, 1);
+    }
+
+    #[test]
+    fn rollback_removes_everything_when_possible() {
+        let (attempts, left) = roll("");
+        assert_eq!(attempts, ["c.json", "b.json", "b.txt", "a.json", "a.txt"]);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn rollback_of_an_entry_without_metadata_removes_its_original() {
+        let written = [Written {
+            source: Some(PathBuf::from("d.txt")),
+            metadata: None,
+        }];
+        let mut removed = Vec::new();
+        let left = rollback(&written, |path| {
+            removed.push(file_name(path).to_owned());
+            Ok(())
+        });
+        assert_eq!((removed, left), (vec!["d.txt".to_owned()], 0));
+    }
+}

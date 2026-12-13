@@ -1,0 +1,1003 @@
+use crate::{Context, MAX_INPUT};
+use anyhow::{Result, ensure};
+use nikyu_core::Format;
+use std::{
+    ffi::OsString,
+    io::{self, IsTerminal, Read, Write},
+    path::Path,
+    process::{Command, ExitStatus, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+fn detect(args: &[OsString]) -> Format {
+    let name = program_name(&args[0]);
+    let rest: Vec<_> = args[1..].iter().map(|s| s.to_string_lossy()).collect();
+    if rest
+        .iter()
+        .any(|s| matches!(s.as_ref(), "--pdb" | "--trace" | "--watch" | "--ui" | "-w"))
+    {
+        return Format::Raw;
+    }
+    if is_pytest(&name, &rest) || name == "uv" && uv_runs_pytest(&rest) {
+        return Format::Pytest;
+    }
+    if is_pip_install(&name, &rest) {
+        return Format::Pip;
+    }
+    match name.as_str() {
+        "vitest" if rest.iter().any(|s| s == "run") => Format::Vitest,
+        "ruff" if rest.first().is_some_and(|s| s == "check") => Format::Ruff,
+        "git" => git_format(&rest),
+        "npm"
+            if rest.iter().find(|s| !s.starts_with('-')).is_some_and(|s| {
+                matches!(
+                    s.as_ref(),
+                    "install" | "i" | "add" | "ci" | "clean-install" | "update" | "up" | "upgrade"
+                )
+            }) =>
+        {
+            Format::Npm
+        }
+        "cargo"
+            if cargo_subcommand(&rest).is_some_and(|s| {
+                matches!(s, "test" | "t" | "build" | "b" | "check" | "c" | "clippy")
+            }) && !rest.iter().any(|s| {
+                matches!(s.as_ref(), "--nocapture" | "--no-capture" | "--show-output")
+            }) =>
+        {
+            Format::Cargo
+        }
+        _ => Format::Raw,
+    }
+}
+
+/// Whether the command runs a program of the user's own whose uncaught error ends
+/// in a stack trace: a Python or Node.js script, `cargo run`, `dotnet run` or `java`.
+/// Its output is then buffered and a stream that holds a trace is compacted with
+/// `Format::Trace`; any other stream passes through unchanged.
+///
+/// Commands that wait for input or serve until they are stopped (a REPL, `--watch`,
+/// `--inspect`, `runserver`, `serve`, `python -m http.server`) are left alone, as
+/// they would show nothing until they end.
+fn may_trace(args: &[OsString]) -> bool {
+    let name = program_name(&args[0]);
+    let rest: Vec<_> = args[1..].iter().map(|s| s.to_string_lossy()).collect();
+    if rest.iter().any(|s| {
+        matches!(
+            s.as_ref(),
+            "-i" | "--interactive"
+                | "--repl"
+                | "-w"
+                | "--watch"
+                | "--inspect"
+                | "--inspect-brk"
+                | "--pdb"
+                | "--trace"
+                | "runserver"
+                | "serve"
+        )
+    }) {
+        return false;
+    }
+    let runs_something = rest.iter().any(|s| !s.starts_with('-'))
+        || rest
+            .iter()
+            .any(|s| matches!(s.as_ref(), "-c" | "-e" | "-p" | "--eval" | "--print"));
+    match name.as_str() {
+        "py" | "pypy" => runs_something && python_runs_a_program(&rest, true),
+        "node" | "nodejs" | "tsx" | "ts-node" => runs_something,
+        "java" => !rest.is_empty(),
+        "dotnet" => rest
+            .iter()
+            .find(|s| !s.starts_with('-'))
+            .is_some_and(|s| s == "run"),
+        "cargo" => cargo_subcommand(&rest).is_some_and(|s| matches!(s, "run" | "r")),
+        _ if versioned(&name, "python") || versioned(&name, "pypy") => {
+            runs_something && python_runs_a_program(&rest, false)
+        }
+        _ => false,
+    }
+}
+
+/// A Python command line that does not start a module which waits for input or serves.
+fn python_runs_a_program(rest: &[std::borrow::Cow<'_, str>], launcher: bool) -> bool {
+    !python_module(rest, launcher).is_some_and(|module| {
+        matches!(
+            module,
+            "http.server" | "pdb" | "idlelib" | "code" | "IPython" | "jupyter" | "notebook"
+        )
+    })
+}
+
+/// The lowercase file name without a Windows executable extension, so
+/// `python3.12`, `py.test`, and `Python.EXE` keep their meaningful dots.
+fn program_name(program: &OsString) -> String {
+    let name = Path::new(program)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    for extension in [".exe", ".cmd", ".bat", ".com"] {
+        if let Some(stem) = name.strip_suffix(extension) {
+            return stem.to_owned();
+        }
+    }
+    name
+}
+
+/// `pytest`, `py.test`, or a Python interpreter (`python`, `python3.12`, the
+/// Windows launcher `py`) running the `pytest` module.
+fn is_pytest(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    matches!(name, "pytest" | "py.test") || runs_python_module(name, rest, "pytest")
+}
+
+/// A Python interpreter (`python`, `python3.12`, the Windows launcher `py`)
+/// running `module` with `-m`.
+fn runs_python_module(name: &str, rest: &[std::borrow::Cow<'_, str>], module: &str) -> bool {
+    match name {
+        "py" => python_module(rest, true) == Some(module),
+        _ if versioned(name, "python") => python_module(rest, false) == Some(module),
+        _ => false,
+    }
+}
+
+/// `prefix` followed by an optional version such as `3` or `3.12`.
+fn versioned(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|version| version.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
+}
+
+/// `pip install`, `download` or `wheel` (also `pip3.12` and `python -m pip`).
+fn is_pip_install(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    let installs = |args: &[std::borrow::Cow<'_, str>]| {
+        args.iter()
+            .any(|s| matches!(s.as_ref(), "install" | "download" | "wheel"))
+    };
+    if versioned(name, "pip") {
+        return rest
+            .iter()
+            .find(|s| !s.starts_with('-'))
+            .is_some_and(|s| matches!(s.as_ref(), "install" | "download" | "wheel"));
+    }
+    runs_python_module(name, rest, "pip") && installs(rest)
+}
+
+/// The Git format for a Git command: `status`, `diff`, and `log` or `show`
+/// after global options such as `-C path` or `--no-pager`. Word diffs have no
+/// line markers and keep raw passthrough.
+fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
+    let mut args = rest.iter().map(AsRef::as_ref);
+    let mut subcommand = None;
+    while let Some(arg) = args.next() {
+        if matches!(
+            arg,
+            "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env"
+        ) {
+            args.next();
+        } else if !arg.starts_with('-') {
+            subcommand = Some(arg);
+            break;
+        }
+    }
+    if rest
+        .iter()
+        .any(|s| s.starts_with("--word-diff") || s.starts_with("--color-words"))
+    {
+        return Format::Raw;
+    }
+    match subcommand {
+        Some("status") => Format::GitStatus,
+        Some("diff") => Format::GitDiff,
+        Some("log" | "show") => Format::GitLog,
+        _ => Format::Raw,
+    }
+}
+
+/// The module after `-m` (also `-mpytest`), skipping interpreter options and,
+/// for the `py` launcher, a leading version selector such as `-3.12` or
+/// `-V:3.12`. A script, `-c`, `-i`, or an unknown option means no module.
+fn python_module<'a>(rest: &'a [std::borrow::Cow<'a, str>], launcher: bool) -> Option<&'a str> {
+    let mut args = rest.iter().map(AsRef::as_ref).peekable();
+    if launcher
+        && args.peek().is_some_and(|arg| {
+            arg.strip_prefix("-V:").is_some_and(|tag| !tag.is_empty())
+                || arg.strip_prefix('-').is_some_and(|version| {
+                    let version = version
+                        .strip_suffix("-64")
+                        .or_else(|| version.strip_suffix("-32"))
+                        .unwrap_or(version);
+                    version.starts_with(|c: char| c.is_ascii_digit())
+                        && version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                })
+        })
+    {
+        args.next();
+    }
+    while let Some(arg) = args.next() {
+        if arg == "-m" {
+            return args.next();
+        }
+        if let Some(module) = arg.strip_prefix("-m") {
+            return Some(module);
+        }
+        if matches!(arg, "-X" | "-W") {
+            args.next();
+        } else if !(arg.starts_with("-X") || arg.starts_with("-W"))
+            && !arg.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty() && flags.chars().all(|c| "bBdEIOPqRsSuvx".contains(c))
+            })
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// `uv run [options] [--] <pytest command>`, also `uv run -m pytest`. The
+/// command after the options must itself be recognized as pytest. Options
+/// that take a separate value skip it; an unknown option with a separate
+/// value makes the value look like the command, so detection falls back to
+/// raw passthrough.
+fn uv_runs_pytest(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    const VALUE_OPTIONS: [&str; 48] = [
+        "--with",
+        "-w",
+        "--with-editable",
+        "--with-requirements",
+        "--python",
+        "-p",
+        "--project",
+        "--directory",
+        "--extra",
+        "--no-extra",
+        "--group",
+        "--only-group",
+        "--no-group",
+        "--package",
+        "--env-file",
+        "--no-editable-package",
+        "--index",
+        "--default-index",
+        "--index-url",
+        "-i",
+        "--extra-index-url",
+        "--find-links",
+        "-f",
+        "--index-strategy",
+        "--keyring-provider",
+        "--cache-dir",
+        "--config-file",
+        "--color",
+        "--python-platform",
+        "--reinstall-package",
+        "--refresh-package",
+        "--upgrade-package",
+        "-P",
+        "--upgrade-group",
+        "--no-build-package",
+        "--no-binary-package",
+        "--no-build-isolation-package",
+        "--prerelease",
+        "--resolution",
+        "--fork-strategy",
+        "--exclude-newer",
+        "--exclude-newer-package",
+        "--no-sources-package",
+        "--link-mode",
+        "--config-setting",
+        "-C",
+        "--config-settings-package",
+        "--allow-insecure-host",
+    ];
+    let mut i = 0;
+    // Global options may precede the subcommand.
+    while i < rest.len() && rest[i] != "run" {
+        if !rest[i].starts_with('-') {
+            return false;
+        }
+        i += if VALUE_OPTIONS.contains(&rest[i].as_ref()) {
+            2
+        } else {
+            1
+        };
+    }
+    i += 1;
+    while i < rest.len() {
+        let arg = rest[i].as_ref();
+        if matches!(arg, "-m" | "--module") {
+            return rest.get(i + 1).is_some_and(|module| module == "pytest");
+        }
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        i += if VALUE_OPTIONS.contains(&arg) { 2 } else { 1 };
+    }
+    rest.get(i).is_some_and(|command| {
+        is_pytest(
+            &program_name(&OsString::from(command.as_ref())),
+            &rest[i + 1..],
+        )
+    })
+}
+
+/// The Cargo subcommand after an optional `+toolchain` and global options.
+/// Global options that take a separate value skip it; an unknown option with
+/// a separate value makes the value look like the subcommand, so detection
+/// falls back to raw passthrough.
+fn cargo_subcommand<'a>(rest: &'a [std::borrow::Cow<'a, str>]) -> Option<&'a str> {
+    let mut args = rest.iter().map(AsRef::as_ref);
+    let mut toolchain_allowed = true;
+    while let Some(arg) = args.next() {
+        if toolchain_allowed && arg.starts_with('+') {
+            toolchain_allowed = false;
+            continue;
+        }
+        toolchain_allowed = false;
+        if arg == "--" {
+            return None;
+        }
+        if matches!(arg, "--color" | "--config" | "-Z" | "-C") {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return Some(arg);
+        }
+    }
+    None
+}
+
+enum Capture {
+    Buffered(Vec<u8>),
+    Streamed,
+}
+
+/// A reader closed the stream (`nikyu run ... | head`, `2>&1 | head`): not a
+/// delivery failure, on stdout and stderr alike.
+fn is_closed_reader(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::BrokenPipe
+}
+
+/// On overflow, replay the prefix and stream the rest. Never truncate or rerun.
+/// If the reader of the stream goes away while streaming, stop reading and
+/// close the pipe, as a shell pipeline would: the child gets SIGPIPE or a broken-pipe
+/// error on its next write and ends on its own terms, with its own exit
+/// status. Draining instead would keep an endless writer (`yes`) alive forever.
+fn capture(mut input: impl Read, stderr: bool) -> io::Result<Capture> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut streaming = false;
+    loop {
+        let n = match input.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if !streaming && buffer.len() + n <= MAX_INPUT {
+            buffer.extend_from_slice(&chunk[..n]);
+            continue;
+        }
+        let mut writer: Box<dyn Write> = if stderr {
+            Box::new(io::stderr())
+        } else {
+            Box::new(io::stdout())
+        };
+        let written = (|| {
+            if !streaming {
+                streaming = true;
+                writer.write_all(&std::mem::take(&mut buffer))?;
+            }
+            writer.write_all(&chunk[..n])?;
+            writer.flush()
+        })();
+        match written {
+            Ok(()) => (),
+            // Returning drops `input`, which closes the child's pipe.
+            Err(e) if is_closed_reader(&e) => return Ok(Capture::Streamed),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(if streaming {
+        Capture::Streamed
+    } else {
+        Capture::Buffered(buffer)
+    })
+}
+
+fn status_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(1)
+}
+
+/// Compact all buffered UTF-8 streams first, store them under one lock, then
+/// write stdout before stderr. If storing fails, every stream is emitted raw.
+/// `no_summary` is set when the command did not exit cleanly. `only_traces` leaves a
+/// stream alone unless it holds a stack trace.
+fn emit_all(
+    ctx: &Context,
+    captures: Vec<(Capture, bool)>,
+    format: Format,
+    no_summary: bool,
+    only_traces: bool,
+) -> Result<()> {
+    let buffered: Vec<(Vec<u8>, bool)> = captures
+        .into_iter()
+        .filter_map(|(captured, stderr)| match captured {
+            Capture::Buffered(bytes) => Some((bytes, stderr)),
+            Capture::Streamed => None,
+        })
+        .collect();
+    let eligible: Vec<Option<&str>> = buffered
+        .iter()
+        .map(|(bytes, _)| {
+            // NUL bytes mark binary data even when the bytes happen to be valid UTF-8.
+            std::str::from_utf8(bytes)
+                .ok()
+                .filter(|t| !t.is_empty() && !t.contains('\0'))
+                // Output without a stack trace is not touched at all.
+                .filter(|t| !only_traces || nikyu_core::looks_like_trace(t))
+        })
+        .collect();
+    let inputs: Vec<&str> = eligible.iter().flatten().copied().collect();
+    let mut compacted = if inputs.is_empty() {
+        Vec::new()
+    } else {
+        match ctx.compact_batch(&inputs, format, no_summary) {
+            Ok(results) => results,
+            Err(e) => {
+                nikyu_store::warn!("preserving original output: {e:#}");
+                Vec::new()
+            }
+        }
+    }
+    .into_iter();
+    let stored = compacted.len() > 0;
+    let mut parts = Vec::with_capacity(buffered.len());
+    for ((bytes, stderr), text) in buffered.iter().zip(&eligible) {
+        let content = match (text, stored) {
+            (Some(_), true) => compacted
+                .next()
+                .map(|result| result.content.into_bytes())
+                .unwrap_or_else(|| bytes.clone()),
+            _ => bytes.clone(),
+        };
+        parts.push((content, *stderr));
+    }
+    // Unlocked handles lock per write: a stream that is not written is never locked,
+    // so an abandoned reader still blocked on that stream cannot stall the other one.
+    write_streams(&parts, &mut io::stdout(), &mut io::stderr())
+}
+
+/// Write every part to its stream. A failing stream must not suppress the
+/// other one: keep writing the remaining parts and report the first error
+/// after all of them were attempted. A stream closed by its reader (`| head`)
+/// is not an error: its remaining parts are skipped and `run` keeps the
+/// child's exit status.
+fn write_streams(
+    parts: &[(Vec<u8>, bool)],
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> Result<()> {
+    let mut failed: [Option<io::Error>; 2] = [None, None];
+    let mut closed = [false; 2];
+    for (content, is_stderr) in parts {
+        let index = usize::from(*is_stderr);
+        if failed[index].is_some() || closed[index] {
+            continue;
+        }
+        let stream: &mut dyn Write = if *is_stderr { stderr } else { stdout };
+        match stream.write_all(content).and_then(|()| stream.flush()) {
+            Ok(()) => (),
+            Err(e) if is_closed_reader(&e) => closed[index] = true,
+            Err(e) => failed[index] = Some(e),
+        }
+    }
+    match failed {
+        [Some(e), _] => Err(anyhow::Error::new(e).context("cannot write stdout")),
+        [None, Some(e)] => Err(anyhow::Error::new(e).context("cannot write stderr")),
+        [None, None] => Ok(()),
+    }
+}
+
+pub fn run(
+    ctx: &Context,
+    args: &[OsString],
+    format: Option<Format>,
+    timeout: Option<u64>,
+) -> Result<i32> {
+    ensure!(!args.is_empty(), "a command is required after --");
+    // Without --format and without a format for the command, a program that may end in a
+    // stack trace is buffered like the other formats, but only if nobody watches it live.
+    let mut only_traces = false;
+    let format = format.unwrap_or_else(|| {
+        let detected = detect(args);
+        if detected == Format::Raw && !io::stdout().is_terminal() && may_trace(args) {
+            only_traces = true;
+            return Format::Trace;
+        }
+        detected
+    });
+    // Inherit the terminal/process group for ordinary interactive passthrough.
+    // Moving an interactive Unix child to a background group would cause SIGTTIN.
+    if format == Format::Raw && timeout.is_none() {
+        return match Command::new(&args[0]).args(&args[1..]).status() {
+            Ok(status) => Ok(status_code(status)),
+            Err(e) => {
+                nikyu_store::warn!("could not launch {:?}: {e}", args[0]);
+                Ok(if e.kind() == io::ErrorKind::NotFound {
+                    127
+                } else {
+                    126
+                })
+            }
+        };
+    }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let signal = Arc::clone(&cancelled);
+    ctrlc::set_handler(move || signal.store(true, Ordering::SeqCst))?;
+    let mut command = Command::new(&args[0]);
+    command.args(&args[1..]).stdin(Stdio::inherit());
+    if format != Format::Raw {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let mut command = process_wrap::std::CommandWrap::from(command);
+    #[cfg(unix)]
+    command.wrap(process_wrap::std::ProcessGroup::leader());
+    #[cfg(windows)]
+    command.wrap(process_wrap::std::JobObject);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            nikyu_store::warn!("could not launch {:?}: {e}", args[0]);
+            return Ok(if e.kind() == io::ErrorKind::NotFound {
+                127
+            } else {
+                126
+            });
+        }
+    };
+    let stdout = child
+        .stdout()
+        .take()
+        .map(|pipe| thread::spawn(move || capture(pipe, false)));
+    let stderr = child
+        .stderr()
+        .take()
+        .map(|pipe| thread::spawn(move || capture(pipe, true)));
+    let start = Instant::now();
+    let mut forced = None;
+    let status = loop {
+        let finished = stdout.as_ref().is_none_or(thread::JoinHandle::is_finished)
+            && stderr.as_ref().is_none_or(thread::JoinHandle::is_finished);
+        if let Some(status) = child.try_wait()?
+            && finished
+        {
+            break status;
+        }
+        if cancelled.load(Ordering::SeqCst)
+            || timeout.is_some_and(|t| start.elapsed() >= Duration::from_secs(t))
+        {
+            forced = Some(if cancelled.load(Ordering::SeqCst) {
+                130
+            } else {
+                124
+            });
+            child.start_kill()?;
+            break child.wait()?;
+        }
+        thread::sleep(Duration::from_millis(10));
+    };
+    let mut delivery_failed = false;
+    let mut captures = Vec::new();
+    // After a forced end, a reader can still be blocked writing streamed output to
+    // Nikyu's own stdout or stderr when nobody reads it, so joining it could wait
+    // forever. Wait a short grace period, then leave such a reader behind; it holds
+    // that stream's lock, so nothing more is written to that stream.
+    let grace = Instant::now() + Duration::from_secs(2);
+    let mut stuck = [false; 2];
+    for (reader, is_stderr) in [(stdout, false), (stderr, true)] {
+        if let Some(reader) = reader {
+            while forced.is_some() && !reader.is_finished() && Instant::now() < grace {
+                thread::sleep(Duration::from_millis(10));
+            }
+            if forced.is_some() && !reader.is_finished() {
+                stuck[usize::from(is_stderr)] = true;
+                delivery_failed = true;
+                continue;
+            }
+            match reader.join() {
+                Ok(Ok(captured)) => captures.push((captured, is_stderr)),
+                Ok(Err(error)) => {
+                    nikyu_store::warn!("failed to capture child output: {error}");
+                    delivery_failed = true;
+                }
+                Err(_) => {
+                    nikyu_store::warn!("output reader panicked");
+                    delivery_failed = true;
+                }
+            }
+        }
+    }
+    if stuck[0] && !stuck[1] {
+        nikyu_store::warn!("stdout not delivered: nobody read it before the run ended");
+    }
+    // Never replace a real child failure with an optimizer/storage status.
+    // A summary headline must never describe a run that failed, timed out or was interrupted.
+    let clean_exit = forced.is_none() && status.success();
+    if let Err(e) = emit_all(ctx, captures, format, !clean_exit, only_traces)
+        && !stuck[1]
+    {
+        nikyu_store::warn!("output delivery failed: {e:#}");
+        delivery_failed = true;
+    }
+    let code = forced.unwrap_or_else(|| status_code(status));
+    Ok(if code == 0 && delivery_failed {
+        2
+    } else {
+        code
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+    #[test]
+    fn unknown_and_interactive_commands_are_not_intercepted() {
+        assert_eq!(detect(&args(&["git", "blame", "README.md"])), Format::Raw);
+        assert_eq!(detect(&args(&["pytest", "--pdb"])), Format::Raw);
+        assert_eq!(detect(&args(&["vitest"])), Format::Raw);
+        assert_eq!(
+            detect(&args(&["python", "-m", "pytest", "-v"])),
+            Format::Pytest
+        );
+    }
+
+    #[test]
+    fn cargo_test_with_uncaptured_output_is_not_compacted() {
+        assert_eq!(detect(&args(&["cargo", "test"])), Format::Cargo);
+        for flag in ["--nocapture", "--show-output", "--no-capture"] {
+            assert_eq!(
+                detect(&args(&["cargo", "test", "--", flag])),
+                Format::Raw,
+                "{flag}"
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_is_detected_through_interpreters_launchers_and_uv_run() {
+        for command in [
+            &["pytest", "-n", "4"][..],
+            &["py.test", "-v"],
+            &["C:/proj/.venv/Scripts/pytest.exe", "tests"],
+            &["python3.12", "-m", "pytest"],
+            &["Python.EXE", "-mpytest", "-q"],
+            &[
+                "python", "-X", "utf8", "-u", "-B", "-m", "pytest", "-n", "auto",
+            ],
+            &["python", "-Wignore", "-I", "-m", "pytest"],
+            &["py", "-m", "pytest", "-v"],
+            &["py.exe", "-3.12", "-m", "pytest"],
+            &["py", "-3", "-W", "error", "-m", "pytest"],
+            &["py", "-V:3.14", "-m", "pytest"],
+            &["py", "-3.13-64", "-X", "utf8", "-m", "pytest"],
+            &["uv", "run", "pytest", "-n", "4"],
+            &[
+                "uv.exe",
+                "run",
+                "--frozen",
+                "--with",
+                "pytest-xdist",
+                "pytest",
+            ],
+            &[
+                "uv",
+                "--directory",
+                "api",
+                "run",
+                "-p",
+                "3.12",
+                "--",
+                "pytest",
+            ],
+            &["uv", "run", "python", "-m", "pytest"],
+            &["uv", "run", "--module", "pytest", "-q"],
+            &["uv", "run", "-m", "pytest"],
+            &["uv", "run", "--reinstall-package", "foo", "pytest"],
+            &["uv", "run", "--upgrade-package", "bar", "pytest", "-q"],
+            &[
+                "uv",
+                "run",
+                "-P",
+                "baz",
+                "-i",
+                "https://example.com/simple",
+                "pytest",
+            ],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Pytest, "{command:?}");
+        }
+        for command in [
+            &["python"][..],
+            &["python", "tests.py"],
+            &["python", "-c", "import pytest", "-m", "pytest"],
+            &["python", "-i", "-m", "pytest"],
+            &["python", "--version"],
+            &["python", "-m", "pytest_cov"],
+            &["pythonista", "-m", "pytest"],
+            &["py", "-0"],
+            &["py", "-3", "script.py", "-m", "pytest"],
+            &["py.test", "--pdb"],
+            &["python", "-m", "pytest", "--trace"],
+            &["uv"],
+            &["uv", "run"],
+            &["uv", "pip", "install", "pytest"],
+            &["uv", "tool", "run", "pytest"],
+            &["uv", "run", "cargo", "test"],
+            &["uv", "run", "--unknown-option", "value", "pytest"],
+            &["uv", "run", "-m", "pip"],
+            &["uv", "run", "pytest", "--pdb"],
+            &[
+                "uv",
+                "run",
+                "--reinstall-package",
+                "pytest",
+                "python",
+                "x.py",
+            ],
+            &[
+                "uv",
+                "run",
+                "--refresh-package",
+                "pytest",
+                "python",
+                "-c",
+                "pass",
+            ],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_build_and_test_commands_are_detected_after_toolchain_and_options() {
+        for command in [
+            &["cargo", "test"][..],
+            &["cargo", "build", "--release", "--locked"],
+            &["cargo", "check", "--workspace"],
+            &["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+            &["cargo", "t"],
+            &[
+                "cargo",
+                "+1.98.1-x86_64-pc-windows-gnullvm",
+                "test",
+                "--target",
+                "x",
+            ],
+            &["cargo", "-q", "--color", "never", "--locked", "clippy"],
+            &[
+                "cargo",
+                "--config",
+                "net.offline=true",
+                "-Z",
+                "unstable",
+                "build",
+            ],
+            &["cargo", "-C", "crates/core", "--color=never", "check"],
+            &[
+                "/home/me/.cargo/bin/cargo",
+                "test",
+                "--",
+                "--test-threads=1",
+            ],
+            &["Cargo.EXE", "test"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Cargo, "{command:?}");
+        }
+        for command in [
+            &["cargo"][..],
+            &["cargo", "run"],
+            &["cargo", "fmt", "--check"],
+            &["cargo", "watch", "-x", "test"],
+            &["cargo", "--list"],
+            &["cargo", "+nightly"],
+            &["cargo", "test", "--watch"],
+            &["cargo", "--unknown-option", "value", "test"],
+            &["cargo", "--", "test"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn only_windows_executable_extensions_are_stripped_from_the_program() {
+        for (command, format) in [
+            (&["PYTEST.CMD", "-q"][..], Format::Pytest),
+            (&["C:/tools/cargo.bat", "test"], Format::Cargo),
+            (&["uv.com", "run", "pytest"], Format::Pytest),
+            (&["Git.Exe", "status"], Format::GitStatus),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+        for command in [
+            &["cargo.sh", "test"][..],
+            &["./scripts/pytest.sh", "-v"],
+            &["pytest.ps1", "-q"],
+            &["cargo.py", "build"],
+            &["python.sh", "-m", "pytest"],
+            &["uv.sh", "run", "pytest"],
+            &["cargo.exe.sh", "test"],
+            &["pytest.exe.bak", "-q"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn programs_that_may_end_in_a_stack_trace_are_recognized() {
+        for command in [
+            &["python", "app.py"][..],
+            &["python3.12", "-X", "utf8", "app.py", "--port", "1"],
+            &["py", "-3.12", "app.py"],
+            &["python", "-c", "print(1)"],
+            &["python", "-m", "unittest", "tests.test_api"],
+            &["PYTHON.EXE", "app.py"],
+            &["node", "server.js"],
+            &["node", "--require", "dotenv/config", "app.js"],
+            &["node.exe", "-e", "console.log(1)"],
+            &["tsx", "src/main.ts"],
+            &["ts-node", "src/main.ts"],
+            &["cargo", "run"],
+            &["cargo", "+nightly", "run", "--release", "--", "--flag"],
+            &["cargo", "r"],
+            &["dotnet", "run", "--project", "App"],
+            &["java", "-jar", "app.jar"],
+        ] {
+            assert!(may_trace(&args(command)), "{command:?}");
+        }
+        for command in [
+            &["python"][..],
+            &["python", "-i", "app.py"],
+            &["python", "-m", "http.server", "8000"],
+            &["python", "-m", "pdb", "app.py"],
+            &["python", "manage.py", "runserver"],
+            &["python", "-V"],
+            &["node"],
+            &["node", "--watch", "app.js"],
+            &["node", "--inspect", "app.js"],
+            &["node", "serve"],
+            &["cargo", "build"],
+            &["cargo", "watch", "-x", "run"],
+            &["dotnet", "build"],
+            &["dotnet", "watch", "run"],
+            &["java"],
+            &["pythonista", "app.py"],
+            &["nodemon", "app.js"],
+            &["ls", "-l"],
+            &["git", "log"],
+        ] {
+            assert!(!may_trace(&args(command)), "{command:?}");
+        }
+        // Commands with a format of their own never reach this check.
+        assert_eq!(detect(&args(&["python", "-m", "pytest"])), Format::Pytest);
+        assert_eq!(detect(&args(&["python", "app.py"])), Format::Raw);
+    }
+
+    #[test]
+    fn tool_commands_are_detected() {
+        for (command, format) in [
+            (&["git", "diff"][..], Format::GitDiff),
+            (
+                &["git", "-C", "repo", "--no-pager", "diff", "HEAD~1"],
+                Format::GitDiff,
+            ),
+            (&["git", "log", "-p", "-n", "3"], Format::GitLog),
+            (&["git.exe", "show", "HEAD"], Format::GitLog),
+            (
+                &["git", "-c", "core.pager=cat", "status"],
+                Format::GitStatus,
+            ),
+            (&["git", "diff", "--word-diff"], Format::Raw),
+            (&["git", "log", "-p", "--color-words"], Format::Raw),
+            (&["git", "blame", "x"], Format::Raw),
+            (&["git"], Format::Raw),
+            (&["npm", "install"], Format::Npm),
+            (&["npm.cmd", "ci", "--loglevel", "http"], Format::Npm),
+            (&["npm", "i", "express"], Format::Npm),
+            (&["npm", "run", "build"], Format::Raw),
+            (&["npm", "test"], Format::Raw),
+            (&["pip", "install", "requests"], Format::Pip),
+            (&["pip3.12", "-q", "install", "-r", "req.txt"], Format::Pip),
+            (&["python", "-m", "pip", "install", "pytest"], Format::Pip),
+            (
+                &["py", "-3.12", "-m", "pip", "download", "rich"],
+                Format::Pip,
+            ),
+            (&["pip", "list"], Format::Raw),
+            (&["pipx", "install", "ruff"], Format::Raw),
+            (&["python", "-m", "pip", "list"], Format::Raw),
+            (&["uv", "pip", "install", "rich"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+    }
+
+    struct Failing(io::ErrorKind);
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_stdout_closed_by_its_reader_is_not_an_error_and_stderr_is_still_written() {
+        let parts = vec![
+            (b"out\n".to_vec(), false),
+            (b"err\n".to_vec(), true),
+            (b"more\n".to_vec(), false),
+        ];
+        let mut stderr = Vec::new();
+        write_streams(&parts, &mut Failing(io::ErrorKind::BrokenPipe), &mut stderr).unwrap();
+        assert_eq!(stderr, b"err\n");
+    }
+
+    #[test]
+    fn other_stdout_errors_are_reported_after_stderr_was_written() {
+        let parts = vec![(b"out\n".to_vec(), false), (b"err\n".to_vec(), true)];
+        let mut stderr = Vec::new();
+        let error =
+            write_streams(&parts, &mut Failing(io::ErrorKind::Other), &mut stderr).unwrap_err();
+        assert_eq!(stderr, b"err\n");
+        assert!(format!("{error:#}").contains("cannot write stdout"));
+    }
+
+    #[test]
+    fn a_stderr_closed_by_its_reader_is_not_an_error_and_stdout_is_still_written() {
+        let parts = vec![
+            (b"err\n".to_vec(), true),
+            (b"out\n".to_vec(), false),
+            (b"more\n".to_vec(), true),
+        ];
+        let mut stdout = Vec::new();
+        write_streams(&parts, &mut stdout, &mut Failing(io::ErrorKind::BrokenPipe)).unwrap();
+        assert_eq!(stdout, b"out\n");
+    }
+
+    #[test]
+    fn other_stderr_errors_are_reported_after_stdout_was_written() {
+        let parts = vec![(b"err\n".to_vec(), true), (b"out\n".to_vec(), false)];
+        let mut stdout = Vec::new();
+        let error =
+            write_streams(&parts, &mut stdout, &mut Failing(io::ErrorKind::Other)).unwrap_err();
+        assert_eq!(stdout, b"out\n");
+        assert!(format!("{error:#}").contains("cannot write stderr"));
+    }
+
+    #[test]
+    fn all_parts_are_written_in_order() {
+        let parts = vec![(b"a".to_vec(), false), (b"b".to_vec(), true)];
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        write_streams(&parts, &mut stdout, &mut stderr).unwrap();
+        assert_eq!((stdout, stderr), (b"a".to_vec(), b"b".to_vec()));
+    }
+}

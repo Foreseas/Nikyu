@@ -1,0 +1,79 @@
+{
+  "date": "2026-10-07",
+  "os": "windows",
+  "arch": "x86_64",
+  "target": "x86_64-pc-windows-gnullvm",
+  "rust": "1.98.1",
+  "command": "cargo +1.98.1-x86_64-pc-windows-gnullvm run --target x86_64-pc-windows-gnullvm --release --locked -p nikyu-store --example store_bench",
+  "before": {
+    "commit": "dd0d343",
+    "note": "every write prunes",
+    "runs": [
+      [
+        {
+          "existing_records": 0,
+          "samples": 50,
+          "mean_ms": 31.06,
+          "p95_ms": 42.898
+        },
+        {
+          "existing_records": 100,
+          "samples": 50,
+          "mean_ms": 65.944,
+          "p95_ms": 114.575
+        },
+        {
+          "existing_records": 500,
+          "samples": 50,
+          "mean_ms": 190.569,
+          "p95_ms": 287.607
+        }
+      ]
+    ]
+  },
+  "after": {
+    "note": "writes prune at most every 60 s per session; quota sum uses directory-entry metadata",
+    "runs": [
+      [
+        {
+          "existing_records": 0,
+          "samples": 50,
+          "mean_ms": 9.852,
+          "p95_ms": 11.268
+        },
+        {
+          "existing_records": 100,
+          "samples": 50,
+          "mean_ms": 10.184,
+          "p95_ms": 13.543
+        },
+        {
+          "existing_records": 500,
+          "samples": 50,
+          "mean_ms": 12.258,
+          "p95_ms": 16.472
+        }
+      ],
+      [
+        {
+          "existing_records": 0,
+          "samples": 50,
+          "mean_ms": 11.098,
+          "p95_ms": 13.295
+        },
+        {
+          "existing_records": 100,
+          "samples": 50,
+          "mean_ms": 10.464,
+          "p95_ms": 12.511
+        },
+        {
+          "existing_records": 500,
+          "samples": 50,
+          "mean_ms": 13.261,
+          "p95_ms": 16.274
+        }
+      ]
+    ]
+  }
+}

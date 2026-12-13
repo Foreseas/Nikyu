@@ -1,0 +1,354 @@
+
+running 242 tests
+test tests::customer_0_total ... ok
+test tests::customer_100_total ... ok
+test tests::customer_101_total ... ok
+test tests::customer_102_total ... ok
+test tests::customer_103_total ... ok
+test tests::customer_104_total ... ok
+test tests::customer_105_total ... ok
+test tests::customer_107_total ... ok
+test tests::customer_108_total ... ok
+test tests::customer_106_total ... ok
+test tests::customer_109_total ... ok
+test tests::customer_10_total ... ok
+test tests::customer_110_total ... ok
+test tests::customer_111_total ... ok
+test tests::customer_113_total ... ok
+test tests::customer_112_total ... ok
+test tests::customer_114_total ... ok
+test tests::customer_115_total ... ok
+test tests::customer_116_total ... ok
+test tests::customer_117_total ... ok
+test tests::customer_118_total ... ok
+test tests::customer_11_total ... ok
+test tests::customer_120_total ... ok
+test tests::customer_119_total ... ok
+test tests::customer_122_total ... ok
+test tests::customer_121_total ... ok
+test tests::customer_123_total ... ok
+test tests::customer_124_total ... ok
+test tests::customer_125_total ... ok
+test tests::customer_126_total ... ok
+test tests::customer_127_total ... ok
+test tests::customer_128_total ... ok
+test tests::customer_129_total ... ok
+test tests::customer_12_total ... ok
+test tests::customer_130_total ... ok
+test tests::customer_131_total ... ok
+test tests::customer_132_total ... ok
+test tests::customer_133_total ... ok
+test tests::customer_134_total ... ok
+test tests::customer_135_total ... ok
+test tests::customer_136_total ... ok
+test tests::customer_137_total ... ok
+test tests::customer_138_total ... ok
+test tests::customer_13_total ... ok
+test tests::customer_139_total ... ok
+test tests::customer_140_total ... ok
+test tests::customer_141_total ... ok
+test tests::customer_143_total ... ok
+test tests::customer_142_total ... ok
+test tests::customer_144_total ... ok
+test tests::customer_145_total ... ok
+test tests::customer_14_total ... ok
+test tests::customer_147_total ... ok
+test tests::customer_150_total ... ok
+test tests::customer_151_total ... ok
+test tests::customer_146_total ... ok
+test tests::customer_148_total ... ok
+test tests::customer_152_total ... ok
+test tests::customer_153_total ... ok
+test tests::customer_154_total ... ok
+test tests::customer_155_total ... ok
+test tests::customer_156_total ... ok
+test tests::customer_157_total ... ok
+test tests::customer_158_total ... ok
+test tests::customer_159_total ... ok
+test tests::customer_15_total ... ok
+test tests::customer_160_total ... ok
+test tests::customer_161_total ... ok
+test tests::customer_162_total ... ok
+test tests::customer_163_total ... ok
+test tests::customer_164_total ... ok
+test tests::customer_165_total ... ok
+test tests::customer_166_total ... ok
+test tests::customer_167_total ... ok
+test tests::customer_168_total ... ok
+test tests::customer_169_total ... ok
+test tests::customer_16_total ... ok
+test tests::customer_170_total ... ok
+test tests::customer_171_total ... ok
+test tests::customer_172_total ... ok
+test tests::customer_173_total ... ok
+test tests::customer_149_total ... ok
+test tests::customer_175_total ... ok
+test tests::customer_177_total ... ok
+test tests::customer_174_total ... ok
+test tests::customer_176_total ... ok
+test tests::customer_179_total ... ok
+test tests::customer_17_total ... ok
+test tests::customer_178_total ... ok
+test tests::customer_180_total ... ok
+test tests::customer_181_total ... ok
+test tests::customer_182_total ... ok
+test tests::customer_183_total ... ok
+test tests::customer_186_total ... ok
+test tests::customer_184_total ... ok
+test tests::customer_187_total ... ok
+test tests::customer_185_total ... ok
+test tests::customer_188_total ... ok
+test tests::customer_189_total ... ok
+test tests::customer_18_total ... ok
+test tests::customer_190_total ... ok
+test tests::customer_191_total ... ok
+test tests::customer_192_total ... ok
+test tests::customer_193_total ... ok
+test tests::customer_194_total ... ok
+test tests::customer_195_total ... ok
+test tests::customer_196_total ... ok
+test tests::customer_197_total ... ok
+test tests::customer_198_total ... ok
+test tests::customer_199_total ... ok
+test tests::customer_19_total ... ok
+test tests::customer_1_total ... ok
+test tests::customer_200_total ... ok
+test tests::customer_201_total ... ok
+test tests::customer_202_total ... ok
+test tests::customer_203_total ... ok
+test tests::customer_204_total ... ok
+test tests::customer_205_total ... ok
+test tests::customer_207_total ... ok
+test tests::customer_206_total ... ok
+test tests::customer_209_total ... ok
+test tests::customer_20_total ... ok
+test tests::customer_208_total ... ok
+test tests::customer_210_total ... ok
+test tests::customer_211_total ... ok
+test tests::customer_212_total ... ok
+test tests::customer_213_total ... ok
+test tests::customer_214_total ... ok
+test tests::customer_215_total ... ok
+test tests::customer_216_total ... ok
+test tests::customer_217_total ... ok
+test tests::customer_218_total ... ok
+test tests::customer_219_total ... ok
+test tests::customer_21_total ... ok
+test tests::customer_220_total ... ok
+test tests::customer_221_total ... ok
+test tests::customer_222_total ... ok
+test tests::customer_223_total ... ok
+test tests::customer_224_total ... ok
+test tests::customer_225_total ... ok
+test tests::customer_226_total ... ok
+test tests::customer_227_total ... ok
+test tests::customer_228_total ... ok
+test tests::customer_229_total ... ok
+test tests::customer_22_total ... ok
+test tests::customer_230_total ... ok
+test tests::customer_232_total ... ok
+test tests::customer_233_total ... ok
+test tests::customer_231_total ... ok
+test tests::customer_235_total ... ok
+test tests::customer_234_total ... ok
+test tests::customer_236_total ... ok
+test tests::customer_237_total ... ok
+test tests::customer_238_total ... ok
+test tests::customer_239_total ... ok
+test tests::customer_23_total ... ok
+test tests::customer_24_total ... ok
+test tests::customer_25_total ... ok
+test tests::customer_26_total ... ok
+test tests::customer_27_total ... ok
+test tests::customer_28_total ... ok
+test tests::customer_29_total ... ok
+test tests::customer_2_total ... ok
+test tests::customer_30_total ... ok
+test tests::customer_31_total ... ok
+test tests::customer_32_total ... ok
+test tests::customer_33_total ... ok
+test tests::customer_34_total ... ok
+test tests::customer_35_total ... ok
+test tests::customer_36_total ... ok
+test tests::customer_37_total ... ok
+test tests::customer_38_total ... ok
+test tests::customer_39_total ... ok
+test tests::customer_3_total ... ok
+test tests::customer_40_total ... ok
+test tests::customer_41_total ... ok
+test tests::customer_42_total ... ok
+test tests::customer_43_total ... ok
+test tests::customer_44_total ... ok
+test tests::customer_45_total ... ok
+test tests::customer_46_total ... ok
+test tests::customer_47_total ... ok
+test tests::customer_48_total ... ok
+test tests::customer_49_total ... ok
+test tests::customer_4_total ... ok
+test tests::customer_50_total ... ok
+test tests::customer_51_total ... ok
+test tests::customer_52_total ... ok
+test tests::customer_53_total ... ok
+test tests::customer_54_total ... ok
+test tests::customer_55_total ... ok
+test tests::customer_56_total ... ok
+test tests::customer_57_total ... ok
+test tests::customer_58_total ... ok
+test tests::customer_59_total ... ok
+test tests::customer_5_total ... ok
+test tests::customer_60_total ... ok
+test tests::customer_61_total ... ok
+test tests::customer_62_total ... ok
+test tests::customer_63_total ... ok
+test tests::customer_64_total ... ok
+test tests::customer_65_total ... ok
+test tests::customer_66_total ... ok
+test tests::customer_67_total ... ok
+test tests::customer_68_total ... ok
+test tests::customer_69_total ... ok
+test tests::customer_6_total ... ok
+test tests::customer_70_total ... ok
+test tests::customer_71_total ... ok
+test tests::customer_72_total ... ok
+test tests::customer_73_total ... ok
+test tests::customer_75_total ... ok
+test tests::customer_74_total ... ok
+test tests::customer_76_total ... ok
+test tests::customer_77_total ... ok
+test tests::customer_78_total ... ok
+test tests::customer_79_total ... ok
+test tests::customer_7_total ... ok
+test tests::customer_80_total ... ok
+test tests::customer_81_total ... ok
+test tests::customer_82_total ... ok
+test tests::customer_83_total ... ok
+test tests::customer_84_total ... ok
+test tests::customer_85_total ... ok
+test tests::customer_86_total ... ok
+test tests::customer_87_total ... ok
+test tests::customer_88_total ... ok
+test tests::customer_89_total ... ok
+test tests::customer_8_total ... ok
+test tests::customer_90_total ... ok
+test tests::customer_91_total ... ok
+test tests::customer_92_total ... ok
+test tests::customer_93_total ... ok
+test tests::customer_94_total ... ok
+test tests::customer_96_total ... ok
+test tests::customer_95_total ... ok
+test tests::customer_97_total ... ok
+test tests::customer_98_total ... ok
+test tests::customer_9_total ... ok
+test tests::customer_99_total ... ok
+test tests::payment_sandbox_roundtrip ... ignored, needs the payment sandbox
+test tests::customer_reference_keeps_all_digits ... FAILED
+
+failures:
+
+---- tests::customer_reference_keeps_all_digits stdout ----
+checking reference C-9007199254740993
+
+thread 'tests::customer_reference_keeps_all_digits' (1049856) panicked at src/lib.rs:1248:9:
+assertion `left == right` failed: customer id changed
+  left: Some(9007199254740993)
+ right: Some(9007199254740994)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::customer_reference_keeps_all_digits
+
+test result: FAILED. 240 passed; 1 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.02s
+
+
+running 60 tests
+test api_order_1 ... ok
+test api_order_11 ... ok
+test api_order_13 ... ok
+test api_order_0 ... ok
+test api_order_10 ... ok
+test api_order_14 ... ok
+test api_order_12 ... ok
+test api_order_15 ... ok
+test api_order_17 ... ok
+test api_order_18 ... ok
+test api_order_19 ... ok
+test api_order_2 ... ok
+test api_order_16 ... ok
+test api_order_20 ... ok
+test api_order_22 ... ok
+test api_order_21 ... ok
+test api_order_23 ... ok
+test api_order_24 ... ok
+test api_order_25 ... ok
+test api_order_26 ... ok
+test api_order_27 ... ok
+test api_order_28 ... ok
+test api_order_29 ... ok
+test api_order_3 ... ok
+test api_order_30 ... ok
+test api_order_31 ... ok
+test api_order_32 ... ok
+test api_order_33 ... ok
+test api_order_34 ... ok
+test api_order_35 ... ok
+test api_order_36 ... ok
+test api_order_37 ... ok
+test api_order_38 ... ok
+test api_order_39 ... ok
+test api_order_4 ... ok
+test api_order_40 ... ok
+test api_order_41 ... ok
+test api_order_42 ... ok
+test api_order_43 ... ok
+test api_order_44 ... ok
+test api_order_46 ... ok
+test api_order_47 ... ok
+test api_order_48 ... ok
+test api_order_45 ... ok
+test api_order_50 ... ok
+test api_order_49 ... ok
+test api_order_51 ... ok
+test api_order_52 ... ok
+test api_order_54 ... ok
+test api_order_5 ... ok
+test api_order_53 ... ok
+test api_order_55 ... ok
+test api_order_57 ... ok
+test api_order_56 ... ok
+test api_order_58 ... ok
+test api_order_6 ... ok
+test api_order_7 ... ok
+test api_order_9 ... ok
+test api_order_59 ... ok
+test api_order_8 ... ok
+
+test result: ok. 60 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 3 tests
+test src/lib.rs - parse (line 22) ... ok
+test src/lib.rs - total (line 12) ... ok
+test src/lib.rs - customer (line 32) ... FAILED
+
+failures:
+
+---- src/lib.rs - customer (line 32) stdout ----
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (1049954) panicked at /tmp/rustdoctestjFMvHh/doctest_bundle_2024.rs:6:1:
+assertion `left == right` failed
+  left: Some(9007199254740993)
+ right: Some(9007199254740994)
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+
+failures:
+    src/lib.rs - customer (line 32)
+
+test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+
+all doctests ran in 0.84s; merged doctests compilation took 0.82s

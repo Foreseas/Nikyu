@@ -1,0 +1,1198 @@
+use crate::{Format, Policy};
+use regex::Regex;
+use std::collections::{HashMap, HashSet};
+use std::sync::LazyLock;
+
+static PYTEST_PASS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([^\r\n]+::[^\r\n]+) PASSED(?: +\[ *\d+%\])?$").unwrap());
+/// pytest-rerunfailures' classic verbose rerun line: `tests/a.py::test_x RERUN [ 50%]`.
+static PYTEST_RERUN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([^\r\n]+::[^\r\n]+) RERUN(?: +\[ *\d+%\])?$").unwrap());
+static PYTEST_DOTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:[^\s]+\.py +)?\.{3,}(?: +\[ *\d+%\])?$").unwrap());
+/// pytest-xdist's verbose result line: `[gw0] [ 50%] PASSED tests/a.py::test_x `.
+static XDIST_PASS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[gw\d+\] \[ *\d+%\] PASSED ([^\s][^\r\n]*::[^\r\n]*?) ?$").unwrap()
+});
+/// pytest-rerunfailures' rerun line under pytest-xdist: `[gw0] [ 50%] RERUN tests/a.py::test_x `.
+static XDIST_RERUN: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\[gw\d+\] \[ *\d+%\] RERUN ([^\s][^\r\n]*::[^\r\n]*?) ?$").unwrap()
+});
+/// pytest-xdist's verbose start line: the node id followed by one space.
+static XDIST_START: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^([^\s\[][^\r\n]*::[^\r\n]*[^\s]) $").unwrap());
+static VITEST_PASS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s*[✓✔] .+ \(\d+ tests?\) \d+(?:\.\d+)?m?s$").unwrap());
+/// libtest's pretty format for one passing test, doctests included.
+static CARGO_TEST_OK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^test [^\r\n]+ \.\.\. ok$").unwrap());
+/// Cargo's right-aligned progress status for one package.
+static CARGO_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^ *(Compiling|Checking) [^\s]+ v[0-9][^\s]*(?: \([^\r\n]+\))?$").unwrap()
+});
+
+/// libtest's result line of a test binary without failures.
+static CARGO_RESULT_OK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in \d+(?:\.\d+)?s$").unwrap()
+});
+/// libtest's pretty format for one ignored test, with or without a reason.
+static CARGO_TEST_IGNORED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^test [^\r\n]+ \.\.\. ignored(?:, [^\r\n]*)?$").unwrap());
+static CARGO_RUNNING_TESTS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^running (\d+) tests?$").unwrap());
+/// Cargo's start line of a test binary or of the doctests of a package.
+static CARGO_TEST_TARGET: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^ *(?:Running (?:unittests )?[^\s]+ \([^\r\n]+\)|Running [^\s]*target[/\\][^\s]+|Doc-tests [^\s]+)$",
+    )
+    .unwrap()
+});
+/// libtest's result line of a test binary with failures; it ends a failure report.
+static CARGO_RESULT_FAILED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^test result: FAILED\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?$").unwrap()
+});
+static CARGO_FINISHED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ *Finished [^\r\n]+$").unwrap());
+
+/// A hunk header of a two-way diff; combined diffs (`@@@`) never match.
+static GIT_HUNK: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@").unwrap());
+static GIT_INDEX: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}(?: [0-7]{6})?$").unwrap()
+});
+/// `git log`'s first header line: the full SHA-1 or SHA-256 hash and optional refs.
+static GIT_COMMIT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^commit ([0-9a-f]{40}|[0-9a-f]{64})((?: \([^\r\n]*\))?)$").unwrap()
+});
+/// npm's `--loglevel http` (or more verbose) line of a successful request or a cache hit.
+static NPM_HTTP_OK: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^npm http (?:fetch (?:GET|HEAD|POST|PUT) (?:2\d\d|304) [^\s]+|cache [^\s]+)(?: [^\r\n]*)?$")
+        .unwrap()
+});
+/// npm's deprecation warning: the package spec, then npm's message for it.
+static NPM_DEPRECATED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^npm warn deprecated (\S+@\S*): (\S[^\r\n]*)$").unwrap());
+/// npm's funding count, which the line "run npm fund" below it only explains.
+static NPM_FUNDING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\d+ packages? (?:is|are) looking for funding$").unwrap());
+const NPM_FUND_HINT: &str = "  run `npm fund` for details";
+/// The fixed advice npm prints below the vulnerability count of an install.
+const NPM_AUDIT_ADVICE: [&str; 8] = [
+    "To address issues that do not require attention, run:",
+    "To address all issues possible (including breaking changes), run:",
+    "To address all issues (including breaking changes), run:",
+    "  npm audit fix",
+    "  npm audit fix --force",
+    "Some issues need review, and may require choosing",
+    "a different dependency.",
+    "Run `npm audit` for details.",
+];
+/// A stack frame line of Node.js, the JVM or .NET (the code after `at` varies).
+static TRACE_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+at \S[^\r\n]*$").unwrap());
+/// pip's progress bar of one download (Unicode or ASCII).
+static PIP_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^ +[━╸╺\-]+ [\d.]+/[\d.]+ [kMGT]?i?B [\d.]+ [kMGT]?i?B/s(?: +(?:eta +)?[\d:]+)?$")
+        .unwrap()
+});
+/// pip's metadata fetch below a `Collecting` line.
+static PIP_METADATA: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^  (?:Downloading|Using cached) ([^\s]+)\.metadata(?: \([^()]*\))?$").unwrap()
+});
+/// pip's download (or cache use) of a whole file with its size.
+static PIP_FILE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:Downloading|Using cached) ([^\s]+) \([^()]*\)$").unwrap());
+static PY_FRAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"^  File "([^"]+)", line \d+, in [^\r\n]+$"#).unwrap());
+/// Third-party packages, the frozen import machinery and the standard library.
+static PY_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)[/\\](?:site|dist)-packages[/\\]|^<frozen |[/\\]lib[/\\]python3[\d.]*[/\\]|[/\\]python3\d*[/\\]lib[/\\]|[/\\]pythoncore-[^/\\]+[/\\]lib[/\\]")
+        .unwrap()
+});
+static NODE_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+at (?:[^\r\n]* \()?(?:node:[^\r\n]*|[^\r\n]*[/\\]node_modules[/\\][^\r\n]*)$")
+        .unwrap()
+});
+static JVM_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^\s+at (?:java|javax|jdk|sun|com\.sun|kotlin|kotlinx|scala)\.[^\s(]+\([^\r\n]*\)$")
+        .unwrap()
+});
+static DOTNET_LIBRARY: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+at (?:System|Microsoft)\.[^\r\n]+$").unwrap());
+/// A numbered frame of a Rust backtrace, optionally with its address.
+static RUST_FRAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^ *\d+: (?:0x[0-9a-f]+ - )?([^\s][^\r\n]*)$").unwrap());
+static RUST_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ +at [^\r\n]+$").unwrap());
+/// Sources of the Rust toolchain (`/rustc/<hash>/library`) or of a crate from a registry.
+static RUST_LIBRARY_PATH: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"[/\\]rustc[/\\][0-9a-f]{40}[/\\]|[/\\]\.cargo[/\\]registry[/\\]").unwrap()
+});
+/// Symbols of the Rust runtime, the standard library and the platform start-up code.
+const RUST_LIBRARY: [&str; 17] = [
+    "std::",
+    "core::",
+    "alloc::",
+    "<std::",
+    "<core::",
+    "<alloc::",
+    "test::",
+    "<test::",
+    "rust_begin_unwind",
+    "__rust",
+    "__libc_start",
+    "_start",
+    "__scrt_common_main",
+    "mainCRTStartup",
+    "__tmainCRTStartup",
+    "BaseThreadInitThunk",
+    "RtlUserThreadStart",
+];
+
+pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+    if format == Format::Raw {
+        return (input.to_owned(), 0);
+    }
+    match format {
+        Format::Json => return json_whitespace(input, policy),
+        Format::GitDiff => return git_view(input, policy, false),
+        Format::GitLog => return git_view(input, policy, true),
+        Format::Trace => return trace_view(input, policy),
+        _ => {}
+    }
+    let view = line_view(input, format, policy);
+    if format == Format::Cargo
+        && !policy.no_summary
+        && let Some(summary) = cargo_test_success(input, policy)
+        && marked_len(&summary) < marked_len(&view)
+    {
+        return summary;
+    }
+    view
+}
+
+/// Length of a view once `compact` has prepended its recovery marker (handles are
+/// 32 bytes), so two candidates are compared by what would actually be emitted.
+fn marked_len(view: &(String, usize)) -> usize {
+    let marker = if view.1 > 0 {
+        format!(
+            "[nikyu: {} lines omitted; original={}; use nikyu read]\n",
+            view.1,
+            "0".repeat(32)
+        )
+        .len()
+    } else {
+        0
+    };
+    view.0.len() + marker
+}
+
+/// libtest's line of a passing test. A line that is an ignored test whose reason
+/// happens to end in `... ok` is not one.
+fn is_test_ok(line: &str) -> bool {
+    CARGO_TEST_OK.is_match(line) && !CARGO_TEST_IGNORED.is_match(line)
+}
+
+/// The line at the start of `rest`, including its line break.
+fn next_line(rest: &str) -> &str {
+    rest.find('\n').map_or(rest, |end| &rest[..=end])
+}
+
+fn strip(raw: &str) -> &str {
+    raw.trim_end_matches(['\r', '\n'])
+}
+
+/// Lines and bytes of the run of unprotected lines from byte `pos` (one-based line
+/// `line`) that all satisfy `member`, which sees each raw line.
+fn run_at(
+    input: &str,
+    pos: usize,
+    line: usize,
+    policy: &Policy,
+    mut member: impl FnMut(&str) -> bool,
+) -> (usize, usize) {
+    let (mut lines, mut bytes) = (0, 0);
+    for raw in input[pos..].split_inclusive('\n') {
+        if policy.protects(line + lines, raw) || !member(raw) {
+            break;
+        }
+        lines += 1;
+        bytes += raw.len();
+    }
+    (lines, bytes)
+}
+
+/// Where the lines before the current one stand in libtest's closing list of failed
+/// tests: `failures:`, the indented names, an empty line, then `test result:`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReportTail {
+    Other,
+    Header,
+    Names,
+    Blank,
+}
+
+impl ReportTail {
+    fn next(self, line: &str) -> Self {
+        if line == "failures:" {
+            return Self::Header;
+        }
+        match self {
+            Self::Header | Self::Names if line.len() > 4 && line.starts_with("    ") => Self::Names,
+            Self::Names if line.is_empty() => Self::Blank,
+            _ => Self::Other,
+        }
+    }
+}
+
+/// Drops or collapses recognized lines one by one; everything else stays verbatim.
+///
+/// Walks the input once without an index of its lines: memory stays proportional to
+/// the input, not to its line count (16 MiB of one-byte lines would otherwise need
+/// 256 MiB of line slices). Look-ahead rescans from the current byte offset.
+fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+    let lines = || input.split_inclusive('\n');
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0;
+    let mut protected_section = false;
+    // A test that pytest-rerunfailures had to rerun is a flaky signal, so every
+    // line of a node id with a RERUN line (classic `<id> RERUN [ n%]` or xdist
+    // `[gwN] [ n%] RERUN <id> `) stays verbatim: its RERUN lines (never matched by
+    // a drop rule), its start lines, and its final PASSED line. Passing tests
+    // without a rerun are omitted as before.
+    let (rerun, mut xdist_passed): (HashSet<&str>, HashMap<&str, usize>) =
+        if format == Format::Pytest {
+            let node_ids = |re: &'static LazyLock<Regex>| {
+                lines()
+                    .filter_map(|raw| re.captures(strip(raw)))
+                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
+            };
+            let rerun: HashSet<&str> = node_ids(&PYTEST_RERUN)
+                .chain(node_ids(&XDIST_RERUN))
+                .collect();
+            // An xdist start line is only omitted when the same node id also has a
+            // PASSED result line, and each result line pays for one start line only; a
+            // test that never reported (a crashed worker) keeps its start line.
+            let mut passed: HashMap<&str, usize> = HashMap::new();
+            for id in node_ids(&XDIST_PASS).filter(|id| !rerun.contains(id)) {
+                *passed.entry(id).or_default() += 1;
+            }
+            (rerun, passed)
+        } else {
+            (HashSet::new(), HashMap::new())
+        };
+    // pip names each file it fetches twice: as `.metadata` under its `Collecting`
+    // line and again when it downloads the file itself. The second one is omitted.
+    let mut pip_metadata: HashSet<&str> = HashSet::new();
+    let mut tail = ReportTail::Other;
+    let (mut pos, mut i) = (0, 0);
+    while pos < input.len() {
+        let raw = next_line(&input[pos..]);
+        let line = strip(raw);
+        let protected = policy.protects(i + 1, raw);
+        let before = tail;
+        tail = tail.next(line);
+        if matches!(format, Format::Pytest | Format::Vitest)
+            && (line.contains("FAILURES")
+                || line.contains("ERRORS")
+                || line.contains("warnings summary")
+                || line.contains("short test summary")
+                || line.contains("Failed Tests")
+                || line.contains("Unhandled Errors")
+                || line.trim_start().starts_with("FAIL "))
+        {
+            protected_section = true;
+        }
+        // libtest's failure report: captured output, panics, and the failed names.
+        if format == Format::Cargo && line == "failures:" {
+            protected_section = true;
+        }
+        let eligible = !protected && !protected_section;
+        if format == Format::Pip
+            && let Some(file) = PIP_METADATA.captures(line).and_then(|c| c.get(1))
+        {
+            pip_metadata.insert(file.as_str());
+        }
+        let drop_line = eligible
+            && match format {
+                Format::Pytest => {
+                    let passed_once = |re: &LazyLock<Regex>| {
+                        re.captures(line).is_some_and(|c| !rerun.contains(&c[1]))
+                    };
+                    passed_once(&PYTEST_PASS)
+                        || PYTEST_DOTS.is_match(line)
+                        || passed_once(&XDIST_PASS)
+                        || XDIST_START.captures(line).is_some_and(|c| {
+                            match xdist_passed.get_mut(&c[1]) {
+                                Some(left) if *left > 0 => {
+                                    *left -= 1;
+                                    true
+                                }
+                                _ => false,
+                            }
+                        })
+                }
+                Format::Vitest => VITEST_PASS.is_match(line),
+                Format::Cargo => is_test_ok(line),
+                Format::GitStatus => {
+                    // Only the exact standard advice syntax; paths and status are retained.
+                    (input.starts_with("On branch ") || input.starts_with("HEAD detached "))
+                        && line.starts_with("  (use \"git ")
+                        && line.ends_with(')')
+                }
+                Format::Pip => {
+                    PIP_PROGRESS.is_match(line)
+                        || PIP_FILE
+                            .captures(line)
+                            .is_some_and(|c| pip_metadata.contains(&c[1]))
+                }
+                _ => false,
+            };
+        if drop_line {
+            removed += 1;
+            pos += raw.len();
+            i += 1;
+            continue;
+        }
+        // A run of Cargo progress lines becomes one counted marker line.
+        if eligible && format == Format::Cargo && CARGO_PROGRESS.is_match(line) {
+            let mut counts = [0usize; 2];
+            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
+                match CARGO_PROGRESS.captures(strip(next)) {
+                    Some(status) => {
+                        counts[usize::from(&status[1] == "Checking")] += 1;
+                        true
+                    }
+                    None => false,
+                }
+            });
+            if run >= 3 {
+                let detail: Vec<String> = ["Compiling", "Checking"]
+                    .iter()
+                    .zip(counts)
+                    .filter(|(_, count)| *count > 0)
+                    .map(|(status, count)| format!("{status} {count}"))
+                    .collect();
+                out.push_str(&format!(
+                    "[nikyu: {run} cargo progress lines collapsed: {}]\n",
+                    detail.join(", ")
+                ));
+                removed += run;
+                pos += bytes;
+                i += run;
+                continue;
+            }
+        }
+        // A run of successful npm HTTP requests and cache hits becomes one counted line.
+        if eligible && format == Format::Npm && NPM_HTTP_OK.is_match(line) {
+            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
+                NPM_HTTP_OK.is_match(strip(next))
+            });
+            if run >= 3 {
+                out.push_str(&format!(
+                    "[nikyu: {run} successful npm http requests and cache hits omitted]\n"
+                ));
+                removed += run;
+                pos += bytes;
+                i += run;
+                continue;
+            }
+        }
+        // A run of deprecation warnings states each distinct message once, followed by
+        // every package version it applies to.
+        if eligible && format == Format::Npm && NPM_DEPRECATED.is_match(line) {
+            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
+                NPM_DEPRECATED.is_match(strip(next))
+            });
+            match group_deprecations(&input[pos..pos + bytes]) {
+                Some((grouped, omitted)) => {
+                    out.push_str(&grouped);
+                    removed += omitted;
+                }
+                None => out.push_str(&input[pos..pos + bytes]),
+            }
+            pos += bytes;
+            i += run;
+            continue;
+        }
+        // The explanation of the funding count and the advice below the vulnerability
+        // count are the same fixed text on every install.
+        if eligible
+            && format == Format::Npm
+            && line == NPM_FUND_HINT
+            && previous_line(input, pos).is_some_and(|before| NPM_FUNDING.is_match(before))
+        {
+            removed += 1;
+            pos += raw.len();
+            i += 1;
+            continue;
+        }
+        if eligible && format == Format::Npm && NPM_AUDIT_ADVICE.contains(&line) {
+            let (_, bytes) = run_at(input, pos, i + 1, policy, |next| {
+                let next = strip(next);
+                next.is_empty() || NPM_AUDIT_ADVICE.contains(&next)
+            });
+            // The advice ends with its last line; blank lines after it stay.
+            let (mut lines, mut kept, mut offset) = (0, 0, 0);
+            for (k, advice) in input[pos..pos + bytes].split_inclusive('\n').enumerate() {
+                offset += advice.len();
+                if !strip(advice).is_empty() {
+                    (lines, kept) = (k + 1, offset);
+                }
+            }
+            removed += lines;
+            pos += kept;
+            i += lines;
+            continue;
+        }
+        // Ruff's concise format and explicit log mode support consecutive exact
+        // repeats. Never deduplicate across intervening events or protected lines.
+        if eligible && matches!(format, Format::Logs | Format::Ruff) && !line.trim().is_empty() {
+            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
+            if run >= 3 {
+                push_repeat(&mut out, raw, run);
+                removed += run - 1;
+                pos += bytes;
+                i += run;
+                continue;
+            }
+        }
+        out.push_str(raw);
+        if protected_section
+            && format == Format::Cargo
+            && CARGO_RESULT_FAILED.is_match(line)
+            && before == ReportTail::Blank
+        {
+            protected_section = false;
+        }
+        pos += raw.len();
+        i += 1;
+    }
+    (out, removed)
+}
+
+/// The line before byte `pos`, without its line break.
+fn previous_line(input: &str, pos: usize) -> Option<&str> {
+    let before = input[..pos].strip_suffix('\n')?;
+    Some(strip(before.rsplit('\n').next()?))
+}
+
+/// One deprecation message with the package versions it applies to.
+struct Deprecation<'a> {
+    message: &'a str,
+    /// The first line of the message, kept when it stands alone.
+    first: &'a str,
+    /// Each package spec with the number of times it was reported.
+    specs: Vec<(&'a str, usize)>,
+}
+
+/// Groups a run of `npm warn deprecated <package>@<version>: <message>` lines by message,
+/// in the order the messages first appear:
+/// `npm warn deprecated a@1, b@2 (2x): <message>`. Every package version, its count and
+/// every message stays; only the repetition of the text and the order between
+/// different messages is lost. Returns the lines and how many fewer there are, or
+/// `None` when no message repeats.
+fn group_deprecations(run: &str) -> Option<(String, usize)> {
+    let mut groups: Vec<Deprecation> = Vec::new();
+    let mut by_message: HashMap<&str, usize> = HashMap::new();
+    let mut by_spec: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut lines = 0;
+    for raw in run.split_inclusive('\n') {
+        let found = NPM_DEPRECATED.captures(strip(raw))?;
+        let (spec, message) = (found.get(1)?.as_str(), found.get(2)?.as_str());
+        let group = *by_message.entry(message).or_insert_with(|| {
+            groups.push(Deprecation {
+                message,
+                first: raw,
+                specs: Vec::new(),
+            });
+            groups.len() - 1
+        });
+        let specs = &mut groups[group].specs;
+        let slot = *by_spec.entry((group, spec)).or_insert_with(|| {
+            specs.push((spec, 0));
+            specs.len() - 1
+        });
+        specs[slot].1 += 1;
+        lines += 1;
+    }
+    if groups.len() == lines {
+        return None;
+    }
+    let mut out = String::with_capacity(run.len());
+    for group in &groups {
+        if group.specs.len() == 1 && group.specs[0].1 == 1 {
+            out.push_str(group.first);
+            continue;
+        }
+        let specs: Vec<String> = group
+            .specs
+            .iter()
+            .map(|&(spec, count)| match count {
+                1 => spec.to_owned(),
+                _ => format!("{spec} ({count}x)"),
+            })
+            .collect();
+        out.push_str(&format!(
+            "npm warn deprecated {}: {}",
+            specs.join(", "),
+            group.message
+        ));
+        out.push_str(if group.first.ends_with("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
+    }
+    Some((out, lines - groups.len()))
+}
+
+/// One occurrence of a line repeated `run` times, then the count of the others.
+fn push_repeat(out: &mut String, raw: &str, run: usize) {
+    out.push_str(raw);
+    if !raw.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "[nikyu: previous line repeated {} more times]\n",
+        run - 1
+    ));
+}
+
+/// One libtest block between its `running N tests` line and its `test result:` line.
+struct TestBlock {
+    expected: usize,
+    passed: usize,
+    ignored: usize,
+    ignored_lines: String,
+}
+
+/// Summary view of a `cargo test` run in which every test binary passed.
+///
+/// Kept: the totals, each `Finished` line, every ignored test line (name and reason)
+/// and the `test result:` line of each binary that ran tests, so counts and durations
+/// stay exact. Omitted: passing-test lines, `running N tests` lines, `Running` and
+/// `Doc-tests` lines, progress lines and binaries that ran nothing (counted).
+///
+/// Kept lines are appended exactly as they were, an unterminated last line included.
+///
+/// Every non-blank line must be recognized and every count must add up (a block's
+/// `ok` and `ignored` lines against its result line, and its `running` line against
+/// both). Anything else returns `None` so the line-based view applies instead: a
+/// failure, a warning, captured output, a truncated run or a protected line.
+/// Returns the view and the number of omitted lines.
+fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
+    let mut kept = String::new();
+    let mut kept_lines = 0;
+    let mut block: Option<TestBlock> = None;
+    // passed, ignored, measured, filtered out
+    let mut totals = [0usize; 4];
+    // test binaries in total, and those that executed at least one passing test
+    let (mut ran, mut executed) = (0usize, 0usize);
+    // a test target announced by cargo whose `running N tests` line has not arrived yet
+    let mut pending = false;
+    let mut total_lines = 0;
+    for (i, raw) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        if policy.protects(i + 1, raw) {
+            return None;
+        }
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() || CARGO_PROGRESS.is_match(line) {
+            continue;
+        }
+        if CARGO_FINISHED.is_match(line) {
+            kept.push_str(raw);
+            kept_lines += 1;
+        } else if CARGO_TEST_TARGET.is_match(line) {
+            if block.is_some() || pending {
+                return None;
+            }
+            pending = true;
+        } else if let Some(c) = CARGO_RUNNING_TESTS.captures(line) {
+            if block.is_some() {
+                return None;
+            }
+            pending = false;
+            block = Some(TestBlock {
+                expected: c[1].parse().ok()?,
+                passed: 0,
+                ignored: 0,
+                ignored_lines: String::new(),
+            });
+        } else if is_test_ok(line) {
+            block.as_mut()?.passed += 1;
+        } else if CARGO_TEST_IGNORED.is_match(line) {
+            let open = block.as_mut()?;
+            open.ignored += 1;
+            open.ignored_lines.push_str(raw);
+            kept_lines += 1;
+        } else {
+            let c = CARGO_RESULT_OK.captures(line)?;
+            let open = block.take()?;
+            let counts: Vec<usize> = (1..=4).map(|k| c[k].parse().ok()).collect::<Option<_>>()?;
+            let (passed, ignored, measured) = (counts[0], counts[1], counts[2]);
+            // Benchmarks are not part of `cargo test`, and no record can back a measured count.
+            if measured != 0
+                || (open.passed, open.ignored) != (passed, ignored)
+                || open.expected != passed.checked_add(ignored)?
+            {
+                return None;
+            }
+            ran += 1;
+            executed += usize::from(passed > 0);
+            if counts.iter().any(|&n| n != 0) {
+                kept.push_str(&open.ignored_lines);
+                kept.push_str(raw);
+                kept_lines += 1;
+            }
+            for (total, n) in totals.iter_mut().zip(&counts) {
+                *total = total.checked_add(*n)?;
+            }
+        }
+    }
+    let omitted = total_lines - kept_lines;
+    let [passed, ignored, measured, filtered] = totals;
+    // A run that executed no test is not an "all passed" run (for example a filter
+    // that matched nothing): the line-based view keeps its result lines as they are.
+    if block.is_some() || pending || ran == 0 || omitted == 0 || passed == 0 {
+        return None;
+    }
+    let head = format!(
+        "cargo test: all passed: {passed} passed, 0 failed, {ignored} ignored, {measured} measured, {filtered} filtered out; {executed} of {ran} test binaries ran tests\n"
+    );
+    Some((head + &kept, omitted))
+}
+
+/// Unchanged lines of a hunk waiting for the next changed line or the hunk's end.
+#[derive(Default)]
+struct ContextRun {
+    start: usize,
+    first_end: usize,
+    last_start: usize,
+    end: usize,
+    lines: usize,
+    protected: bool,
+}
+
+impl ContextRun {
+    fn push(&mut self, start: usize, len: usize, protected: bool) {
+        if self.lines == 0 {
+            self.start = start;
+            self.first_end = start + len;
+        }
+        self.last_start = start;
+        self.end = start + len;
+        self.lines += 1;
+        self.protected |= protected;
+    }
+
+    /// Emits the run, keeping one unchanged line next to each changed line. A gap
+    /// between two changes keeps a counted marker, so changes never look adjacent;
+    /// gaps of fewer than two lines are kept as they are. Returns the omitted lines.
+    fn flush(
+        &mut self,
+        out: &mut String,
+        input: &str,
+        after_change: bool,
+        before_change: bool,
+    ) -> usize {
+        let run = std::mem::take(self);
+        if run.lines == 0 {
+            return 0;
+        }
+        let kept = usize::from(after_change) + usize::from(before_change);
+        let omitted = run.lines.saturating_sub(kept);
+        let middle = after_change && before_change;
+        if run.protected || kept == 0 || omitted == 0 || (middle && omitted < 2) {
+            out.push_str(&input[run.start..run.end]);
+            return 0;
+        }
+        if after_change {
+            out.push_str(&input[run.start..run.first_end]);
+        }
+        if middle {
+            out.push_str(&format!("[nikyu: {omitted} unchanged lines]\n"));
+        }
+        if before_change {
+            out.push_str(&input[run.last_start..run.end]);
+        }
+        omitted
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GitState {
+    /// Not inside the diff of a file (commit headers, messages, unknown text).
+    Outside,
+    /// After `diff --git`, before the first hunk: `index`, `---` and `+++` lines.
+    Header,
+    /// Between the hunks of one file.
+    Body,
+    /// Inside a hunk, with the old and new line counts still expected.
+    Hunk { old: usize, new: usize },
+}
+
+/// `git diff` (and the patches of `git log -p` or `git show`): keeps every
+/// `diff --git` line, every extended header except `index`, every hunk header,
+/// every changed line and one unchanged line next to each change. Omitted: `index`
+/// lines, `---`/`+++` lines that only repeat the paths of their `diff --git`
+/// line, and unchanged lines further away from a change (a gap between two changes
+/// becomes a counted marker). Hunks are tracked by their line counts, so a changed
+/// line that looks like a header is never mistaken for one. A hunk line that does
+/// not fit its counts leaves the whole input unchanged.
+///
+/// With `log`, every standard `git log` commit header (`commit`, optional
+/// `Merge:`, `Author:`, `Date:` and the empty line) becomes one line with the
+/// first 12 digits of the hash, the refs, the merge parents, author and date, and
+/// the message loses its four-space indentation. Other layouts stay unchanged.
+fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0;
+    let mut state = GitState::Outside;
+    let mut diff_line = "";
+    // A `---` line held back until the next line shows whether it repeats the paths.
+    let mut minus: Option<&str> = None;
+    let mut context = ContextRun::default();
+    let mut after_change = false;
+    let mut message = false;
+    let (mut pos, mut i) = (0, 0);
+    while pos < input.len() {
+        let start = pos;
+        let raw = next_line(&input[pos..]);
+        let line = strip(raw);
+        let protected = policy.protects(i + 1, raw);
+        pos += raw.len();
+        i += 1;
+        if let GitState::Hunk { old, new } = &mut state {
+            match line.as_bytes().first() {
+                // An empty line is an unchanged empty line whose space was stripped.
+                None | Some(b' ') => {
+                    if *old == 0 || *new == 0 {
+                        return (input.to_owned(), 0);
+                    }
+                    *old -= 1;
+                    *new -= 1;
+                    context.push(start, raw.len(), protected);
+                }
+                Some(&marker @ (b'-' | b'+')) => {
+                    let left = if marker == b'-' { old } else { new };
+                    if *left == 0 {
+                        return (input.to_owned(), 0);
+                    }
+                    *left -= 1;
+                    removed += context.flush(&mut out, input, after_change, true);
+                    after_change = true;
+                    out.push_str(raw);
+                }
+                // "\ No newline at end of file" belongs to the line before it.
+                Some(b'\\') => {
+                    removed += context.flush(&mut out, input, after_change, true);
+                    out.push_str(raw);
+                }
+                _ => return (input.to_owned(), 0),
+            }
+            if state == (GitState::Hunk { old: 0, new: 0 }) {
+                removed += context.flush(&mut out, input, after_change, false);
+                state = GitState::Body;
+            }
+            continue;
+        }
+        let held = minus.take();
+        if line.starts_with("diff --git ") {
+            out.push_str(held.unwrap_or(""));
+            state = GitState::Header;
+            diff_line = line;
+            message = false;
+            out.push_str(raw);
+            continue;
+        }
+        if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
+            out.push_str(held.unwrap_or(""));
+            state = GitState::Outside;
+            out.push_str(raw);
+            continue;
+        }
+        if state != GitState::Outside
+            && let Some(hunk) = GIT_HUNK.captures(line)
+        {
+            out.push_str(held.unwrap_or(""));
+            let count = |k: usize| hunk.get(k).map_or(Some(1), |m| m.as_str().parse().ok());
+            let (Some(old), Some(new)) = (count(1), count(2)) else {
+                return (input.to_owned(), 0);
+            };
+            state = if old == 0 && new == 0 {
+                GitState::Body
+            } else {
+                GitState::Hunk { old, new }
+            };
+            after_change = false;
+            out.push_str(raw);
+            continue;
+        }
+        if state == GitState::Header && !protected {
+            if held.is_none() && GIT_INDEX.is_match(line) {
+                removed += 1;
+                continue;
+            }
+            if held.is_none() && line.starts_with("--- ") {
+                minus = Some(raw);
+                continue;
+            }
+            if let (Some(old), Some(new)) = (held, line.strip_prefix("+++ ")) {
+                let old = &strip(old)[4..];
+                if diff_line.strip_prefix("diff --git ") == Some(format!("{old} {new}").as_str()) {
+                    removed += 2;
+                    continue;
+                }
+            }
+        }
+        out.push_str(held.unwrap_or(""));
+        if log
+            && !protected
+            && let Some((header, lines, bytes)) = commit_header(input, start, i, policy)
+        {
+            out.push_str(&header);
+            removed += lines - 1;
+            pos = start + bytes;
+            i += lines - 1;
+            state = GitState::Outside;
+            message = true;
+            continue;
+        }
+        if message && !protected && (line.is_empty() || line.starts_with("    ")) {
+            out.push_str(raw.strip_prefix("    ").unwrap_or(raw));
+            continue;
+        }
+        message = false;
+        out.push_str(raw);
+    }
+    if let GitState::Hunk { .. } = state {
+        removed += context.flush(&mut out, input, after_change, false);
+    }
+    out.push_str(minus.unwrap_or(""));
+    (out, removed)
+}
+
+/// A standard `git log` commit header at byte `start` (one-based line `line`) as
+/// one line, with its line count and byte length; `None` for any other layout.
+fn commit_header(
+    input: &str,
+    start: usize,
+    line: usize,
+    policy: &Policy,
+) -> Option<(String, usize, usize)> {
+    let mut lines = input[start..].split_inclusive('\n');
+    let first = lines.next()?;
+    let commit = GIT_COMMIT.captures(strip(first))?;
+    let mut parts = vec![format!("commit {}{}", &commit[1][..12], &commit[2])];
+    let mut count = 1;
+    let mut bytes = first.len();
+    let mut next = |prefix: &str| {
+        let raw = lines.clone().next()?;
+        let text = strip(raw).strip_prefix(prefix)?;
+        if policy.protects(line + count, raw) {
+            return None;
+        }
+        lines.next();
+        count += 1;
+        bytes += raw.len();
+        Some(text)
+    };
+    if let Some(parents) = next("Merge: ") {
+        parts.push(format!("Merge: {parents}"));
+    }
+    parts.push(next("Author: ")?.to_owned());
+    parts.push(next("Date:   ")?.to_owned());
+    next("")?.is_empty().then_some(())?;
+    Some((parts.join(" | ") + "\n", count, bytes))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Family {
+    Python,
+    Node,
+    Jvm,
+    DotNet,
+    Rust,
+}
+
+/// The family of a frame line that belongs to a runtime or a third-party library.
+/// `rest` starts at the frame line; a Rust frame is also recognized by the
+/// `at` line after it (the toolchain's sources or a registry crate).
+fn library_frame(rest: &str) -> Option<Family> {
+    let mut lines = rest.split_inclusive('\n').map(strip);
+    let line = lines.next()?;
+    if let Some(frame) = PY_FRAME.captures(line) {
+        return PY_LIBRARY.is_match(&frame[1]).then_some(Family::Python);
+    }
+    if let Some(frame) = RUST_FRAME.captures(line) {
+        let runtime = RUST_LIBRARY
+            .iter()
+            .any(|prefix| frame[1].starts_with(prefix))
+            || lines
+                .next()
+                .is_some_and(|at| RUST_AT.is_match(at) && RUST_LIBRARY_PATH.is_match(at));
+        return runtime.then_some(Family::Rust);
+    }
+    if NODE_LIBRARY.is_match(line) {
+        Some(Family::Node)
+    } else if JVM_LIBRARY.is_match(line) {
+        Some(Family::Jvm)
+    } else if DOTNET_LIBRARY.is_match(line) {
+        Some(Family::DotNet)
+    } else {
+        None
+    }
+}
+
+/// A line that continues the frame before it: Python's source line (and its caret
+/// line), or Rust's `at file:line:column` line.
+fn continues_frame(family: Family, line: &str) -> bool {
+    match family {
+        Family::Python => line.starts_with("    ") && !line.trim().is_empty(),
+        Family::Rust => RUST_AT.is_match(line),
+        _ => false,
+    }
+}
+
+/// Python 3.11+ marks the failing expression under a source line with `~` and `^`.
+fn is_caret_line(line: &str) -> bool {
+    let marks = line.trim();
+    marks.contains('^') && marks.chars().all(|c| matches!(c, '^' | '~' | ' '))
+}
+
+/// Line count, byte length and protection of the frame starting at byte `pos`.
+fn frame_at(
+    input: &str,
+    pos: usize,
+    line: usize,
+    family: Family,
+    policy: &Policy,
+) -> (usize, usize, bool) {
+    let mut lines = input[pos..].split_inclusive('\n');
+    let Some(first) = lines.next() else {
+        return (0, 0, false);
+    };
+    let (mut count, mut bytes) = (1, first.len());
+    let mut protected = policy.protects(line, first);
+    for raw in lines {
+        if !continues_frame(family, strip(raw)) {
+            break;
+        }
+        protected |= policy.protects(line + count, raw);
+        count += 1;
+        bytes += raw.len();
+    }
+    (count, bytes, protected)
+}
+
+/// Stack traces of Python, Node.js, the JVM, .NET and Rust. Kept: every exception
+/// type and message, every `Caused by`, cause and context line, and every frame of
+/// user code. A run of four or more consecutive runtime or library frames of one
+/// family (standard library, `site-packages`, `node:internal`, `node_modules`,
+/// `java.`, `System.`, Rust's `std::`/`core::`) keeps its first and last frame,
+/// where user code calls in and where the error surfaced, around a counted marker.
+/// Python's `~~~^^^` caret lines and three or more identical consecutive lines are
+/// collapsed as well.
+fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0;
+    // Inside a Python frame: its `File` line and the indented source lines below it.
+    let mut in_py_frame = false;
+    let (mut pos, mut i) = (0, 0);
+    while pos < input.len() {
+        let raw = next_line(&input[pos..]);
+        let line = strip(raw);
+        let protected = policy.protects(i + 1, raw);
+        if !protected && in_py_frame && is_caret_line(line) {
+            removed += 1;
+            pos += raw.len();
+            i += 1;
+            continue;
+        }
+        in_py_frame = PY_FRAME.is_match(line) || (in_py_frame && line.starts_with("    "));
+        if !protected && let Some(family) = library_frame(&input[pos..]) {
+            // (start, lines, bytes) of the first and the last frame of the run.
+            let mut frames = 0;
+            let (mut scan, mut at) = (pos, i + 1);
+            let mut first = (0, 0, 0);
+            let mut last = (0, 0, 0);
+            while scan < input.len() && library_frame(&input[scan..]) == Some(family) {
+                let (lines, bytes, held) = frame_at(input, scan, at, family, policy);
+                if held {
+                    break;
+                }
+                if frames == 0 {
+                    first = (scan, lines, bytes);
+                }
+                last = (scan, lines, bytes);
+                frames += 1;
+                scan += bytes;
+                at += lines;
+            }
+            if frames >= 4 {
+                removed += push_frame(&mut out, input, first);
+                let indent = &line[..line.len() - line.trim_start().len()];
+                out.push_str(&format!(
+                    "{indent}[nikyu: {} library frames omitted]\n",
+                    frames - 2
+                ));
+                removed += (at - i - 1) - first.1 - last.1;
+                removed += push_frame(&mut out, input, last);
+                pos = scan;
+                i = at - 1;
+                in_py_frame = false;
+                continue;
+            }
+        }
+        if !protected && !line.trim().is_empty() {
+            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
+            if run >= 3 {
+                push_repeat(&mut out, raw, run);
+                removed += run - 1;
+                pos += bytes;
+                i += run;
+                continue;
+            }
+        }
+        out.push_str(raw);
+        pos += raw.len();
+        i += 1;
+    }
+    (out, removed)
+}
+
+/// Whether the text of a program's output contains a stack trace that
+/// `trace_view` knows: a Python traceback, a Rust panic or backtrace, or three
+/// consecutive `at` frame lines (Node.js, the JVM, .NET).
+pub(crate) fn looks_like_trace(input: &str) -> bool {
+    let mut frames = 0;
+    let mut lines = input.split_inclusive('\n').map(strip).peekable();
+    while let Some(line) = lines.next() {
+        if line == "Traceback (most recent call last):"
+            && lines.peek().is_some_and(|next| PY_FRAME.is_match(next))
+        {
+            return true;
+        }
+        if line == "stack backtrace:"
+            || line.starts_with("thread '") && line.contains("' panicked at ")
+        {
+            return true;
+        }
+        if line.trim_start().starts_with("at ") && TRACE_AT.is_match(line) {
+            frames += 1;
+            if frames == 3 {
+                return true;
+            }
+        } else {
+            frames = 0;
+        }
+    }
+    false
+}
+
+/// Emits one frame without its caret lines; returns how many were left out.
+fn push_frame(out: &mut String, input: &str, (start, _, bytes): (usize, usize, usize)) -> usize {
+    let mut omitted = 0;
+    for (k, raw) in input[start..start + bytes]
+        .split_inclusive('\n')
+        .enumerate()
+    {
+        if k > 0 && is_caret_line(strip(raw)) {
+            omitted += 1;
+        } else {
+            out.push_str(raw);
+        }
+    }
+    omitted
+}
+
+fn json_whitespace(input: &str, policy: &Policy) -> (String, usize) {
+    // Validate without converting numbers or round-tripping an object map.
+    // Preserve numeric spelling, duplicate keys, key order, and string bytes.
+    if serde_json::from_str::<serde::de::IgnoredAny>(input).is_err()
+        || input
+            .split_inclusive('\n')
+            .enumerate()
+            .any(|(i, line)| policy.protects(i + 1, line))
+    {
+        return (input.to_owned(), 0);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut removed = 0;
+    for c in input.chars() {
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+        } else if matches!(c, ' ' | '\t' | '\r' | '\n') {
+            removed += usize::from(c == '\n');
+        } else {
+            out.push(c);
+            in_string = c == '"';
+        }
+    }
+    (out, removed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Tokenizer;
+
+    const HANDLE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn marked_len_is_the_length_compact_emits() {
+        let input = "test a ... ok\n".repeat(30) + "done\n";
+        let policy = Policy::default();
+        let view = transform(&input, Format::Cargo, &policy);
+        let result = crate::compact(&input, Format::Cargo, Tokenizer::Estimate, HANDLE, &policy);
+        assert!(result.report.changed);
+        assert_eq!(marked_len(&view), result.content.len());
+    }
+
+    /// The summary replaces the line-based view only when it is shorter as emitted,
+    /// including the digits of its (larger) omission count in the marker.
+    #[test]
+    fn the_shorter_emitted_view_wins_over_the_unmarked_one() {
+        let policy = Policy::default();
+        let mut summary_wins = 0;
+        let mut view_wins = 0;
+        for blanks in 0..140 {
+            for filtered in [0, 9, 10, 99, 100] {
+                let input = format!(
+                    "    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.50s\n     Running unittests src/lib.rs (target/debug/deps/a-1)\n\nrunning 6 tests\n{}\ntest result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; {filtered} filtered out; finished in 10.00s\n{}",
+                    "test t ... ok\n".repeat(6),
+                    "\n".repeat(blanks)
+                );
+                let view = line_view(&input, Format::Cargo, &policy);
+                let Some(summary) = cargo_test_success(&input, &policy) else {
+                    continue;
+                };
+                let chosen = transform(&input, Format::Cargo, &policy);
+                let best = marked_len(&view).min(marked_len(&summary));
+                assert_eq!(
+                    marked_len(&chosen),
+                    best,
+                    "{blanks} blanks, {filtered} filtered"
+                );
+                if marked_len(&summary) < marked_len(&view) {
+                    summary_wins += 1;
+                } else {
+                    view_wins += 1;
+                }
+            }
+        }
+        assert!(
+            summary_wins > 0 && view_wins > 0,
+            "{summary_wins} {view_wins}"
+        );
+    }
+}

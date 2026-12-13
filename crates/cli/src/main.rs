@@ -1,0 +1,438 @@
+mod mcp;
+mod runner;
+
+use anyhow::{Context as _, Result, ensure};
+use clap::{Parser, Subcommand};
+use nikyu_core::{Compacted, Format, Policy, Tokenizer};
+use nikyu_store::Store;
+use std::{
+    ffi::OsString,
+    fs::File,
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+
+/// Like `println!`, but a closed stdout becomes an error (a broken pipe exits
+/// 0 in `main`) instead of a panic with exit code 101.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        writeln!(io::stdout(), $($arg)*)
+    };
+}
+
+pub const MAX_INPUT: usize = 16 * 1024 * 1024;
+
+#[derive(Parser, Debug)]
+#[command(
+    version,
+    about = "Local, recoverable context compression for LLM tools"
+)]
+struct Cli {
+    #[arg(long, global = true, env = "NIKYU_STORE")]
+    store: Option<PathBuf>,
+    #[arg(long, global = true, default_value = "default", env = "NIKYU_SESSION")]
+    session: String,
+    /// Text encoding, not a claim about an entire provider request.
+    #[arg(long, global = true, default_value = "cl100k_base")]
+    tokenizer: Tokenizer,
+    /// Original retention in seconds, per session.
+    #[arg(long, global = true, default_value_t = 86400)]
+    ttl_seconds: u64,
+    /// Session disk quota, including original content and metadata.
+    #[arg(long, global = true, default_value_t = 134217728)]
+    quota_bytes: u64,
+    /// Longest wait for a session lock held by another process (tests, slow disks).
+    #[arg(long, global = true, default_value_t = 5, hide = true)]
+    lock_timeout_seconds: u64,
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Compact a UTF-8 file or stdin (-); exact originals are stored locally.
+    Compact {
+        #[arg(default_value = "-")]
+        input: PathBuf,
+        #[arg(long, default_value = "raw")]
+        format: Format,
+        /// Emit content and metrics as JSON (metrics count content only).
+        #[arg(long)]
+        json: bool,
+        /// Retain all lines containing this literal string; repeatable.
+        #[arg(long)]
+        keep: Vec<String>,
+        /// Fail explicitly if safe compaction cannot satisfy this text-token budget.
+        #[arg(long)]
+        max_tokens: Option<usize>,
+    },
+    /// Run argv once; eligible output is buffered and compacted after exit.
+    Run {
+        /// Override conservative command detection; use raw for passthrough.
+        #[arg(long)]
+        format: Option<Format>,
+        /// Optional deadline in seconds; terminates the child process tree.
+        #[arg(long)]
+        timeout_seconds: Option<u64>,
+        #[arg(required = true, last = true)]
+        command: Vec<OsString>,
+    },
+    /// Recover an original from the current store/session.
+    Read {
+        handle: String,
+        /// One-based inclusive range, e.g. 80:130.
+        #[arg(long)]
+        lines: Option<String>,
+        #[arg(long, default_value_t = 1048576)]
+        max_bytes: usize,
+    },
+    /// Count UTF-8 text using the selected encoding.
+    Count {
+        #[arg(default_value = "-")]
+        input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Local recorded output savings; does not estimate your API bill.
+    Stats {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete only expired records in the selected session.
+    Prune,
+    /// Check store access, selected encoding, and supported capabilities.
+    Doctor,
+    /// Serve file compaction and recovery over MCP stdio, confined to one root.
+    Mcp {
+        #[arg(long, default_value = ".")]
+        root: PathBuf,
+    },
+}
+
+#[derive(Debug)]
+pub(crate) struct Context {
+    pub store: PathBuf,
+    pub session: String,
+    pub tokenizer: Tokenizer,
+    pub ttl: u64,
+    pub quota: u64,
+    pub lock_timeout: std::time::Duration,
+}
+
+impl Context {
+    pub fn open_store(&self) -> Result<Store> {
+        Ok(Store::open(&self.store, &self.session)?
+            .with_limits(self.ttl, self.quota)
+            .with_lock_timeout(self.lock_timeout))
+    }
+
+    pub fn compact(&self, input: &str, format: Format, policy: &Policy) -> Result<Compacted> {
+        self.compact_limited(input, format, policy, usize::MAX)
+    }
+
+    pub fn compact_limited(
+        &self,
+        input: &str,
+        format: Format,
+        policy: &Policy,
+        max_bytes: usize,
+    ) -> Result<Compacted> {
+        let (id, result) = self.prepare(input, format, policy, max_bytes)?;
+        // Persist before exposing a handle. Failure propagates to compact/MCP.
+        self.open_store()?.record(&id, input, &result)?;
+        Ok(result)
+    }
+
+    /// Compact several inputs without holding the store lock, then persist
+    /// them together under one lock. All or nothing; the command wrapper
+    /// emits every captured original when this fails.
+    pub fn compact_batch(
+        &self,
+        inputs: &[&str],
+        format: Format,
+        no_summary: bool,
+    ) -> Result<Vec<Compacted>> {
+        let policy = Policy {
+            no_summary,
+            ..Policy::default()
+        };
+        let prepared = inputs
+            .iter()
+            .map(|input| self.prepare(input, format, &policy, usize::MAX))
+            .collect::<Result<Vec<_>>>()?;
+        let entries: Vec<_> = prepared
+            .iter()
+            .zip(inputs)
+            .map(|((id, result), input)| (id.as_str(), *input, result))
+            .collect();
+        self.open_store()?.record_batch(&entries)?;
+        Ok(prepared.into_iter().map(|(_, result)| result).collect())
+    }
+
+    /// Validate and compact one input under a fresh handle; nothing is stored yet.
+    fn prepare(
+        &self,
+        input: &str,
+        format: Format,
+        policy: &Policy,
+        max_bytes: usize,
+    ) -> Result<(String, Compacted)> {
+        ensure!(
+            input.len() <= MAX_INPUT,
+            "input exceeds 16 MiB; select a smaller source range"
+        );
+        ensure!(
+            self.ttl > 0,
+            "ttl-seconds must be positive so recovery remains available"
+        );
+        ensure!(
+            policy.max_tokens.is_none() || self.tokenizer != Tokenizer::Estimate,
+            "a token budget requires a supported exact encoding"
+        );
+        // Every line contains "" and most contain " ": such a value would
+        // silently protect everything and disable compaction.
+        ensure!(
+            policy.keep.iter().all(|value| !value.trim().is_empty()),
+            "keep values must not be empty or whitespace-only; they would protect every line"
+        );
+        let id = nikyu_store::handle();
+        let result = nikyu_core::compact(input, format, self.tokenizer, &id, policy);
+        ensure!(
+            result.content.len() <= max_bytes,
+            "result exceeds byte limit; request a smaller line range"
+        );
+        ensure!(
+            result.report.within_budget,
+            "cannot fit protected output: {} text tokens required; budget is {}",
+            result.report.emitted_tokens,
+            policy.max_tokens.unwrap_or_default()
+        );
+        Ok((id, result))
+    }
+}
+
+/// Say what a session-lock timeout means for this command; other errors pass unchanged.
+pub(crate) fn explain_busy(error: anyhow::Error, outcome: &'static str) -> anyhow::Error {
+    if nikyu_store::is_busy(&error) {
+        error.context(outcome)
+    } else {
+        error
+    }
+}
+
+pub fn read_bounded(reader: impl Read, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() <= limit, "input exceeds byte limit ({limit})");
+    Ok(bytes)
+}
+
+fn input_text(path: &Path) -> Result<String> {
+    let bytes = if path == Path::new("-") {
+        read_bounded(io::stdin().lock(), MAX_INPUT)?
+    } else {
+        read_bounded(
+            File::open(path).with_context(|| format!("cannot open {}", path.display()))?,
+            MAX_INPUT,
+        )?
+    };
+    String::from_utf8(bytes)
+        .context("input is not UTF-8; use raw command passthrough for binary data")
+}
+
+const LINES_HINT: &str = "use --lines START:END with one-based inclusive line numbers, e.g. 80:130";
+
+/// Parse `--lines START:END` before touching the store, so a typo is reported first.
+fn parse_lines(spec: &str) -> Result<(usize, usize)> {
+    let invalid = || format!("invalid --lines {spec:?}; {LINES_HINT}");
+    let (start, end) = spec.split_once(':').with_context(invalid)?;
+    let start: usize = start.trim().parse().with_context(invalid)?;
+    let end: usize = end.trim().parse().with_context(invalid)?;
+    ensure!(start > 0 && end >= start, "{}", invalid());
+    Ok((start, end))
+}
+
+fn execute(cli: Cli) -> Result<i32> {
+    let store = match cli.store {
+        Some(path) => path,
+        None => {
+            let scope = match &cli.command {
+                Commands::Mcp { root } => root.canonicalize()?,
+                _ => std::env::current_dir()?.canonicalize()?,
+            };
+            let scope = scope
+                .to_str()
+                .context("project path must be valid Unicode")?;
+            directories::ProjectDirs::from("", "Foreseas", "Nikyu")
+                .context("cannot determine user data directory; provide --store")?
+                .data_local_dir()
+                .join(nikyu_store::hash(scope.as_bytes()))
+        }
+    };
+    let ctx = Context {
+        store,
+        session: cli.session,
+        tokenizer: cli.tokenizer,
+        ttl: cli.ttl_seconds,
+        quota: cli.quota_bytes,
+        lock_timeout: std::time::Duration::from_secs(cli.lock_timeout_seconds),
+    };
+    match cli.command {
+        Commands::Compact {
+            input,
+            format,
+            json,
+            keep,
+            max_tokens,
+        } => {
+            let text = input_text(&input)?;
+            let result = ctx
+                .compact(
+                    &text,
+                    format,
+                    &Policy {
+                        keep,
+                        max_tokens,
+                        ..Policy::default()
+                    },
+                )
+                .map_err(|e| {
+                    explain_busy(
+                        e,
+                        "no output emitted because the original could not be stored; retry or use a separate --session",
+                    )
+                })?;
+            if json {
+                out!("{}", serde_json::to_string(&result)?)?;
+            } else {
+                io::stdout().lock().write_all(result.content.as_bytes())?;
+            }
+        }
+        Commands::Run {
+            format,
+            timeout_seconds,
+            command,
+        } => return runner::run(&ctx, &command, format, timeout_seconds),
+        Commands::Read {
+            handle,
+            lines,
+            max_bytes,
+        } => {
+            let range = lines.as_deref().map(parse_lines).transpose()?;
+            let original = ctx
+                .open_store()?
+                .read(&handle)
+                .map_err(|e| explain_busy(e, "original not read; retry"))?;
+            let content = match range {
+                Some((start, end)) => {
+                    let content = nikyu_store::lines(&original, start, end)
+                        .with_context(|| format!("--lines {start}:{end} is out of range"))?;
+                    let last = original.split_inclusive('\n').count();
+                    if end > last {
+                        nikyu_store::warn!(
+                            "--lines {start}:{end} ends after the last line; returned lines {start}:{last}"
+                        );
+                    }
+                    content
+                }
+                None => original,
+            };
+            ensure!(
+                content.len() <= max_bytes,
+                "source exceeds max-bytes; request --lines START:END or increase --max-bytes"
+            );
+            io::stdout().lock().write_all(content.as_bytes())?;
+        }
+        Commands::Count { input, json } => {
+            let text = input_text(&input)?;
+            let count = ctx.tokenizer.count(&text);
+            if json {
+                out!(
+                    "{}",
+                    serde_json::json!({"tokenizer":ctx.tokenizer,"count_kind":ctx.tokenizer.count_kind(),"text_tokens":count,"bytes":text.len()})
+                )?;
+            } else {
+                out!(
+                    "{count} text tokens ({:?}, {})",
+                    ctx.tokenizer,
+                    ctx.tokenizer.count_kind()
+                )?;
+            }
+        }
+        Commands::Stats { json } => {
+            let stats = ctx
+                .open_store()?
+                .stats()
+                .map_err(|e| explain_busy(e, "stats unavailable; retry"))?;
+            if json {
+                out!("{}", serde_json::to_string(&stats)?)?;
+            } else {
+                out!(
+                    "Recorded outputs: {} | Compacted: {}",
+                    stats.records,
+                    stats.compactions
+                )?;
+                for (encoding, totals) in &stats.by_encoding {
+                    out!(
+                        "{encoding}: {} -> {} text tokens ({} saved)",
+                        totals.original_tokens,
+                        totals.emitted_tokens,
+                        totals.saved_tokens
+                    )?;
+                }
+                out!(
+                    "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
+                )?;
+            }
+        }
+        Commands::Prune => {
+            let removed = ctx
+                .open_store()?
+                .prune()
+                .map_err(|e| explain_busy(e, "nothing pruned; retry"))?;
+            out!("Removed {removed} expired records.")?;
+        }
+        Commands::Doctor => {
+            ctx.open_store()?
+                .stats()
+                .map_err(|e| explain_busy(e, "store check incomplete; retry"))?;
+            out!("Nikyu {}", env!("CARGO_PKG_VERSION"))?;
+            out!("Store: {} | Session: {}", ctx.store.display(), ctx.session)?;
+            out!(
+                "Encoding: {:?} ({})",
+                ctx.tokenizer,
+                ctx.tokenizer.count_kind()
+            )?;
+            out!(
+                "Formats: raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip"
+            )?;
+            out!("MCP: confined file access and recovery, no command execution")?;
+            out!(
+                "Originals: local, expires after {} seconds; session quota {} bytes",
+                ctx.ttl,
+                ctx.quota
+            )?;
+            out!(
+                "No network requests or telemetry. Host permissions still govern command execution."
+            )?;
+        }
+        Commands::Mcp { root } => mcp::serve(&ctx, &root)?,
+    }
+    Ok(0)
+}
+
+fn main() {
+    match execute(Cli::parse()) {
+        Ok(code) => std::process::exit(code),
+        Err(error) => {
+            if error
+                .downcast_ref::<io::Error>()
+                .is_some_and(|e| e.kind() == io::ErrorKind::BrokenPipe)
+            {
+                std::process::exit(0);
+            }
+            nikyu_store::warn!("{error:#}");
+            std::process::exit(2);
+        }
+    }
+}

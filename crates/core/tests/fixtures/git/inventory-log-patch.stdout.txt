@@ -1,0 +1,164 @@
+commit 0011d8d25057ba76c1d43d9ed1f502e7ea2912e9
+Merge: 311a09c 5888e65
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:42 2026 +0100
+
+    Merge branch 'feature'
+
+diff --git a/inventory/__init__.py b/inventory/__init__.py
+index 4fd7f33..dec278f 100644
+--- a/inventory/__init__.py
++++ b/inventory/__init__.py
+@@ -1 +1,2 @@
+ from .stock import Stock
++from .audit import audit
+
+commit 311a09ce90a184da9bb0f5bf5f9f33674cb25d98
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:42 2026 +0100
+
+    chore: raise the server timeout
+
+diff --git a/config/settings.toml b/config/settings.toml
+index 704eb83..55b9be0 100644
+--- a/config/settings.toml
++++ b/config/settings.toml
+@@ -1,4 +1,4 @@
+ [server]
+ port = 9090
+ host = "0.0.0.0"
+-timeout_seconds = 30
+\ No newline at end of file
++timeout_seconds = 60
+\ No newline at end of file
+
+commit c9149405e3e8edc35d268f1b2701579ac128d7f8
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:41 2026 +0100
+
+    docs: add usage section
+
+diff --git a/README.md b/README.md
+index d48aa4f..228484e 100644
+--- a/README.md
++++ b/README.md
+@@ -30,3 +30,7 @@ Line 27 of the documentation.
+ Line 28 of the documentation.
+ Line 29 of the documentation.
+ Line 30 of the documentation.
++
++## Usage
++
++Run the audit before every release.
+
+commit fc51eaf5d9f5a8948589f019ac962fb8aee02164
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:41 2026 +0100
+
+    fix(stock): correct step 7 and 30, drop step 45
+    
+    Step 7 doubled its increment and step 30 subtracted instead of adding.
+    Also renames the CSV import script and adds an audit helper.
+
+diff --git a/README.md b/README.md
+index 33acd68..d48aa4f 100644
+--- a/README.md
++++ b/README.md
+@@ -2,7 +2,7 @@
+ 
+ Line 1 of the documentation.
+ Line 2 of the documentation.
+-Line 3 of the documentation.
++Line three of the documentation.
+ Line 4 of the documentation.
+ Line 5 of the documentation.
+ Line 6 of the documentation.
+@@ -19,9 +19,9 @@ Line 16 of the documentation.
+ Line 17 of the documentation.
+ Line 18 of the documentation.
+ Line 19 of the documentation.
+-Line 20 of the documentation.
++Line twenty of the documentation.
+ Line 21 of the documentation.
+-Line 22 of the documentation.
++Line twenty-two of the documentation.
+ Line 23 of the documentation.
+ Line 24 of the documentation.
+ Line 25 of the documentation.
+diff --git a/config/settings.toml b/config/settings.toml
+index 6eb6537..704eb83 100644
+--- a/config/settings.toml
++++ b/config/settings.toml
+@@ -1,3 +1,4 @@
+ [server]
+-port = 8080
+-host = "127.0.0.1"
++port = 9090
++host = "0.0.0.0"
++timeout_seconds = 30
+\ No newline at end of file
+diff --git a/inventory/audit.py b/inventory/audit.py
+new file mode 100644
+index 0000000..9d5c036
+--- /dev/null
++++ b/inventory/audit.py
+@@ -0,0 +1,5 @@
++from .stock import Stock
++
++
++def audit(stock: Stock) -> bool:
++    return stock.value >= 0
+diff --git a/inventory/stock.py b/inventory/stock.py
+index 3bda896..828af29 100644
+--- a/inventory/stock.py
++++ b/inventory/stock.py
+@@ -21,7 +21,7 @@ class Stock:
+         return self.value + 6
+ 
+     def step_7(self):
+-        return self.value + 7
++        return self.value + 7 * 2
+ 
+     def step_8(self):
+         return self.value + 8
+@@ -90,7 +90,8 @@ class Stock:
+         return self.value + 29
+ 
+     def step_30(self):
+-        return self.value + 30
++        -- not a header, just text
++        return self.value - 30
+ 
+     def step_31(self):
+         return self.value + 31
+@@ -134,8 +135,6 @@ class Stock:
+     def step_44(self):
+         return self.value + 44
+ 
+-    def step_45(self):
+-        return self.value + 45
+ 
+     def step_46(self):
+         return self.value + 46
+diff --git a/scripts/import_csv.py b/scripts/import_csv.py
+new file mode 100644
+index 0000000..547040e
+--- /dev/null
++++ b/scripts/import_csv.py
+@@ -0,0 +1,5 @@
++import csv
++
++def run(path, delimiter=","):
++    with open(path, newline="") as f:
++        return list(csv.reader(f, delimiter=delimiter))
+diff --git a/scripts/old_import.py b/scripts/old_import.py
+deleted file mode 100644
+index 534ee05..0000000
+--- a/scripts/old_import.py
++++ /dev/null
+@@ -1,5 +0,0 @@
+-import csv
+-
+-def run(path):
+-    with open(path) as f:
+-        return list(csv.reader(f))

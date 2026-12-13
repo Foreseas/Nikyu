@@ -1,0 +1,36 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling memchr v2.8.3
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling serde_json v1.0.151
+   Compiling regex-syntax v0.8.11
+   Compiling anyhow v1.0.104
+   Compiling serde v1.0.229
+   Compiling itoa v1.0.18
+   Compiling aho-corasick v1.1.5
+   Compiling syn v3.0.6
+   Compiling regex-automata v0.4.18
+   Compiling serde_derive v1.0.229
+   Compiling regex v1.13.1
+   Compiling orders v0.1.0 (/tmp/nikyu-fixture/orders)
+warning: unused variable: `unused_discount`
+  --> src/lib.rs:16:9
+   |
+16 |     let unused_discount = 10;
+   |         ^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_unused_discount`
+   |
+   = note: `#[warn(unused_variables)]` (part of `#[warn(unused)]`) on by default
+
+warning: `orders` (lib) generated 1 warning (run `cargo fix --lib -p orders` to apply 1 suggestion)
+warning: `orders` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 14.80s
+     Running unittests src/lib.rs (target/debug/deps/orders-e75b720f3a77e030)
+error: test failed, to rerun pass `--lib`
+     Running tests/api.rs (target/debug/deps/api-856f4f599d537b71)
+   Doc-tests orders
+error: doctest failed, to rerun pass `--doc`
+error: 2 targets failed:
+    `--lib`
+    `--doc`

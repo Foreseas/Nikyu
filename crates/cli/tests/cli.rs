@@ -1,0 +1,1188 @@
+#![cfg(feature = "test-fixture")]
+use serde_json::{Value, json};
+use std::{
+    fs::OpenOptions,
+    io::{BufRead, BufReader, Write},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+fn nikyu(root: &std::path::Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nikyu"));
+    command
+        .current_dir(root)
+        .env("NIKYU_STORE", root.join(".nikyu"))
+        .env_remove("NIKYU_SESSION");
+    command
+}
+fn fixture() -> &'static str {
+    env!("CARGO_BIN_EXE_nikyu-fixture")
+}
+
+#[test]
+fn wrapper_executes_once_preserves_exit_status_and_streams_and_recovers_original() {
+    let root = tempfile::tempdir().unwrap();
+    let marker = root.path().join("executions");
+    let output = nikyu(root.path())
+        .args(["run", "--format", "pytest", "--", fixture(), "emit"])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "executed\n");
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "stderr evidence stays separate\n"
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("9007199254740993"));
+    assert!(!stdout.contains("test_99 PASSED"));
+    let handle = stdout
+        .split("original=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let recovered = nikyu(root.path()).args(["read", handle]).output().unwrap();
+    assert!(recovered.status.success());
+    assert!(
+        String::from_utf8(recovered.stdout)
+            .unwrap()
+            .contains("test_99 PASSED")
+    );
+}
+
+#[test]
+fn failed_store_preserves_output_without_reexecuting() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(root.path().join("blocked"), "not a directory").unwrap();
+    let marker = root.path().join("executions");
+    let output = nikyu(root.path())
+        .args([
+            "--store",
+            "blocked",
+            "run",
+            "--format",
+            "pytest",
+            "--",
+            fixture(),
+            "emit",
+        ])
+        .arg(&marker)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), "executed\n");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("test_99 PASSED"));
+    assert!(!stdout.contains("[nikyu:"));
+}
+
+#[test]
+fn argv_boundaries_binary_streams_and_missing_program_are_preserved() {
+    let root = tempfile::tempdir().unwrap();
+    let values = ["a b", "", "$(not-executed)", ";", "--tokenizer", "東京"];
+    let output = nikyu(root.path())
+        .args(["run", "--", fixture(), "args"])
+        .args(values)
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Vec<String>>(&output.stdout).unwrap(),
+        values
+    );
+    let output = nikyu(root.path())
+        .args(["run", "--format", "logs", "--", fixture(), "binary"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(9));
+    assert_eq!(output.stdout, [0xff, 0, 0x0a, 0xfe]);
+    assert_eq!(output.stderr, [0xfe, 0]);
+    let output = nikyu(root.path())
+        .args(["run", "--", "nikyu-deliberately-nonexistent-9d2ebedc"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(127));
+}
+
+#[test]
+fn oversized_stream_falls_back_without_truncation() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--format", "logs", "--", fixture(), "flood"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 17 * 1024 * 1024 + 3);
+    assert!(output.stdout.ends_with(b"END"));
+}
+
+#[test]
+fn timeout_covers_descendants_holding_output_pipes_after_parent_exits() {
+    let root = tempfile::tempdir().unwrap();
+    let start = Instant::now();
+    let output = nikyu(root.path())
+        .args([
+            "run",
+            "--format",
+            "logs",
+            "--timeout-seconds",
+            "1",
+            "--",
+            fixture(),
+            "spawn",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(124));
+    assert!(start.elapsed() < Duration::from_secs(10));
+}
+
+#[test]
+fn compact_budget_failure_and_estimated_budget_are_explicit() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("input.txt"),
+        "ERROR: retain customer 9007199254740993",
+    )
+    .unwrap();
+    let output = nikyu(root.path())
+        .args(["compact", "input.txt", "--max-tokens", "1"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("cannot fit")
+    );
+    let output = nikyu(root.path())
+        .args([
+            "--tokenizer",
+            "estimate",
+            "compact",
+            "input.txt",
+            "--max-tokens",
+            "999",
+        ])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
+fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::NamedTempFile::new().unwrap();
+    let original = "WARN important repeated record number=123456789\n".repeat(100);
+    std::fs::write(root.path().join("tool.txt"), &original).unwrap();
+    let mut child = nikyu(root.path())
+        .args(["mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |request: Value| -> Value {
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let mut line = String::new();
+        output.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+    let init = exchange(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+    );
+    assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
+    let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    let file = exchange(
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
+    );
+    assert_eq!(file["result"]["isError"], false);
+    let text = file["result"]["content"][0]["text"].as_str().unwrap();
+    let handle = text
+        .split("original=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+    let recovered = exchange(
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":handle,"start_line":1,"end_line":2}}}),
+    );
+    assert_eq!(
+        recovered["result"]["content"][0]["text"],
+        original
+            .lines()
+            .take(2)
+            .map(|s| format!("{s}\n"))
+            .collect::<String>()
+    );
+    let denied = exchange(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":outside.path()}}}),
+    );
+    assert_eq!(denied["result"]["isError"], true);
+    let denied = exchange(
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":"../escape"}}}),
+    );
+    assert_eq!(denied["result"]["isError"], true);
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn parallel_processes_share_a_session_and_a_held_lock_is_explained_per_path() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("repeated.log"),
+        "same repeated log line\n".repeat(3000),
+    )
+    .unwrap();
+    let compact = |lock_timeout: &str| {
+        nikyu(root.path())
+            .args(["--lock-timeout-seconds", lock_timeout])
+            .args(["compact", "repeated.log", "--format", "logs"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    // Generous wait for the correctness check; the held-lock part uses the 5 s default.
+    let children: Vec<_> = (0..8).map(|_| compact("30")).collect();
+    for child in children {
+        let output = child.wait_with_output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("[nikyu:")
+        );
+    }
+
+    // Another process keeps the session lock for longer than the 5 s wait.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.path().join(".nikyu/sessions/default/.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let start = Instant::now();
+    let blocked_compact = compact("5");
+    let marker = root.path().join("executions");
+    let blocked_run = nikyu(root.path())
+        .args(["run", "--format", "pytest", "--", fixture(), "emit"])
+        .arg(&marker)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let blocked_read = nikyu(root.path())
+        .args(["read", &"0".repeat(32)])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut blocked_mcp = nikyu(root.path())
+        .args(["mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = blocked_mcp.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_stats","arguments":{}}}),
+        ] {
+            writeln!(stdin, "{message}").unwrap();
+        }
+    }
+
+    let output = blocked_compact.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("no output emitted"), "{stderr}");
+    assert!(stderr.contains("store is busy"), "{stderr}");
+    assert!(!stderr.contains("preserved"), "{stderr}");
+
+    let output = blocked_run.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(std::fs::read_to_string(&marker).unwrap(), "executed\n");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.contains("test_99 PASSED"));
+    assert!(!stdout.contains("[nikyu:"));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("nikyu: preserving original output: store is busy"),
+        "{stderr}"
+    );
+
+    let output = blocked_read.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("original not read; retry: store is busy"),
+        "{stderr}"
+    );
+
+    let output = blocked_mcp.wait_with_output().unwrap();
+    let responses: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses[1]["result"]["isError"], true);
+    let text = responses[1]["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap();
+    assert!(
+        text.contains("stats unavailable; retry the tool call: store is busy"),
+        "{text}"
+    );
+    assert!(start.elapsed() >= Duration::from_millis(4500));
+    drop(lock);
+}
+
+#[test]
+fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
+    let root = tempfile::tempdir().unwrap();
+    let mut server = nikyu(root.path())
+        .args(["mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = server.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}})
+        )
+        .unwrap();
+        // Larger than the 1 MiB limit, with a readable id the server must not trust.
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":2,"method":"ping","params":{"pad":"x".repeat(1024 * 1024 + 10)}})
+        )
+        .unwrap();
+        writeln!(stdin, "{}", json!({"jsonrpc":"2.0","id":3,"method":"ping"})).unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/list"})
+        )
+        .unwrap();
+    }
+    let output = server.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let responses: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 4);
+    assert_eq!(responses[0]["id"], 1);
+    assert_eq!(responses[1]["id"], Value::Null);
+    assert_eq!(responses[1]["error"]["code"], -32600);
+    assert!(
+        responses[1]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("exceeds 1 MiB")
+    );
+    assert_eq!(responses[2], json!({"jsonrpc":"2.0","id":3,"result":{}}));
+    assert_eq!(responses[3]["id"], 4);
+    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 3);
+}
+
+#[test]
+fn blank_keep_values_are_rejected_in_cli_and_mcp() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("repeated.log"),
+        "same repeated log line\n".repeat(100),
+    )
+    .unwrap();
+    for keep in ["", "   ", "\t"] {
+        let output = nikyu(root.path())
+            .args([
+                "compact",
+                "repeated.log",
+                "--format",
+                "logs",
+                "--keep",
+                keep,
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "keep {keep:?}");
+        assert!(output.stdout.is_empty());
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains("keep values must not be empty or whitespace-only"),
+            "{stderr}"
+        );
+    }
+    // A real keep value still works.
+    let output = nikyu(root.path())
+        .args([
+            "compact",
+            "repeated.log",
+            "--format",
+            "logs",
+            "--keep",
+            "same",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+
+    let mut server = nikyu(root.path())
+        .args(["mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = server.stdin.take().unwrap();
+        for message in [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"repeated.log","format":"logs","keep":[" "]}}}),
+        ] {
+            writeln!(stdin, "{message}").unwrap();
+        }
+    }
+    let output = server.wait_with_output().unwrap();
+    let responses: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses[1]["result"]["isError"], true);
+    assert!(
+        responses[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("keep values must not be empty or whitespace-only")
+    );
+}
+
+#[test]
+fn invalid_line_ranges_explain_the_expected_syntax() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("repeated.log"),
+        "same repeated log line\n".repeat(100),
+    )
+    .unwrap();
+    let output = nikyu(root.path())
+        .args(["compact", "repeated.log", "--format", "logs"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let handle = stdout
+        .split("original=")
+        .nth(1)
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    // Syntax errors are reported before the store is read, even for an unknown handle.
+    for (handle, spec) in [
+        (handle.as_str(), "abc"),
+        (handle.as_str(), "5"),
+        (handle.as_str(), "0:3"),
+        (handle.as_str(), "9:3"),
+        (handle.as_str(), "1:x"),
+        ("0123456789abcdef0123456789abcdef", "80-130"),
+    ] {
+        let output = nikyu(root.path())
+            .args(["read", handle, "--lines", spec])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{spec}");
+        let stderr = String::from_utf8(output.stderr).unwrap();
+        assert!(
+            stderr.contains(&format!("invalid --lines {spec:?}")),
+            "{stderr}"
+        );
+        assert!(stderr.contains("80:130"), "{stderr}");
+    }
+    let output = nikyu(root.path())
+        .args(["read", &handle, "--lines", "500:600"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.contains("--lines 500:600 is out of range: start line exceeds source length (100)"),
+        "{stderr}"
+    );
+    let output = nikyu(root.path())
+        .args(["read", &handle, "--lines", " 2 : 3 "])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"same repeated log line\n".repeat(2));
+    assert!(output.stderr.is_empty());
+    // An end past the last line returns up to the last line and says so.
+    let output = nikyu(root.path())
+        .args(["read", &handle, "--lines", "99:150"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"same repeated log line\n".repeat(2));
+    assert_eq!(
+        String::from_utf8(output.stderr).unwrap(),
+        "nikyu: --lines 99:150 ends after the last line; returned lines 99:100\n"
+    );
+}
+
+#[test]
+fn corrupt_store_record_is_quarantined_with_warnings_on_stderr_only() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("repeated.log"),
+        "same repeated log line\n".repeat(100),
+    )
+    .unwrap();
+    let output = nikyu(root.path())
+        .args(["compact", "repeated.log", "--format", "logs"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let session = root.path().join(".nikyu/sessions/default");
+    let bad = "0123456789abcdef0123456789abcdef";
+    std::fs::write(session.join(format!("{bad}.json")), "{oops").unwrap();
+
+    let output = nikyu(root.path())
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stats: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(stats["records"], 1);
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        stderr.starts_with(&format!(
+            "nikyu: quarantined corrupt store record {bad}.json as "
+        )),
+        "{stderr}"
+    );
+    assert!(
+        stderr.lines().all(|line| line.starts_with("nikyu: ")),
+        "{stderr}"
+    );
+
+    let output = nikyu(root.path()).args(["read", bad]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        String::from_utf8(output.stderr)
+            .unwrap()
+            .contains("quarantined as corrupt")
+    );
+}
+
+fn handles(text: &str) -> Vec<String> {
+    text.split("original=")
+        .skip(1)
+        .map(|rest| rest.split(';').next().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn run_with_format_pytest_omits_xdist_passes_and_keeps_the_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--format", "pytest", "--", fixture(), "pytest-xdist"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("[nikyu: 362 lines omitted; original="));
+    assert!(!stdout.contains("PASSED tests/test_api.py::test_api_item[0] "));
+    for needle in [
+        "] FAILED tests/test_orders.py::test_payment_reference \n",
+        "E       assert 9007199254740994 == 9007199254740993\n",
+        "1 failed, 181 passed, 1 skipped, 1 xfailed, 1 warning in ",
+    ] {
+        assert!(stdout.contains(needle), "{needle}");
+    }
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&stdout)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(recovered.stdout).unwrap(),
+        include_str!("../../core/tests/fixtures/pytest/orders-xdist-verbose.stdout.txt")
+    );
+}
+
+#[test]
+fn run_summarizes_an_all_green_cargo_test_and_recovers_every_line() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--format", "cargo", "--", fixture(), "cargo-green"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(stdout.starts_with("[nikyu: 117 lines omitted; original="));
+    for needle in [
+        "\ncargo test: all passed: 65 passed, 0 failed, 0 ignored, 0 measured, 0 filtered out; 8 of 12 test binaries ran tests\n",
+        "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.42s\n",
+    ] {
+        assert!(stdout.contains(needle), "{needle}");
+    }
+    assert!(!stdout.contains(" ... ok"));
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&stdout)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(recovered.stdout).unwrap(),
+        include_str!("../../core/tests/fixtures/cargo/nikyu-workspace-test.stdout.txt")
+    );
+}
+
+#[test]
+fn a_failed_command_never_gets_an_all_passed_summary() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args([
+            "run",
+            "--format",
+            "cargo",
+            "--",
+            fixture(),
+            "cargo-green-fail",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(!stdout.contains("all passed"));
+    assert!(stdout.contains("test result: ok. 17 passed; 0 failed;"));
+    assert!(!stdout.contains(" ... ok"));
+    // The exact output is still recoverable.
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&stdout)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8(recovered.stdout).unwrap(),
+        include_str!("../../core/tests/fixtures/cargo/nikyu-workspace-test.stdout.txt")
+    );
+}
+
+#[test]
+fn utf8_output_with_nul_bytes_passes_through_unchanged() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--format", "logs", "--", fixture(), "nul-lines"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"abc\0\n".repeat(128));
+}
+
+#[test]
+fn run_with_format_cargo_compacts_both_streams_and_keeps_the_exit_code() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--format", "cargo", "--", fixture(), "cargo"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(101));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.starts_with("[nikyu: 302 lines omitted; original="));
+    assert!(!stdout.contains("customer_0_total ... ok"));
+    for needle in [
+        "test tests::payment_sandbox_roundtrip ... ignored, needs the payment sandbox",
+        "right: Some(9007199254740994)",
+        "test result: FAILED. 240 passed; 1 failed; 1 ignored;",
+        "test result: ok. 60 passed;",
+    ] {
+        assert!(stdout.contains(needle), "{needle}");
+    }
+    assert!(stderr.starts_with("[nikyu: 17 lines omitted; original="));
+    for needle in [
+        "[nikyu: 17 cargo progress lines collapsed: Compiling 17]\nwarning: unused variable",
+        "     Running tests/api.rs",
+        "error: 2 targets failed:",
+    ] {
+        assert!(stderr.contains(needle), "{needle}");
+    }
+    for (handle, needle) in [
+        (&handles(&stdout)[0], "test tests::customer_0_total ... ok"),
+        (&handles(&stderr)[0], "   Compiling regex v1.13.1"),
+    ] {
+        let recovered = nikyu(root.path()).args(["read", handle]).output().unwrap();
+        assert!(
+            String::from_utf8(recovered.stdout)
+                .unwrap()
+                .contains(needle)
+        );
+    }
+}
+
+#[test]
+fn run_stores_both_streams_together_and_a_busy_store_emits_both_raw_after_one_wait() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--format", "pytest", "--", fixture(), "emit-both"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("9007199254740993") && !stdout.contains("test_99 PASSED"));
+    assert!(stderr.contains("9007199254740995") && !stderr.contains("test_99 PASSED"));
+    let (out_handle, err_handle) = (handles(&stdout), handles(&stderr));
+    assert_eq!((out_handle.len(), err_handle.len()), (1, 1));
+    for (handle, needle) in [
+        (&out_handle[0], "tests/out.py::test_99 PASSED"),
+        (&err_handle[0], "tests/err.py::test_99 PASSED"),
+    ] {
+        let recovered = nikyu(root.path()).args(["read", handle]).output().unwrap();
+        assert!(
+            String::from_utf8(recovered.stdout)
+                .unwrap()
+                .contains(needle)
+        );
+    }
+    let stats = nikyu(root.path())
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    let stats: Value = serde_json::from_slice(&stats.stdout).unwrap();
+    assert_eq!(stats["records"], 2);
+
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.path().join(".nikyu/sessions/default/.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let start = Instant::now();
+    let output = nikyu(root.path())
+        .args(["--lock-timeout-seconds", "3"])
+        .args(["run", "--format", "pytest", "--", fixture(), "emit-both"])
+        .output()
+        .unwrap();
+    let elapsed = start.elapsed();
+    drop(lock);
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stdout.contains("tests/out.py::test_99 PASSED") && !stdout.contains("[nikyu:"));
+    assert!(stderr.contains("tests/err.py::test_99 PASSED") && !stderr.contains("[nikyu:"));
+    // One wait for both streams: the old per-stream locking waited twice.
+    assert_eq!(
+        stderr
+            .matches("nikyu: preserving original output: store is busy")
+            .count(),
+        1,
+        "{stderr}"
+    );
+    // Waiting once takes 3 s, waiting per stream at least 6 s; the margin
+    // leaves room for slow CI machines.
+    assert!(elapsed >= Duration::from_secs(3));
+    assert!(elapsed < Duration::from_millis(5500), "{elapsed:?}");
+}
+
+/// `2>&1 | head` and similar: a closed stderr must not turn the child's exit
+/// status into a panic (101), with or without a store warning to print.
+#[test]
+fn run_keeps_the_child_exit_code_when_stderr_is_closed() {
+    let root = tempfile::tempdir().unwrap();
+    let run = |busy: bool| {
+        let mut command = nikyu(root.path());
+        if busy {
+            command.args(["--lock-timeout-seconds", "1"]);
+        }
+        let mut child = command
+            .args(["run", "--format", "pytest", "--", fixture(), "emit-both"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Close the read end before Nikyu writes anything to stderr.
+        drop(child.stderr.take());
+        let mut stdout = String::new();
+        std::io::Read::read_to_string(&mut child.stdout.take().unwrap(), &mut stdout).unwrap();
+        (child.wait().unwrap().code(), stdout)
+    };
+
+    let (code, stdout) = run(false);
+    assert_eq!(code, Some(3), "{stdout}");
+    assert!(stdout.contains("9007199254740993") && !stdout.contains("test_99 PASSED"));
+
+    // A busy store adds a "preserving original output" warning on stderr.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(root.path().join(".nikyu/sessions/default/.lock"))
+        .unwrap();
+    lock.lock().unwrap();
+    let (code, stdout) = run(true);
+    drop(lock);
+    assert_eq!(code, Some(3), "{stdout}");
+    assert!(stdout.contains("tests/out.py::test_99 PASSED"));
+}
+
+/// A closed stderr is treated like a closed stdout: a successful child stays
+/// 0 instead of becoming a delivery failure (2), and an endless stderr writer
+/// sees the closed pipe and ends instead of hanging.
+#[test]
+fn run_keeps_exit_code_zero_and_ends_when_stderr_is_closed() {
+    let root = tempfile::tempdir().unwrap();
+    for (mode, code) in [("stderr-ok", 0), ("endless-stderr", 5)] {
+        let mut child = nikyu(root.path())
+            .args(["run", "--format", "pytest", "--", fixture(), mode])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Close the read end before Nikyu writes anything to stderr.
+        drop(child.stderr.take());
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut stdout_pipe, &mut text).unwrap();
+            text
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{mode}: run did not end after its stderr was closed");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stdout = reader.join().unwrap();
+        assert_eq!(status.code(), Some(code), "{mode}: {stdout}");
+    }
+}
+
+/// A record from another schema (e.g. a newer Nikyu sharing the store) is left
+/// alone and only reported by an explicit prune, not by every stats or run.
+#[test]
+fn unusable_records_are_reported_by_prune_only() {
+    let root = tempfile::tempdir().unwrap();
+    assert!(
+        nikyu(root.path())
+            .arg("stats")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let newer = "0123456789abcdef0123456789abcdef";
+    let path = root
+        .path()
+        .join(format!(".nikyu/sessions/default/{newer}.json"));
+    std::fs::write(&path, format!(r#"{{"schema":2,"handle":"{newer}"}}"#)).unwrap();
+    for args in [&["stats"][..], &["doctor"][..]] {
+        let output = nikyu(root.path()).args(args).output().unwrap();
+        assert!(output.status.success());
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+    }
+    let output = nikyu(root.path()).arg("prune").output().unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stderr).unwrap().contains(&format!(
+        "nikyu: skipping store record {newer}.json: unsupported store schema"
+    )));
+    assert!(path.exists());
+}
+
+/// Framing edge cases: CRLF, a message of exactly 1 MiB including its line
+/// terminator (LF and CRLF), one byte more for each, and a final message
+/// without a line terminator.
+#[test]
+fn mcp_framing_accepts_crlf_the_exact_limit_and_a_final_unterminated_message() {
+    const LIMIT: usize = 1024 * 1024;
+    let padded = |id: u64, total: usize| {
+        let empty =
+            json!({"jsonrpc":"2.0","id":id,"method":"ping","params":{"pad":""}}).to_string();
+        let message = json!({"jsonrpc":"2.0","id":id,"method":"ping","params":{"pad":"x".repeat(total - empty.len())}})
+            .to_string();
+        assert_eq!(message.len(), total);
+        message
+    };
+    let root = tempfile::tempdir().unwrap();
+    let mut server = nikyu(root.path())
+        .args(["mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = server.stdin.take().unwrap();
+        let init = json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}});
+        write!(stdin, "{init}\r\n").unwrap();
+        // Exactly at the limit with "\n", then one byte over it.
+        writeln!(stdin, "{}", padded(2, LIMIT - 1)).unwrap();
+        writeln!(stdin, "{}", padded(3, LIMIT)).unwrap();
+        // The same boundary with CRLF: "\r\n" counts two bytes toward the limit.
+        write!(stdin, "{}\r\n", padded(5, LIMIT - 2)).unwrap();
+        write!(stdin, "{}\r\n", padded(6, LIMIT - 1)).unwrap();
+        // Last message without a line terminator, then EOF.
+        write!(stdin, "{}", json!({"jsonrpc":"2.0","id":4,"method":"ping"})).unwrap();
+    }
+    let output = server.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let responses: Vec<Value> = output
+        .stdout
+        .lines()
+        .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 6, "{responses:?}");
+    // Accepted messages answer with their id, oversized ones with null.
+    for (response, id) in responses.iter().zip([
+        json!(1),
+        json!(2),
+        Value::Null,
+        json!(5),
+        Value::Null,
+        json!(4),
+    ]) {
+        assert_eq!(response["id"], id, "{response}");
+        if id.is_null() {
+            assert_eq!(response["error"]["code"], -32600, "{response}");
+        } else {
+            assert!(response.get("result").is_some(), "{response}");
+        }
+    }
+}
+
+/// `nikyu run ... | head` under `pipefail`: a stdout closed by its reader is
+/// not a delivery failure, so the child's exit status is kept (0 stays 0).
+/// Covers buffered output and the streaming path above 16 MiB: an endless
+/// writer like `yes` must see the closed pipe and end, as in a shell pipeline,
+/// instead of being drained forever.
+#[test]
+fn run_keeps_the_child_exit_code_when_stdout_is_closed() {
+    let root = tempfile::tempdir().unwrap();
+    for (mode, code) in [("args", 0), ("emit-both", 3), ("endless", 5)] {
+        let mut child = nikyu(root.path())
+            .args(["run", "--format", "pytest", "--", fixture(), mode])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // Close the read end before Nikyu writes anything to stdout.
+        drop(child.stdout.take());
+        let mut stderr_pipe = child.stderr.take().unwrap();
+        let reader = std::thread::spawn(move || {
+            let mut text = String::new();
+            std::io::Read::read_to_string(&mut stderr_pipe, &mut text).unwrap();
+            text
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("{mode}: run did not end after its stdout was closed");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let stderr = reader.join().unwrap();
+        assert_eq!(status.code(), Some(code), "{mode}: {stderr}");
+        assert!(!stderr.contains("delivery failed"), "{mode}: {stderr}");
+        assert!(!stderr.contains("failed to capture"), "{mode}: {stderr}");
+    }
+}
+#[test]
+fn timeout_ends_the_run_even_when_nobody_reads_its_stdout() {
+    let root = tempfile::tempdir().unwrap();
+    let mut child = nikyu(root.path())
+        .args([
+            "run",
+            "--format",
+            "logs",
+            "--timeout-seconds",
+            "3",
+            "--",
+            fixture(),
+            "endless",
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep stdout open but never read it: once the child wrote more than 16 MiB,
+    // Nikyu streams and its own write to stdout blocks.
+    let _unread_stdout = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut text = String::new();
+        std::io::Read::read_to_string(&mut stderr_pipe, &mut text).unwrap();
+        text
+    });
+    let start = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if start.elapsed() >= Duration::from_secs(60) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("run did not end at its timeout while its stdout was not read");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let stderr = reader.join().unwrap();
+    assert_eq!(status.code(), Some(124), "{stderr}");
+    assert!(start.elapsed() < Duration::from_secs(30), "{stderr}");
+    assert!(stderr.contains("stdout not delivered"), "{stderr}");
+}
+#[test]
+fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
+    let root = tempfile::tempdir().unwrap();
+    let fixtures = concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures");
+    for (format, name) in [
+        ("git-diff", "git/inventory-diff.stdout.txt"),
+        ("git-log", "git/inventory-log.stdout.txt"),
+        ("git-log", "git/inventory-log-patch.stdout.txt"),
+        ("trace", "trace/python-requests-timeout.stderr.txt"),
+        ("trace", "trace/node-json-parse.stderr.txt"),
+        ("trace", "trace/rust-panic-backtrace.stderr.txt"),
+        ("trace", "trace/node-express-handler.stderr.txt"),
+        ("trace", "trace/python-urlopen-timeout.stderr.txt"),
+        ("npm", "npm/install-loglevel-http.txt"),
+        ("npm", "npm/install-not-found.stderr.txt"),
+        ("npm", "npm/install-deprecated.stderr.txt"),
+        ("npm", "npm/install-deprecated.stdout.txt"),
+        ("npm", "npm/install-deprecated-duplicates.stderr.txt"),
+        ("npm", "npm/install-deprecated-duplicates.stdout.txt"),
+        ("npm", "npm/install-native-build-failure.stderr.txt"),
+        ("pip", "pip/install.txt"),
+        ("pip", "pip/download.stdout.txt"),
+    ] {
+        let path = format!("{fixtures}/{name}");
+        let original = std::fs::read(&path).unwrap();
+        let output = nikyu(root.path())
+            .args(["compact", "--format", format, &path])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{name}");
+        let view = String::from_utf8(output.stdout).unwrap();
+        assert!(view.len() < original.len(), "{name}");
+        let handles = handles(&view);
+        assert_eq!(handles.len(), 1, "{name}");
+        let recovered = nikyu(root.path())
+            .args(["read", &handles[0]])
+            .output()
+            .unwrap();
+        assert!(recovered.status.success(), "{name}");
+        assert_eq!(recovered.stdout, original, "{name}");
+    }
+}
+
+/// A copy of the test fixture under the file name of a program that `run` knows.
+fn renamed_fixture(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = root.join(if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    });
+    std::fs::copy(fixture(), &path).unwrap();
+    path
+}
+
+#[test]
+fn run_compacts_the_stack_trace_of_an_interpreter_without_a_format() {
+    let root = tempfile::tempdir().unwrap();
+    let python = renamed_fixture(root.path(), "python3");
+    let original = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/tests/fixtures/trace/python-requests-timeout.stderr.txt"
+    ))
+    .unwrap();
+    let output = nikyu(root.path())
+        .args(["run", "--"])
+        .arg(&python)
+        .arg("trace-python")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    // Only the stream with the trace is compacted; stdout stays exactly as written.
+    assert_eq!(output.stdout, b"starting\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.starts_with("[nikyu: "), "{stderr}");
+    assert!(stderr.contains("library frames omitted]"), "{stderr}");
+    assert!(stderr.len() < original.len());
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&stderr)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(recovered.stdout, original);
+}
+
+#[test]
+fn run_leaves_interpreter_output_without_a_trace_and_opted_out_runs_alone() {
+    let root = tempfile::tempdir().unwrap();
+    let node = renamed_fixture(root.path(), "node");
+    let output = nikyu(root.path())
+        .args(["run", "--"])
+        .arg(&node)
+        .arg("quiet-errors")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"working\n");
+    // Four identical lines are not collapsed: this is no trace.
+    assert_eq!(output.stderr, b"retrying\nretrying\nretrying\nretrying\n");
+    let original =
+        include_bytes!("../../core/tests/fixtures/trace/python-requests-timeout.stderr.txt");
+    for extra in [vec!["--watch"], vec!["--inspect"]] {
+        let output = nikyu(root.path())
+            .args(["run", "--"])
+            .arg(&node)
+            .arg("trace-python")
+            .args(extra)
+            .output()
+            .unwrap();
+        assert_eq!(output.stderr, original);
+    }
+    let output = nikyu(root.path())
+        .args(["run", "--format", "raw", "--"])
+        .arg(&node)
+        .arg("trace-python")
+        .output()
+        .unwrap();
+    assert_eq!(output.stderr, original);
+    assert_eq!(output.status.code(), Some(1));
+}

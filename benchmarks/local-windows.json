@@ -1,0 +1,261 @@
+{
+  "arch": "x86_64",
+  "os": "windows",
+  "results": [
+    {
+      "case": "pytest_buried_failure",
+      "emitted_tokens": 59,
+      "input_bytes": 24498,
+      "iterations": 20,
+      "original_tokens": 7532,
+      "protected_evidence_present": true,
+      "reduction_percent": 99.21667551779076,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 2.195
+    },
+    {
+      "case": "vitest_failure",
+      "emitted_tokens": 54,
+      "input_bytes": 14394,
+      "iterations": 20,
+      "original_tokens": 4527,
+      "protected_evidence_present": true,
+      "reduction_percent": 98.80715705765408,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.92
+    },
+    {
+      "case": "repeated_log_events",
+      "emitted_tokens": 109,
+      "input_bytes": 20457,
+      "iterations": 20,
+      "original_tokens": 8416,
+      "protected_evidence_present": true,
+      "reduction_percent": 98.70484790874525,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 1.4761
+    },
+    {
+      "case": "repeated_lint_diagnostic",
+      "emitted_tokens": 73,
+      "input_bytes": 5459,
+      "iterations": 20,
+      "original_tokens": 1618,
+      "protected_evidence_present": true,
+      "reduction_percent": 95.48825710754018,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.2392
+    },
+    {
+      "case": "distinct_log_events",
+      "emitted_tokens": 1100,
+      "input_bytes": 4173,
+      "iterations": 20,
+      "original_tokens": 1100,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.1582
+    },
+    {
+      "case": "code_passthrough",
+      "emitted_tokens": 29,
+      "input_bytes": 123,
+      "iterations": 20,
+      "original_tokens": 29,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.0063
+    },
+    {
+      "case": "large_raw_passthrough",
+      "emitted_tokens": 398780,
+      "input_bytes": 1244466,
+      "iterations": 20,
+      "original_tokens": 398780,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 85.37219999999999
+    },
+    {
+      "case": "small_input",
+      "emitted_tokens": 6,
+      "input_bytes": 9,
+      "iterations": 20,
+      "original_tokens": 6,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.0024
+    },
+    {
+      "case": "pytest_xdist_failure",
+      "emitted_tokens": 453,
+      "input_bytes": 21411,
+      "iterations": 20,
+      "original_tokens": 6773,
+      "protected_evidence_present": true,
+      "reduction_percent": 93.31167872434668,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 3.337
+    },
+    {
+      "case": "cargo_test_failure",
+      "emitted_tokens": 461,
+      "input_bytes": 12065,
+      "iterations": 20,
+      "original_tokens": 3343,
+      "protected_evidence_present": true,
+      "reduction_percent": 86.20999102602453,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.5851
+    },
+    {
+      "case": "cargo_clippy_warnings",
+      "emitted_tokens": 306,
+      "input_bytes": 1430,
+      "iterations": 20,
+      "original_tokens": 468,
+      "protected_evidence_present": true,
+      "reduction_percent": 34.61538461538461,
+      "tokenizer": "cl100k_base",
+      "warm_p95_ms": 0.4796
+    },
+    {
+      "case": "pytest_buried_failure",
+      "emitted_tokens": 60,
+      "input_bytes": 24498,
+      "iterations": 20,
+      "original_tokens": 7533,
+      "protected_evidence_present": true,
+      "reduction_percent": 99.20350457984867,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 2.5457
+    },
+    {
+      "case": "vitest_failure",
+      "emitted_tokens": 54,
+      "input_bytes": 14394,
+      "iterations": 20,
+      "original_tokens": 4527,
+      "protected_evidence_present": true,
+      "reduction_percent": 98.80715705765408,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.4613
+    },
+    {
+      "case": "repeated_log_events",
+      "emitted_tokens": 109,
+      "input_bytes": 20457,
+      "iterations": 20,
+      "original_tokens": 8416,
+      "protected_evidence_present": true,
+      "reduction_percent": 98.70484790874525,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 1.5856
+    },
+    {
+      "case": "repeated_lint_diagnostic",
+      "emitted_tokens": 73,
+      "input_bytes": 5459,
+      "iterations": 20,
+      "original_tokens": 1618,
+      "protected_evidence_present": true,
+      "reduction_percent": 95.48825710754018,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.2088
+    },
+    {
+      "case": "distinct_log_events",
+      "emitted_tokens": 1100,
+      "input_bytes": 4173,
+      "iterations": 20,
+      "original_tokens": 1100,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.115
+    },
+    {
+      "case": "code_passthrough",
+      "emitted_tokens": 29,
+      "input_bytes": 123,
+      "iterations": 20,
+      "original_tokens": 29,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.0038
+    },
+    {
+      "case": "large_raw_passthrough",
+      "emitted_tokens": 398780,
+      "input_bytes": 1244466,
+      "iterations": 20,
+      "original_tokens": 398780,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 66.76400000000001
+    },
+    {
+      "case": "small_input",
+      "emitted_tokens": 6,
+      "input_bytes": 9,
+      "iterations": 20,
+      "original_tokens": 6,
+      "protected_evidence_present": true,
+      "reduction_percent": 0.0,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.004
+    },
+    {
+      "case": "pytest_xdist_failure",
+      "emitted_tokens": 456,
+      "input_bytes": 21411,
+      "iterations": 20,
+      "original_tokens": 6778,
+      "protected_evidence_present": true,
+      "reduction_percent": 93.27235172617291,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 1.611
+    },
+    {
+      "case": "cargo_test_failure",
+      "emitted_tokens": 463,
+      "input_bytes": 12065,
+      "iterations": 20,
+      "original_tokens": 3345,
+      "protected_evidence_present": true,
+      "reduction_percent": 86.15844544095665,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.49240000000000006
+    },
+    {
+      "case": "cargo_clippy_warnings",
+      "emitted_tokens": 304,
+      "input_bytes": 1430,
+      "iterations": 20,
+      "original_tokens": 465,
+      "protected_evidence_present": true,
+      "reduction_percent": 34.623655913978496,
+      "tokenizer": "o200k_base",
+      "warm_p95_ms": 0.285
+    }
+  ],
+  "scope": "core text and recovery marker only; excludes process startup, storage, API envelopes, recovery calls, and model quality",
+  "suite": "synthetic-output-v1",
+  "tokenizer_initialization": [
+    {
+      "initialization_ms": 47.9473,
+      "tokenizer": "cl100k_base"
+    },
+    {
+      "initialization_ms": 142.6156,
+      "tokenizer": "o200k_base"
+    }
+  ],
+  "version": "0.1.0"
+}

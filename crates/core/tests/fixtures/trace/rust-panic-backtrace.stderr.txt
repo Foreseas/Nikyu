@@ -1,0 +1,21 @@
+
+thread 'main' (37936) panicked at src\main.rs:7:15:
+index out of bounds: the len is 0 but the index is 0
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\std\src/panicking.rs:679:5
+   1: core::panicking::panic_fmt
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\core\src/panicking.rs:80:14
+   2: core::panicking::panic_bounds_check
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\core\src/panicking.rs:271:5
+   3: <usize as core::slice::index::SliceIndex<[alloc::string::String]>>::index
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\core\src\slice\index.rs:238:10
+   4: <[alloc::string::String] as core::ops::index::Index<usize>>::index
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\core\src\slice\index.rs:19:15
+   5: <alloc::vec::Vec<alloc::string::String> as core::ops::index::Index<usize>>::index
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\alloc\src\vec\mod.rs:3879:9
+   6: orders::main
+             at C:\Users\user\project\src\main.rs:7:15
+   7: <fn() as core::ops::function::FnOnce<()>>::call_once
+             at /rustc/48a229ceaefd4985c50990b14116b6d856af0985/library\core\src\ops\function.rs:250:5
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.

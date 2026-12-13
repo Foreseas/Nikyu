@@ -1,0 +1,104 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.5, pytest-9.1.1, pluggy-1.7.0 -- /tmp/inventory/.venv/bin/python
+rootdir: /tmp/inventory
+plugins: rerunfailures-16.7, xdist-3.8.0
+created: 4/4 workers
+4 workers [42 items]
+
+scheduling tests via LoadScheduling
+
+tests/test_api.py::test_api_item[6] 
+tests/test_api.py::test_api_item[4] 
+tests/test_api.py::test_api_item[2] 
+tests/test_api.py::test_api_item[0] 
+[gw2] [  2%] PASSED tests/test_api.py::test_api_item[4] 
+[gw0] [  4%] PASSED tests/test_api.py::test_api_item[0] 
+[gw3] [  7%] PASSED tests/test_api.py::test_api_item[6] 
+[gw1] [  9%] PASSED tests/test_api.py::test_api_item[2] 
+tests/test_api.py::test_api_item[7] 
+tests/test_api.py::test_api_item[1] 
+[gw3] [ 11%] PASSED tests/test_api.py::test_api_item[7] 
+tests/test_api.py::test_api_item[3] 
+tests/test_api.py::test_api_item[5] 
+[gw0] [ 14%] PASSED tests/test_api.py::test_api_item[1] 
+[gw2] [ 16%] PASSED tests/test_api.py::test_api_item[5] 
+tests/test_api.py::test_api_item[8] 
+[gw3] [ 19%] PASSED tests/test_api.py::test_api_item[8] 
+tests/test_api.py::test_api_item[9] 
+[gw3] [ 21%] PASSED tests/test_api.py::test_api_item[9] 
+tests/test_api.py::test_api_item[11] 
+[gw0] [ 23%] PASSED tests/test_api.py::test_api_item[11] 
+tests/test_api.py::test_api_item[13] 
+[gw2] [ 26%] PASSED tests/test_api.py::test_api_item[13] 
+[gw1] [ 28%] PASSED tests/test_api.py::test_api_item[3] 
+tests/test_api.py::test_api_item[15] 
+[gw1] [ 30%] PASSED tests/test_api.py::test_api_item[15] 
+tests/test_api.py::test_api_item[12] 
+tests/test_api.py::test_api_item[14] 
+[gw2] [ 33%] PASSED tests/test_api.py::test_api_item[14] 
+tests/test_api.py::test_api_item[16] 
+tests/test_api.py::test_api_item[10] 
+[gw0] [ 35%] PASSED tests/test_api.py::test_api_item[12] 
+[gw3] [ 38%] PASSED tests/test_api.py::test_api_item[10] 
+tests/test_api.py::test_api_item[19] 
+tests/test_api.py::test_api_item[17] 
+[gw0] [ 40%] PASSED tests/test_api.py::test_api_item[17] 
+tests/test_api.py::test_api_item[21] 
+[gw2] [ 42%] PASSED tests/test_api.py::test_api_item[19] 
+tests/test_api.py::test_api_item[18] 
+[gw3] [ 45%] PASSED tests/test_api.py::test_api_item[21] 
+[gw1] [ 47%] PASSED tests/test_api.py::test_api_item[16] 
+[gw0] [ 50%] PASSED tests/test_api.py::test_api_item[18] 
+tests/test_api.py::test_api_item[22] 
+[gw2] [ 52%] PASSED tests/test_api.py::test_api_item[22] 
+tests/test_api.py::test_api_item[23] 
+tests/test_api.py::test_api_item[24] 
+tests/test_api.py::test_api_item[20] 
+[gw3] [ 54%] PASSED tests/test_api.py::test_api_item[23] 
+[gw0] [ 57%] PASSED tests/test_api.py::test_api_item[24] 
+tests/test_api.py::test_api_item[25] 
+[gw1] [ 59%] PASSED tests/test_api.py::test_api_item[20] 
+[gw2] [ 61%] PASSED tests/test_api.py::test_api_item[25] 
+tests/test_api.py::test_api_item[26] 
+[gw3] [ 64%] PASSED tests/test_api.py::test_api_item[26] 
+tests/test_api.py::test_api_item[28] 
+[gw0] [ 66%] PASSED tests/test_api.py::test_api_item[28] 
+tests/test_api.py::test_api_item[29] 
+[gw2] [ 69%] PASSED tests/test_api.py::test_api_item[29] 
+tests/test_api.py::test_api_item[27] 
+[gw1] [ 71%] PASSED tests/test_api.py::test_api_item[27] 
+tests/test_api.py::test_api_item[30] 
+tests/test_api.py::test_api_item[31] 
+tests/test_api.py::test_api_item[32] 
+[gw3] [ 73%] PASSED tests/test_api.py::test_api_item[30] 
+tests/test_api.py::test_api_item[33] 
+[gw0] [ 76%] PASSED tests/test_api.py::test_api_item[31] 
+[gw2] [ 78%] PASSED tests/test_api.py::test_api_item[33] 
+[gw1] [ 80%] PASSED tests/test_api.py::test_api_item[32] 
+tests/test_api.py::test_api_item[34] 
+tests/test_api.py::test_api_item[35] 
+[gw3] [ 83%] PASSED tests/test_api.py::test_api_item[34] 
+tests/test_api.py::test_api_item[37] 
+[gw0] [ 85%] PASSED tests/test_api.py::test_api_item[35] 
+tests/test_api.py::test_api_item[36] 
+tests/test_api.py::test_api_item[38] 
+[gw1] [ 88%] PASSED tests/test_api.py::test_api_item[36] 
+[gw2] [ 90%] PASSED tests/test_api.py::test_api_item[37] 
+[gw3] [ 92%] PASSED tests/test_api.py::test_api_item[38] 
+tests/test_worker.py::test_ledger_export 
+tests/test_api.py::test_api_item[39] 
+[gw0] [ 95%] PASSED tests/test_api.py::test_api_item[39] 
+tests/test_worker.py::test_ledger_totals 
+[gw2] [ 97%] PASSED tests/test_worker.py::test_ledger_totals 
+[gw1] node down: Not properly terminated
+[gw1] [100%] FAILED tests/test_worker.py::test_ledger_export 
+
+replacing crashed worker gw1
+
+=================================== FAILURES ===================================
+_____________________________ tests/test_worker.py _____________________________
+[gw1] linux -- Python 3.13.5 /tmp/inventory/.venv/bin/python
+worker 'gw1' crashed while running 'tests/test_worker.py::test_ledger_export'
+=========================== short test summary info ============================
+FAILED tests/test_worker.py::test_ledger_export - worker 'gw1' crashed while ...
+========================= 1 failed, 41 passed in 0.43s =========================

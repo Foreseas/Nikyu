@@ -1,0 +1,19 @@
+npm error code ERESOLVE
+npm error ERESOLVE unable to resolve dependency tree
+npm error
+npm error While resolving: peer-clash@1.0.0
+npm error Found: react@18.3.1
+npm error node_modules/react
+npm error   react@"18.3.1" from the root project
+npm error
+npm error Could not resolve dependency:
+npm error peer react@"^16.14.0" from react-test-renderer@16.14.0
+npm error node_modules/react-test-renderer
+npm error   react-test-renderer@"16.14.0" from the root project
+npm error
+npm error Fix the upstream dependency conflict, or retry this command with --force or --legacy-peer-deps to accept an incorrect (and potentially broken) dependency resolution.
+npm error
+npm error
+npm error For a full report see:
+npm error C:\Users\user\AppData\Local\npm-cache\_logs\2026-12-12T19_27_18_988Z-eresolve-report.txt
+npm error A complete log of this run can be found in: C:\Users\user\AppData\Local\npm-cache\_logs\2026-12-12T19_27_18_988Z-debug-0.log

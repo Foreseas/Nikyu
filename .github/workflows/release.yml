@@ -1,0 +1,102 @@
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing tag to build and release, for example v0.1.1
+        required: true
+permissions:
+  contents: write
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Check that the tag matches the workspace version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          test "v$version" = "$TAG" || { echo "tag $TAG does not match workspace version $version"; exit 1; }
+      - name: Create a draft release
+        shell: bash
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "release $TAG exists; assets are replaced"
+          else
+            gh release create "$TAG" --draft --verify-tag --title "Nikyu ${TAG#v}" \
+              --notes "Prebuilt nikyu binaries for Windows x64, Linux x64, macOS arm64 and macOS x64. Verify downloads against SHA256SUMS."
+          fi
+  build:
+    needs: create
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: x86_64-pc-windows-msvc, archive: zip }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
+          - { os: macos-15, target: aarch64-apple-darwin, archive: tar.gz }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, archive: tar.gz }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install 1.98.1 --profile minimal --target ${{ matrix.target }}
+      - name: Build
+        run: cargo build --locked --release --bin nikyu --target ${{ matrix.target }}
+      - name: Smoke test the built binary
+        shell: bash
+        env:
+          NIKYU_STORE: ${{ runner.temp }}/nikyu-store
+        run: |
+          bin=target/${{ matrix.target }}/release/nikyu
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          file "$bin" || true
+          "$bin" --version
+          test "$("$bin" --version)" = "nikyu ${TAG#v}"
+          "$bin" doctor
+      - name: Package
+        shell: bash
+        run: |
+          name="nikyu-${TAG#v}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp README.md "dist/$name/"
+          if [ "${{ matrix.archive }}" = zip ]; then
+            cp "target/${{ matrix.target }}/release/nikyu.exe" "dist/$name/"
+            (cd dist && 7z a -tzip "$name.zip" "$name" >/dev/null)
+          else
+            cp "target/${{ matrix.target }}/release/nikyu" "dist/$name/"
+            tar -C dist -czf "dist/$name.tar.gz" "$name"
+          fi
+          echo "ASSET=dist/$name.${{ matrix.archive }}" >> "$GITHUB_ENV"
+      - name: Upload to the release
+        shell: bash
+        run: gh release upload "$TAG" "$ASSET" --clobber
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write SHA256SUMS and publish
+        shell: bash
+        run: |
+          mkdir dist && cd dist
+          gh release download "$TAG" --pattern 'nikyu-*'
+          sha256sum nikyu-* > SHA256SUMS
+          cat SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" -eq 4
+          gh release upload "$TAG" SHA256SUMS --clobber
+          gh release edit "$TAG" --draft=false

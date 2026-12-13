@@ -1,0 +1,39 @@
+commit 0011d8d25057ba76c1d43d9ed1f502e7ea2912e9
+Merge: 311a09c 5888e65
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:42 2026 +0100
+
+    Merge branch 'feature'
+
+commit 311a09ce90a184da9bb0f5bf5f9f33674cb25d98
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:42 2026 +0100
+
+    chore: raise the server timeout
+
+commit 5888e658948d639507366650655e17302c28fa90
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:42 2026 +0100
+
+    feat: export audit
+
+commit c9149405e3e8edc35d268f1b2701579ac128d7f8
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:41 2026 +0100
+
+    docs: add usage section
+
+commit fc51eaf5d9f5a8948589f019ac962fb8aee02164
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:41 2026 +0100
+
+    fix(stock): correct step 7 and 30, drop step 45
+    
+    Step 7 doubled its increment and step 30 subtracted instead of adding.
+    Also renames the CSV import script and adds an audit helper.
+
+commit d67d2b3d9ed7832904b9c752abd04b137fd0e99a
+Author: user <user@example.com>
+Date:   Sat Dec 12 18:36:41 2026 +0100
+
+    feat: initial inventory model

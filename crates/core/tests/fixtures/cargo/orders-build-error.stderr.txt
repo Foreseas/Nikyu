@@ -1,0 +1,21 @@
+   Compiling memchr v2.8.3
+   Compiling regex-syntax v0.8.11
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling itoa v1.0.18
+   Compiling anyhow v1.0.104
+   Compiling aho-corasick v1.1.5
+   Compiling regex-automata v0.4.18
+   Compiling serde_json v1.0.151
+   Compiling serde v1.0.229
+   Compiling regex v1.13.1
+   Compiling orders v0.1.0 (/tmp/nikyu-fixture/lint)
+error[E0425]: cannot find value `shipping_fee` in this scope
+  --> src/lib.rs:20:19
+   |
+20 |     cents + 500 + shipping_fee
+   |                   ^^^^^^^^^^^^ not found in this scope
+
+For more information about this error, try `rustc --explain E0425`.
+error: could not compile `orders` (lib) due to 1 previous error
+warning: build failed, waiting for other jobs to finish...

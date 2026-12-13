@@ -1,0 +1,97 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling unicode-ident v1.0.26
+   Compiling memchr v2.8.3
+   Compiling libc v0.2.189
+   Compiling regex-syntax v0.8.11
+   Compiling serde_core v1.0.229
+   Compiling zmij v1.0.23
+   Compiling bit-vec v0.8.0
+   Compiling anyhow v1.0.104
+   Compiling bit-set v0.8.0
+   Compiling serde_json v1.0.151
+   Compiling version_check v0.9.5
+   Compiling serde v1.0.229
+   Compiling cfg-if v1.0.5
+   Compiling aho-corasick v1.1.5
+   Compiling generic-array v0.14.7
+   Compiling itoa v1.0.18
+   Compiling syn v3.0.6
+   Compiling base64 v0.22.1
+   Compiling rustc-hash v2.1.3
+   Compiling typenum v1.20.1
+   Compiling bitflags v2.13.2
+   Compiling once_cell v1.21.4
+   Compiling getrandom v0.4.3
+   Compiling regex-automata v0.4.18
+   Compiling rustix v1.1.5
+   Compiling linux-raw-sys v0.12.1
+   Compiling fastrand v2.5.0
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling digest v0.10.7
+   Compiling cpufeatures v0.2.17
+   Compiling uuid v1.26.1
+   Compiling sha2 v0.10.9
+   Compiling fs2 v0.4.3
+   Compiling cfg_aliases v0.2.2
+   Compiling nix v0.31.3
+   Compiling utf8parse v0.2.2
+   Compiling syn v2.0.119
+   Compiling anstyle-parse v1.0.0
+   Compiling is_terminal_polyfill v1.70.2
+   Compiling colorchoice v1.0.5
+   Compiling anstyle v1.0.14
+   Compiling anstyle-query v1.1.5
+   Compiling tracing-core v0.1.36
+   Compiling anstream v1.0.0
+   Compiling hashbrown v0.17.1
+   Compiling equivalent v1.0.2
+   Compiling clap_lex v1.1.1
+   Compiling tempfile v3.27.0
+   Compiling option-ext v0.2.0
+   Compiling strsim v0.11.1
+   Compiling heck v0.5.0
+   Compiling bstr v1.13.1
+   Compiling fancy-regex v0.19.2
+   Compiling regex v1.13.1
+   Compiling pin-project-lite v0.2.17
+   Compiling clap_builder v4.6.7
+   Compiling serde_derive v1.0.229
+   Compiling clap_derive v4.6.7
+   Compiling indexmap v2.14.2
+   Compiling tiktoken-rs v0.12.1
+   Compiling dirs-sys v0.5.0
+   Compiling directories v6.0.0
+   Compiling ctrlc v3.5.2
+   Compiling clap v4.6.7
+   Compiling tracing-attributes v0.1.31
+   Compiling nikyu-core v0.1.0 (/home/user/nikyu/crates/core)
+   Compiling tracing v0.1.44
+   Compiling nikyu-store v0.1.0 (/home/user/nikyu/crates/store)
+   Compiling process-wrap v10.0.1
+   Compiling nikyu v0.1.0 (/home/user/nikyu/crates/cli)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 12.10s
+     Running unittests src/main.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/nikyu-ebfe06defd084e72)
+     Running unittests tests/support/fixture.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/nikyu_fixture-b7d97c3d99af6a1c)
+     Running tests/cli.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/cli-8b9c7871b3f18337)
+     Running unittests src/lib.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/nikyu_core-950bfe096fd98474)
+     Running tests/contracts.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/contracts-edba87ed1dbbdaa5)
+     Running unittests src/lib.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/nikyu_store-03f8cf6d47a60bd0)
+nikyu: could not roll back store record b.json: permission denied; keeping it and its original (pruned when expired)
+nikyu: could not roll back store original b.txt: permission denied; it is unreferenced and pruned by age
+nikyu: could not prune expired store file ffd4244880cf4aeeb1d09fc54572e8e8.json: permission denied; retrying with the next prune
+     Running tests/locking.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/locking-d0be4f9d11e4b67e)
+     Running tests/prune_throttle.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/prune_throttle-a9eddc37aadbbdd4)
+     Running tests/quarantine.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/quarantine-721388597da93b03)
+nikyu: quarantined corrupt store record d1a53716ac9447758b32f40cb7e945a7.json as d1a53716ac9447758b32f40cb7e945a7.json.corrupt-1791451061: EOF while parsing an object at line 1 column 1
+nikyu: quarantined corrupt store record 4228580689bb46399a1eb67776385442.json as 4228580689bb46399a1eb67776385442.json.corrupt-1791451061: EOF while parsing an object at line 1 column 1
+nikyu: quarantined corrupt store record e737023223d946f3bc0a0849005c1209.json as e737023223d946f3bc0a0849005c1209.json.corrupt-1791451061-1: EOF while parsing a value at line 1 column 3
+nikyu: could not quarantine corrupt store record 9443c79d92254c82933fae8041677921.json: Permission denied (os error 13); skipping it
+nikyu: quarantined corrupt store record ed2e1eef64094745930d5cab882aee31.json as ed2e1eef64094745930d5cab882aee31.json.corrupt-1791451061: key must be a string at line 1 column 2
+nikyu: could not quarantine corrupt store record 32deba9b6f8f42078687efa3877423c6.json: Permission denied (os error 13); skipping it
+nikyu: skipping store record c035440c0a2042cb80bb906fee82bc4b.json: unsupported store schema
+nikyu: skipping store record 4954c85de7b74448ae62dddfcb98e85a.json: store handle mismatch
+     Running tests/recovery.rs (/tmp/nikyu-fixture/nikyu-target/debug/deps/recovery-011277be420f0349)
+   Doc-tests nikyu_core
+   Doc-tests nikyu_store

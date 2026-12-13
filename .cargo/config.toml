@@ -1,0 +1,4 @@
+# LLVM-MinGW otherwise leaves libunwind.dll as a runtime dependency.
+# MSVC, Linux, and macOS builds keep their normal platform linker settings.
+[target.x86_64-pc-windows-gnullvm]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=-Wno-unused-command-line-argument"]

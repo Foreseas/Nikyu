@@ -1,0 +1,17 @@
+[package]
+name = "nikyu-store"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+nikyu-core = { path = "../core" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid = { version = "1", features = ["v4"] }
+fs2 = "0.4"

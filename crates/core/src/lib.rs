@@ -1,0 +1,192 @@
+//! Deterministic, recoverable views of tool output. No network or model calls.
+mod filters;
+mod tokens;
+
+use serde::{Deserialize, Serialize};
+pub use tokens::Tokenizer;
+
+/// Whether the output of a program contains a stack trace of Python, Node.js, the JVM,
+/// .NET or Rust, so that `Format::Trace` has something to work on.
+pub fn looks_like_trace(text: &str) -> bool {
+    filters::looks_like_trace(text)
+}
+
+pub const TRANSFORM_VERSION: &str = "nikyu/1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Format {
+    #[default]
+    Raw,
+    Logs,
+    Pytest,
+    Vitest,
+    Ruff,
+    GitStatus,
+    Json,
+    Cargo,
+    GitDiff,
+    GitLog,
+    Trace,
+    Npm,
+    Pip,
+}
+
+impl std::str::FromStr for Format {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s {
+            "raw" => Ok(Self::Raw),
+            "logs" => Ok(Self::Logs),
+            "pytest" => Ok(Self::Pytest),
+            "vitest" => Ok(Self::Vitest),
+            "ruff" => Ok(Self::Ruff),
+            "git-status" => Ok(Self::GitStatus),
+            "json" => Ok(Self::Json),
+            "cargo" => Ok(Self::Cargo),
+            "git-diff" => Ok(Self::GitDiff),
+            "git-log" => Ok(Self::GitLog),
+            "trace" => Ok(Self::Trace),
+            "npm" => Ok(Self::Npm),
+            "pip" => Ok(Self::Pip),
+            _ => Err(format!(
+                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct LineRange {
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Default)]
+pub struct Policy {
+    /// Instruction blocks bypass every transform.
+    pub instructions: bool,
+    /// One-based inclusive ranges; matching lines remain byte-for-byte intact.
+    pub protected: Vec<LineRange>,
+    /// Protect every line containing any of these literal strings.
+    pub keep: Vec<String>,
+    pub max_tokens: Option<usize>,
+    /// Never replace a view by a summary of the whole output (for example the
+    /// all-green `cargo test` summary). Set it when the command did not succeed, so
+    /// that a headline can never claim success for a failed or interrupted run.
+    pub no_summary: bool,
+}
+
+impl Policy {
+    pub(crate) fn protects(&self, line: usize, text: &str) -> bool {
+        self.protected
+            .iter()
+            .any(|r| r.start <= line && line <= r.end)
+            || self.keep.iter().any(|needle| text.contains(needle))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Report {
+    pub version: String,
+    pub format: Format,
+    pub tokenizer: Tokenizer,
+    pub count_kind: String,
+    pub original_tokens: usize,
+    pub emitted_tokens: usize,
+    pub original_bytes: usize,
+    pub emitted_bytes: usize,
+    pub omitted_lines: usize,
+    pub changed: bool,
+    pub reason: String,
+    pub within_budget: bool,
+}
+
+impl Report {
+    pub fn saved_tokens(&self) -> usize {
+        self.original_tokens.saturating_sub(self.emitted_tokens)
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Compacted {
+    pub content: String,
+    /// Present only when recovering the full source is necessary.
+    pub source: Option<String>,
+    pub report: Report,
+}
+
+/// The caller must persist the original under `handle` before emitting a changed result.
+/// Counts cover the exact returned content, including its recovery marker, not an API envelope.
+pub fn compact(
+    input: &str,
+    format: Format,
+    tokenizer: Tokenizer,
+    handle: &str,
+    policy: &Policy,
+) -> Compacted {
+    let before = tokenizer.count(input);
+    // Lowercase only, exactly what the store accepts for recovery.
+    let valid_handle = handle.len() == 32
+        && handle
+            .bytes()
+            .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
+    let (candidate, removed) = if policy.instructions || !valid_handle {
+        (input.to_owned(), 0)
+    } else {
+        filters::transform(input, format, policy)
+    };
+    let eligible = candidate != input;
+    let candidate = if eligible && format == Format::Json {
+        format!(
+            "[nikyu: JSON whitespace compacted; original={handle}; use nikyu read]\n{candidate}"
+        )
+    } else if removed > 0 {
+        format!("[nikyu: {removed} lines omitted; original={handle}; use nikyu read]\n{candidate}")
+    } else {
+        candidate
+    };
+    // Byte guard supplements the tokenizer guard. An estimate alone cannot promise
+    // non-inflation for the eventual model, so the report always labels that case.
+    // It runs first: an unchanged or byte-larger candidate is never emitted, so counting
+    // it would only repeat the full tokenizer pass over large passthrough input.
+    let after = (eligible && candidate.len() < input.len()).then(|| tokenizer.count(&candidate));
+    let changed = after.is_some_and(|after| after < before);
+    let content = if changed { candidate } else { input.to_owned() };
+    let tokens = match after {
+        Some(after) if changed => after,
+        _ => before,
+    };
+    let reason = if policy.instructions {
+        "protected-instructions"
+    } else if !valid_handle {
+        "invalid-recovery-handle"
+    } else if changed {
+        "compacted"
+    } else if eligible {
+        "no-net-savings"
+    } else {
+        "no-eligible-content"
+    };
+    Compacted {
+        source: changed.then(|| handle.to_owned()),
+        report: Report {
+            version: TRANSFORM_VERSION.to_owned(),
+            format,
+            tokenizer,
+            count_kind: tokenizer.count_kind().to_owned(),
+            original_tokens: before,
+            emitted_tokens: tokens,
+            original_bytes: input.len(),
+            emitted_bytes: content.len(),
+            omitted_lines: if changed { removed } else { 0 },
+            changed,
+            reason: reason.to_owned(),
+            // An estimate cannot prove a hard budget.
+            within_budget: policy
+                .max_tokens
+                .is_none_or(|budget| tokenizer != Tokenizer::Estimate && tokens <= budget),
+        },
+        content,
+    }
+}

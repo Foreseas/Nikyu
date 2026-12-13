@@ -1,0 +1,12 @@
+{
+  "suite": "real-pytest-smoke",
+  "exit_code": 1,
+  "passed_tests": 100,
+  "failed_tests": 1,
+  "critical_values_preserved": true,
+  "original_recovered": true,
+  "original_tokens": 2244,
+  "emitted_tokens": 266,
+  "reduction_percent": 88.14616755793226,
+  "scope": "one local pytest output; not a model-quality or API-cost evaluation"
+}
