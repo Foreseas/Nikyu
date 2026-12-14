@@ -99,6 +99,22 @@ fn main() {
             );
             std::process::exit(1);
         }
+        "tsc-errors" => {
+            // Real `tsc -p .` output with eighty errors, on stdout.
+            print!(
+                "{}",
+                include_str!("../../../core/tests/fixtures/tsc/errors.stdout.txt")
+            );
+            std::process::exit(2);
+        }
+        "run" => {
+            // Real `npm run build` output of a script that runs tsc, on stdout.
+            print!(
+                "{}",
+                include_str!("../../../core/tests/fixtures/tsc/npm-run-build.stdout.txt")
+            );
+            std::process::exit(2);
+        }
         "quiet-errors" => {
             println!("working");
             for _ in 0..4 {

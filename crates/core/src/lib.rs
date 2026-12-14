@@ -31,6 +31,12 @@ pub enum Format {
     Npm,
     Pip,
     Dotnet,
+    Pnpm,
+    Yarn,
+    Bun,
+    Tsc,
+    Eslint,
+    Mypy,
 }
 
 impl std::str::FromStr for Format {
@@ -51,8 +57,14 @@ impl std::str::FromStr for Format {
             "npm" => Ok(Self::Npm),
             "pip" => Ok(Self::Pip),
             "dotnet" => Ok(Self::Dotnet),
+            "pnpm" => Ok(Self::Pnpm),
+            "yarn" => Ok(Self::Yarn),
+            "bun" => Ok(Self::Bun),
+            "tsc" => Ok(Self::Tsc),
+            "eslint" => Ok(Self::Eslint),
+            "mypy" => Ok(Self::Mypy),
             _ => Err(format!(
-                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet"
+                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy"
             )),
         }
     }

@@ -1,0 +1,106 @@
+
+C:\work\proj-lint\src\billing.js
+  1:8   error    'fs' is defined but never used                            no-unused-vars
+  2:7   error    'unused_billing' is assigned a value but never used       no-unused-vars
+  3:5   error    'never_changed' is assigned a value but never used        no-unused-vars
+  3:5   warning  'never_changed' is never reassigned. Use 'const' instead  prefer-const
+  5:3   error    'console' is not defined                                  no-undef
+  5:3   warning  Unexpected console statement                              no-console
+  6:9   error    Expected '===' and instead saw '=='                       eqeqeq
+  6:24  error    'missing_billing' is not defined                          no-undef
+  7:13  error    'undefined_helper' is not defined                         no-undef
+
+C:\work\proj-lint\src\cache.js
+  1:8   error    'fs' is defined but never used                            no-unused-vars
+  2:7   error    'unused_cache' is assigned a value but never used         no-unused-vars
+  3:5   error    'never_changed' is assigned a value but never used        no-unused-vars
+  3:5   warning  'never_changed' is never reassigned. Use 'const' instead  prefer-const
+  5:3   error    'console' is not defined                                  no-undef
+  5:3   warning  Unexpected console statement                              no-console
+  6:9   error    Expected '===' and instead saw '=='                       eqeqeq
+  6:24  error    'missing_cache' is not defined                            no-undef
+  7:13  error    'undefined_helper' is not defined                         no-undef
+
+C:\work\proj-lint\src\noisy.js
+   2:1   error    'console' is not defined             no-undef
+   2:1   warning  Unexpected console statement         no-console
+   3:1   error    'console' is not defined             no-undef
+   3:1   warning  Unexpected console statement         no-console
+   4:1   error    'console' is not defined             no-undef
+   4:1   warning  Unexpected console statement         no-console
+   5:1   error    'console' is not defined             no-undef
+   5:1   warning  Unexpected console statement         no-console
+   6:1   error    'console' is not defined             no-undef
+   6:1   warning  Unexpected console statement         no-console
+   7:1   error    'console' is not defined             no-undef
+   7:1   warning  Unexpected console statement         no-console
+   8:1   error    'console' is not defined             no-undef
+   8:1   warning  Unexpected console statement         no-console
+   9:1   error    'console' is not defined             no-undef
+   9:1   warning  Unexpected console statement         no-console
+  10:1   error    'console' is not defined             no-undef
+  10:1   warning  Unexpected console statement         no-console
+  11:1   error    'console' is not defined             no-undef
+  11:1   warning  Unexpected console statement         no-console
+  12:1   error    'console' is not defined             no-undef
+  12:1   warning  Unexpected console statement         no-console
+  13:1   error    'console' is not defined             no-undef
+  13:1   warning  Unexpected console statement         no-console
+  14:1   error    'console' is not defined             no-undef
+  14:1   warning  Unexpected console statement         no-console
+  15:1   error    'console' is not defined             no-undef
+  15:1   warning  Unexpected console statement         no-console
+  16:18  error    Expected '===' and instead saw '=='  eqeqeq
+  17:18  error    Expected '===' and instead saw '=='  eqeqeq
+  18:18  error    Expected '===' and instead saw '=='  eqeqeq
+  19:18  error    Expected '===' and instead saw '=='  eqeqeq
+  20:18  error    Expected '===' and instead saw '=='  eqeqeq
+  21:18  error    Expected '===' and instead saw '=='  eqeqeq
+
+C:\work\proj-lint\src\orders.js
+  1:8   error    'fs' is defined but never used                            no-unused-vars
+  2:7   error    'unused_orders' is assigned a value but never used        no-unused-vars
+  3:5   error    'never_changed' is assigned a value but never used        no-unused-vars
+  3:5   warning  'never_changed' is never reassigned. Use 'const' instead  prefer-const
+  5:3   error    'console' is not defined                                  no-undef
+  5:3   warning  Unexpected console statement                              no-console
+  6:9   error    Expected '===' and instead saw '=='                       eqeqeq
+  6:24  error    'missing_orders' is not defined                           no-undef
+  7:13  error    'undefined_helper' is not defined                         no-undef
+
+C:\work\proj-lint\src\reports.js
+  1:8   error    'fs' is defined but never used                            no-unused-vars
+  2:7   error    'unused_reports' is assigned a value but never used       no-unused-vars
+  3:5   error    'never_changed' is assigned a value but never used        no-unused-vars
+  3:5   warning  'never_changed' is never reassigned. Use 'const' instead  prefer-const
+  5:3   error    'console' is not defined                                  no-undef
+  5:3   warning  Unexpected console statement                              no-console
+  6:9   error    Expected '===' and instead saw '=='                       eqeqeq
+  6:24  error    'missing_reports' is not defined                          no-undef
+  7:13  error    'undefined_helper' is not defined                         no-undef
+
+C:\work\proj-lint\src\search.js
+  1:8   error    'fs' is defined but never used                            no-unused-vars
+  2:7   error    'unused_search' is assigned a value but never used        no-unused-vars
+  3:5   error    'never_changed' is assigned a value but never used        no-unused-vars
+  3:5   warning  'never_changed' is never reassigned. Use 'const' instead  prefer-const
+  5:3   error    'console' is not defined                                  no-undef
+  5:3   warning  Unexpected console statement                              no-console
+  6:9   error    Expected '===' and instead saw '=='                       eqeqeq
+  6:24  error    'missing_search' is not defined                           no-undef
+  7:13  error    'undefined_helper' is not defined                         no-undef
+
+C:\work\proj-lint\src\users.js
+  1:8   error    'fs' is defined but never used                            no-unused-vars
+  2:7   error    'unused_users' is assigned a value but never used         no-unused-vars
+  3:5   error    'never_changed' is assigned a value but never used        no-unused-vars
+  3:5   warning  'never_changed' is never reassigned. Use 'const' instead  prefer-const
+  5:3   error    'console' is not defined                                  no-undef
+  5:3   warning  Unexpected console statement                              no-console
+  6:9   error    Expected '===' and instead saw '=='                       eqeqeq
+  6:24  error    'missing_users' is not defined                            no-undef
+  7:13  error    'undefined_helper' is not defined                         no-undef
+
+✖ 88 problems (62 errors, 26 warnings)
+  0 errors and 6 warnings potentially fixable with the `--fix` option.
+

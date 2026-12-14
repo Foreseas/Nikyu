@@ -1094,6 +1094,18 @@ fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
         ("dotnet", "dotnet/build-errors.stdout.txt"),
         ("dotnet", "dotnet/test-failures.stdout.txt"),
         ("dotnet", "dotnet/test-passed.stdout.txt"),
+        ("pnpm", "pnpm/install-small.stdout.txt"),
+        ("pnpm", "pnpm/install-legacy-v12.stdout.txt"),
+        ("pnpm", "pnpm/install-legacy-v9.stdout.txt"),
+        ("yarn", "yarn/install-classic-legacy.stdout.txt"),
+        ("bun", "bun/test-pass.stdout.txt"),
+        ("bun", "bun/test-fail.stdout.txt"),
+        ("tsc", "tsc/errors.stdout.txt"),
+        ("tsc", "tsc/errors-multiline.stdout.txt"),
+        ("tsc", "tsc/npm-run-build.stdout.txt"),
+        ("eslint", "eslint/stylish.stdout.txt"),
+        ("eslint", "eslint/npm-run-lint.stdout.txt"),
+        ("mypy", "mypy/errors.stdout.txt"),
     ] {
         let path = format!("{fixtures}/{name}");
         let original = std::fs::read(&path).unwrap();
@@ -1218,6 +1230,65 @@ fn completions_print_a_script_for_each_shell() {
         .output()
         .unwrap();
     assert!(!output.status.success());
+}
+
+#[test]
+fn run_follows_a_package_script_to_the_format_of_its_command() {
+    let root = tempfile::tempdir().unwrap();
+    let npm = renamed_fixture(root.path(), "npm");
+    let tsc = renamed_fixture(root.path(), "tsc");
+    let original = include_bytes!("../../core/tests/fixtures/tsc/npm-run-build.stdout.txt");
+    let project = tempfile::tempdir().unwrap();
+    let manifest = |scripts: &str| {
+        std::fs::write(
+            project.path().join("package.json"),
+            format!("{{\"name\": \"app\", \"scripts\": {{{scripts}}}}}"),
+        )
+        .unwrap();
+    };
+    let run_npm = || {
+        nikyu(root.path())
+            .current_dir(project.path())
+            .args(["run", "--"])
+            .arg(&npm)
+            .args(["run", "build"])
+            .output()
+            .unwrap()
+    };
+    manifest(r#""build": "tsc -p .""#);
+    let output = run_npm();
+    assert_eq!(output.status.code(), Some(2));
+    let view = String::from_utf8(output.stdout).unwrap();
+    assert!(view.starts_with("[nikyu: "), "{view}");
+    assert!(view.contains("> tsc -p ."), "{view}");
+    assert!(
+        view.contains("an 'any' type. [8x: src/auth.ts(6,27);"),
+        "{view}"
+    );
+    assert!(view.len() < original.len());
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&view)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(recovered.stdout, original);
+    // A script of several commands (or one that is not known) is not compacted.
+    manifest(r#""build": "tsc -p . && echo done""#);
+    assert_eq!(run_npm().stdout, original);
+    manifest(r#""other": "tsc -p .""#);
+    assert_eq!(run_npm().stdout, original);
+    // The checker run directly is compacted the same way.
+    let direct = nikyu(root.path())
+        .args(["run", "--"])
+        .arg(&tsc)
+        .arg("tsc-errors")
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(2));
+    let direct = String::from_utf8(direct.stdout).unwrap();
+    assert!(
+        direct.contains("an 'any' type. [8x: src/auth.ts(6,27);"),
+        "{direct}"
+    );
 }
 
 #[test]

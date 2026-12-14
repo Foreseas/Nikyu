@@ -63,11 +63,11 @@ Use `--session NAME` consistently when sharing a session between commands. `NIKY
 | Token encoding | `--tokenizer` | | `cl100k_base` (also `o200k_base`, `estimate`) |
 | Original retention | `--ttl-seconds` | | 86400 (24 h) |
 | Session disk quota | `--quota-bytes` | | 134217728 (128 MiB) |
-| Output format (compact) | `--format` | | `raw` (also `cargo`, `pytest`, `vitest`, `logs`, `ruff`, `git-status`, `git-diff`, `git-log`, `trace`, `npm`, `pip`, `dotnet`, `json`) |
+| Output format (compact) | `--format` | | `raw` (also `cargo`, `pytest`, `vitest`, `logs`, `ruff`, `git-status`, `git-diff`, `git-log`, `trace`, `npm`, `pip`, `dotnet`, `pnpm`, `yarn`, `bun`, `tsc`, `eslint`, `mypy`, `json`) |
 | Keep matching lines | `--keep TEXT` | | none |
 | Token budget | `--max-tokens N` | | none |
 
-`run` picks the format from the command, also through a shell command string (`bash -c`, `pwsh -Command`, `cmd /c`) or `npx` (`cargo test|build|check|clippy`, `pytest`, `vitest run`, `ruff check`, `git status`, `git diff`, `git log`, `git show`, `npm install`, `pip install`, `dotnet build|test|publish|pack`); `python` and `node` scripts, `cargo run`, `dotnet run` and `java` are compacted with `trace` only when their output holds a stack trace; unknown commands pass through. Format rules: [FORMATS.md](FORMATS.md).
+`run` picks the format from the command, also through a shell command string (`bash -c`, `pwsh -Command`, `cmd /c`) or `npx` (`cargo test|build|check|clippy`, `pytest`, `vitest run`, `ruff check`, `git status`, `git diff`, `git log`, `git show`, `npm install`, `pnpm|yarn install|add|...`, `bun test`, `tsc`, `eslint`, `mypy`, `pip install`, `dotnet build|test|publish|pack`, and the `package.json` script behind `npm test`, `npm run <script>`, `pnpm|yarn <script>` or `bun run <script>` when it is one plain command); `python` and `node` scripts, `cargo run`, `dotnet run` and `java` are compacted with `trace` only when their output holds a stack trace; unknown commands pass through. Format rules: [FORMATS.md](FORMATS.md).
 
 ## Shell completions
 

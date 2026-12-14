@@ -1,0 +1,18 @@
+bun install v1.4.5 (a7733435c)
+Resolving dependencies
+Resolved, downloaded and extracted [2577]
+warn: deprecated eslint@7.32.0: This version is no longer supported. Please see https://eslint.org/version-support for other options.
+
+warn: deprecated request@2.88.2: request has been deprecated, see https://github.com/request/request/issues/3142
+
+warn: deprecated rimraf@3.0.2: Rimraf versions prior to v4 are no longer supported
+Saved lockfile
+
++ eslint@7.32.0
++ jest@26.6.3 (v30.5.2 available)
++ mocha@8.4.0 (v12.0.3 available)
++ request@2.88.2
++ rimraf@3.0.2 (v6.1.5 available)
++ webpack@4.46.0 (v5.113.0 available)
+
+778 packages installed [172.41s]

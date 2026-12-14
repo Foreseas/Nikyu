@@ -1,0 +1,11 @@
+➤ YN0000: · Yarn 4.19.0
+➤ YN0000: ┌ Resolution step
+➤ YN0085: │ + eslint@npm:7.32.0, jest@npm:26.6.3, mocha@npm:8.4.0, request@npm:2.88.2, rimraf@npm:3.0.2, webpack@npm:4.46.0, @babel/code-frame@npm:7.12.11, and 805 more.
+➤ YN0000: └ Completed in 2s 947ms
+➤ YN0000: ┌ Fetch step
+➤ YN0013: │ 810 packages were added to the project (+ 76.48 MiB).
+➤ YN0000: └ Completed in 3s 425ms
+➤ YN0000: ┌ Link step
+➤ YN0092: │ ESM support for PnP uses the experimental loader API and is therefore experimental
+➤ YN0000: └ Completed in 1s 12ms
+➤ YN0000: · Done with warnings in 7s 472ms

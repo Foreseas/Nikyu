@@ -1,0 +1,68 @@
+//! Token savings on real captured output of the package managers, bundlers' type checkers
+//! and linters. Every fixture was captured on a Windows PC with the tool's own
+//! non-interactive (piped) output; the paths of the temporary project were replaced by
+//! `C:\work`. Run with `--nocapture` to print the table.
+use nikyu_core::{Compacted, Format, Policy, Tokenizer, compact};
+
+const HANDLE: &str = "0123456789abcdef0123456789abcdef";
+
+fn read(name: &str) -> String {
+    let path = format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    std::fs::read_to_string(path).unwrap()
+}
+
+fn view(input: &str, format: Format) -> Compacted {
+    compact(
+        input,
+        format,
+        Tokenizer::O200kBase,
+        HANDLE,
+        &Policy::default(),
+    )
+}
+
+/// (fixture, format, least percentage of tokens that must be saved; 0 = output unchanged)
+const FIXTURES: [(&str, Format, usize); 18] = [
+    ("pnpm/install-small.stdout.txt", Format::Pnpm, 40),
+    ("pnpm/install-legacy-v12.stdout.txt", Format::Pnpm, 75),
+    ("pnpm/install-legacy-v9.stdout.txt", Format::Pnpm, 60),
+    ("yarn/install-classic-small.stdout.txt", Format::Yarn, 0),
+    ("yarn/install-classic-legacy.stdout.txt", Format::Yarn, 20),
+    ("yarn/install-berry-legacy.stdout.txt", Format::Yarn, 0),
+    ("bun/install-small.stdout.txt", Format::Bun, 0),
+    ("bun/install-legacy.stdout.txt", Format::Bun, 0),
+    ("bun/test-pass.stdout.txt", Format::Bun, 60),
+    ("bun/test-fail.stdout.txt", Format::Bun, 30),
+    ("tsc/errors.stdout.txt", Format::Tsc, 45),
+    ("tsc/errors-multiline.stdout.txt", Format::Tsc, 20),
+    ("tsc/npm-run-build.stdout.txt", Format::Tsc, 45),
+    ("eslint/stylish.stdout.txt", Format::Eslint, 15),
+    ("eslint/npm-run-lint.stdout.txt", Format::Eslint, 15),
+    ("mypy/errors.stdout.txt", Format::Mypy, 20),
+    ("vitest/npm-test-pass.stdout.txt", Format::Vitest, 0),
+    ("vitest/npm-test-fail.stdout.txt", Format::Vitest, 0),
+];
+
+#[test]
+fn real_output_saves_tokens_or_stays_as_it_was() {
+    let mut table = format!(
+        "{:<44} {:<7} {:>7} {:>7} {:>6}\n",
+        "fixture", "format", "before", "after", "saved"
+    );
+    for (name, format, least) in FIXTURES {
+        let input = read(name);
+        let result = view(&input, format);
+        let (before, after) = (result.report.original_tokens, result.report.emitted_tokens);
+        let saved = (before - after) * 100 / before;
+        table += &format!("{name:<44} {format:<7?} {before:>7} {after:>7} {saved:>5}%\n");
+        if least == 0 {
+            assert_eq!(result.content, input, "{name}");
+        } else {
+            assert!(saved >= least, "{name}: saved {saved}%, wanted {least}%");
+        }
+    }
+    print!("{table}");
+    if let Some(path) = std::env::var_os("NIKYU_SAVINGS_TABLE") {
+        std::fs::write(path, table).unwrap();
+    }
+}

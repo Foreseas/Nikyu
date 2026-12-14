@@ -1,0 +1,41 @@
+bun test v1.4.5 (a7733435c)
+
+s1.test.ts:
+(pass) suite 1 > adds [0.05ms]
+(pass) suite 1 > concats [0.01ms]
+(pass) suite 1 > arrays [0.04ms]
+(pass) suite 1 > objects [0.14ms]
+(pass) suite 1 > strings [0.03ms]
+
+s2.test.ts:
+(pass) suite 2 > adds [0.02ms]
+(pass) suite 2 > concats
+(pass) suite 2 > arrays
+(pass) suite 2 > objects [0.02ms]
+(pass) suite 2 > strings
+
+s3.test.ts:
+(pass) suite 3 > adds
+(pass) suite 3 > concats [0.01ms]
+(pass) suite 3 > arrays
+(pass) suite 3 > objects [0.01ms]
+(pass) suite 3 > strings
+
+s4.test.ts:
+(pass) suite 4 > adds
+(pass) suite 4 > concats
+(pass) suite 4 > arrays
+(pass) suite 4 > objects [0.04ms]
+(pass) suite 4 > strings [0.01ms]
+
+s5.test.ts:
+(pass) suite 5 > adds
+(pass) suite 5 > concats
+(pass) suite 5 > arrays
+(pass) suite 5 > objects
+(pass) suite 5 > strings
+
+ 25 pass
+ 0 fail
+ 25 expect() calls
+Ran 25 tests across 5 files. [18.00ms]

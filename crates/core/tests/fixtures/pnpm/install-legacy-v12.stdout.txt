@@ -1,0 +1,76 @@
+Progress: resolved 0, reused 1, downloaded 0, added 0
+Progress: resolved 0, reused 96, downloaded 18, added 0
+Progress: resolved 0, reused 104, downloaded 47, added 0
+Progress: resolved 0, reused 104, downloaded 98, added 0
+Progress: resolved 0, reused 105, downloaded 172, added 0
+Progress: resolved 0, reused 109, downloaded 265, added 0
+Progress: resolved 0, reused 109, downloaded 325, added 0
+Progress: resolved 0, reused 109, downloaded 405, added 0
+Progress: resolved 0, reused 109, downloaded 448, added 0
+Progress: resolved 0, reused 109, downloaded 535, added 0
+Progress: resolved 0, reused 110, downloaded 599, added 0
+Progress: resolved 0, reused 110, downloaded 663, added 0
+Packages are hard linked from the content-addressable store to the virtual store.
+  Content-addressable store is at: C:\Users\user\AppData\Local\pnpm\store\v11
+  Virtual store is at:             node_modules/.pnpm
+Progress: resolved 1, reused 110, downloaded 681, added 0
+Progress: resolved 32, reused 110, downloaded 681, added 17
+Progress: resolved 47, reused 110, downloaded 681, added 33
+Progress: resolved 55, reused 110, downloaded 681, added 40
+Progress: resolved 81, reused 110, downloaded 681, added 66
+Progress: resolved 99, reused 110, downloaded 681, added 84
+Progress: resolved 114, reused 110, downloaded 681, added 99
+Progress: resolved 126, reused 110, downloaded 681, added 112
+Progress: resolved 142, reused 110, downloaded 681, added 126
+Progress: resolved 155, reused 110, downloaded 681, added 139
+Progress: resolved 170, reused 110, downloaded 681, added 154
+Progress: resolved 199, reused 110, downloaded 681, added 182
+Progress: resolved 205, reused 110, downloaded 681, added 188
+Progress: resolved 220, reused 110, downloaded 681, added 203
+Progress: resolved 236, reused 110, downloaded 681, added 219
+Progress: resolved 245, reused 110, downloaded 681, added 229
+Progress: resolved 251, reused 110, downloaded 681, added 235
+Progress: resolved 265, reused 110, downloaded 681, added 248
+Progress: resolved 286, reused 110, downloaded 681, added 269
+Progress: resolved 304, reused 110, downloaded 681, added 287
+Progress: resolved 328, reused 110, downloaded 681, added 311
+Progress: resolved 341, reused 110, downloaded 681, added 324
+Progress: resolved 364, reused 110, downloaded 681, added 347
+Progress: resolved 375, reused 110, downloaded 681, added 358
+Progress: resolved 385, reused 110, downloaded 681, added 368
+Progress: resolved 396, reused 110, downloaded 681, added 379
+Progress: resolved 405, reused 110, downloaded 681, added 388
+Progress: resolved 418, reused 110, downloaded 681, added 401
+Progress: resolved 425, reused 110, downloaded 681, added 408
+Progress: resolved 442, reused 110, downloaded 681, added 425
+Progress: resolved 448, reused 110, downloaded 681, added 431
+Progress: resolved 457, reused 110, downloaded 681, added 440
+Progress: resolved 470, reused 110, downloaded 681, added 453
+Progress: resolved 485, reused 110, downloaded 681, added 468
+Progress: resolved 499, reused 110, downloaded 681, added 482
+Progress: resolved 512, reused 110, downloaded 681, added 495
+Progress: resolved 525, reused 110, downloaded 681, added 508
+Progress: resolved 537, reused 110, downloaded 681, added 520
+Progress: resolved 559, reused 110, downloaded 681, added 542
+Progress: resolved 573, reused 110, downloaded 681, added 556
+Progress: resolved 588, reused 110, downloaded 681, added 571
+Progress: resolved 603, reused 110, downloaded 681, added 586
+Progress: resolved 620, reused 110, downloaded 681, added 603
+Progress: resolved 636, reused 110, downloaded 681, added 619
+Progress: resolved 643, reused 110, downloaded 681, added 626
+Progress: resolved 659, reused 110, downloaded 681, added 642
+Progress: resolved 678, reused 110, downloaded 681, added 661
+Progress: resolved 704, reused 110, downloaded 681, added 687
+Progress: resolved 721, reused 110, downloaded 681, added 705
+Progress: resolved 735, reused 110, downloaded 681, added 717
+Progress: resolved 744, reused 110, downloaded 681, added 724
+Progress: resolved 764, reused 110, downloaded 681, added 744
+Progress: resolved 778, reused 110, downloaded 681, added 759
+Progress: resolved 786, reused 110, downloaded 681, added 786, done
+Packages: +786 (86% downloaded)
+↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓++++++++++++
+
+✗ 27 packages are deprecated: @humanwhocodes/config-array@0.5.0, @humanwhocodes/object-schema@1.2.1, abab@2.0.6 and 24 more (see "pnpm audit deprecations")
+· 5 dependencies have newer versions: eslint, jest, mocha and 2 more (see "pnpm outdated")
+
+Done in 1m 13.8s using pnpm v12.29.0

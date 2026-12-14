@@ -18,20 +18,29 @@ use std::{
 /// starts one simple command (`bash -c "cargo test"`, `npx vitest run`) is judged
 /// by that command; the command that is executed stays the one that was given.
 fn detect(args: &[OsString]) -> Format {
-    detect_command(&resolve(args))
+    detect_in(args, std::env::current_dir().ok().as_deref())
+}
+
+/// `detect` for a command that starts in `dir`, where the `package.json` scripts that
+/// `npm test` and the like run are found.
+fn detect_in(args: &[OsString], dir: Option<&Path>) -> Format {
+    detect_command(&resolve(args, dir))
 }
 
 /// Whether the command may end in a stack trace; see `resolve` for wrapped commands.
 fn may_trace(args: &[OsString]) -> bool {
-    may_trace_command(&resolve(args))
+    // A package script is not followed: it may serve until it is stopped.
+    may_trace_command(&resolve(args, None))
 }
 
 /// Follows shell and package-runner wrappers (at most three levels) to the command
-/// they start. A wrapper that is not a single simple command is returned as given.
-fn resolve(args: &[OsString]) -> Vec<OsString> {
+/// they start; with a `dir`, also `npm test`, `npm run <script>`, `pnpm`, `yarn` and
+/// `bun run` of the `package.json` found from there. A wrapper that is not a single simple
+/// command is returned as given.
+fn resolve(args: &[OsString], dir: Option<&Path>) -> Vec<OsString> {
     let mut command = args.to_vec();
     for _ in 0..3 {
-        match inner_command(&command) {
+        match inner_command(&command, dir) {
             Some(inner) => command = inner,
             None => break,
         }
@@ -41,7 +50,7 @@ fn resolve(args: &[OsString]) -> Vec<OsString> {
 
 /// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx` or `pnpm exec`
 /// starts, if there is exactly one.
-fn inner_command(args: &[OsString]) -> Option<Vec<OsString>> {
+fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>> {
     let name = program_name(args.first()?);
     let rest: Vec<String> = args[1..]
         .iter()
@@ -94,9 +103,139 @@ fn inner_command(args: &[OsString]) -> Option<Vec<OsString>> {
         }
         "npx" | "bunx" => runner_words(&rest)?,
         "pnpm" if rest.first().is_some_and(|s| s == "exec") => runner_words(&rest[1..])?,
+        "npm" | "pnpm" | "yarn" | "bun" => package_script_words(&name, &rest, dir?)?,
         _ => return None,
     };
     Some(words.into_iter().map(OsString::from).collect())
+}
+
+/// Subcommands of pnpm and yarn that are not a script name when written alone.
+const MANAGER_COMMANDS: &[&str] = &[
+    "add",
+    "audit",
+    "bin",
+    "cache",
+    "config",
+    "create",
+    "dedupe",
+    "deploy",
+    "dlx",
+    "env",
+    "exec",
+    "fetch",
+    "global",
+    "help",
+    "import",
+    "info",
+    "init",
+    "install",
+    "i",
+    "licenses",
+    "link",
+    "list",
+    "ls",
+    "login",
+    "logout",
+    "node",
+    "outdated",
+    "owner",
+    "pack",
+    "patch",
+    "prune",
+    "publish",
+    "rebuild",
+    "remove",
+    "rm",
+    "root",
+    "run",
+    "self-update",
+    "set",
+    "setup",
+    "store",
+    "tag",
+    "team",
+    "unlink",
+    "up",
+    "update",
+    "upgrade",
+    "version",
+    "versions",
+    "why",
+    "workspace",
+    "workspaces",
+];
+
+/// The command of the `package.json` script that `npm test`, `npm run build`, `pnpm test`,
+/// `yarn lint` or `bun run lint` starts, with the arguments given after the script name.
+/// Only flags without a value are skipped (a value could change the directory or the
+/// workspace); the script must be one plain command, see `simple_words`.
+fn package_script_words(manager: &str, rest: &[String], dir: &Path) -> Option<Vec<String>> {
+    const QUIET: [&str; 6] = [
+        "-s",
+        "--silent",
+        "-q",
+        "--quiet",
+        "--if-present",
+        "--no-color",
+    ];
+    let skip_flags = |from: usize| {
+        from + rest[from..]
+            .iter()
+            .take_while(|s| QUIET.contains(&s.as_str()))
+            .count()
+    };
+    let at = skip_flags(0);
+    let word = rest.get(at)?.as_str();
+    let runs = |word: &str| match manager {
+        "npm" => matches!(word, "run" | "run-script" | "rum" | "urn"),
+        "bun" => word == "run",
+        _ => matches!(word, "run" | "run-script"),
+    };
+    let (name, after) = if runs(word) {
+        let at = skip_flags(at + 1);
+        (rest.get(at)?.as_str(), at + 1)
+    } else if manager != "bun"
+        && (matches!(word, "test" | "t") || manager == "npm" && word == "tst")
+    {
+        ("test", at + 1)
+    } else if matches!(manager, "pnpm" | "yarn") && !MANAGER_COMMANDS.contains(&word) {
+        (word, at + 1)
+    } else {
+        return None;
+    };
+    if name.starts_with('-') {
+        return None;
+    }
+    let script = package_script(dir, name)?;
+    let mut words = simple_words(&script, !cfg!(windows))?;
+    let extra = &rest[after..];
+    words.extend(
+        extra
+            .strip_prefix(&["--".to_owned()])
+            .unwrap_or(extra)
+            .iter()
+            .cloned(),
+    );
+    Some(words)
+}
+
+/// The text of `scripts.<name>` in the `package.json` of `dir` or of its nearest parent
+/// that has one.
+fn package_script(dir: &Path, name: &str) -> Option<String> {
+    let file = dir
+        .ancestors()
+        .map(|d| d.join("package.json"))
+        .find(|f| f.is_file())?;
+    // A manifest is a few KiB; anything huge is not one.
+    if std::fs::metadata(&file).ok()?.len() > 1 << 20 {
+        return None;
+    }
+    let manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(file).ok()?).ok()?;
+    manifest
+        .get("scripts")?
+        .get(name)?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// The command after the flags of `npx`, `bunx` or `pnpm exec`. Only flags without a
@@ -182,7 +321,50 @@ fn detect_command(args: &[OsString]) -> Format {
     if is_pip_install(&name, &rest) {
         return Format::Pip;
     }
+    if runs_python_module(&name, &rest, "mypy") {
+        return Format::Mypy;
+    }
+    let first = rest
+        .iter()
+        .find(|s| !s.starts_with('-'))
+        .map(|s| s.as_ref());
     match name.as_str() {
+        "tsc" => Format::Tsc,
+        "mypy" => Format::Mypy,
+        "eslint" if eslint_prints_stylish(&rest) => Format::Eslint,
+        "pnpm"
+            if first.is_some_and(|s| {
+                matches!(
+                    s,
+                    "install"
+                        | "i"
+                        | "add"
+                        | "update"
+                        | "up"
+                        | "upgrade"
+                        | "remove"
+                        | "rm"
+                        | "uninstall"
+                        | "un"
+                        | "dedupe"
+                        | "fetch"
+                        | "rebuild"
+                )
+            }) =>
+        {
+            Format::Pnpm
+        }
+        "yarn"
+            if first.is_none_or(|s| {
+                matches!(
+                    s,
+                    "install" | "add" | "upgrade" | "up" | "remove" | "dedupe" | "import"
+                )
+            }) =>
+        {
+            Format::Yarn
+        }
+        "bun" if first == Some("test") => Format::Bun,
         "vitest" if rest.iter().any(|s| s == "run") => Format::Vitest,
         "ruff" if rest.first().is_some_and(|s| s == "check") => Format::Ruff,
         "dotnet"
@@ -215,6 +397,17 @@ fn detect_command(args: &[OsString]) -> Format {
         }
         _ => Format::Raw,
     }
+}
+
+/// Whether `eslint` prints its default stylish report: no `--format` or `-f`, or one that
+/// names `stylish`.
+fn eslint_prints_stylish(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    rest.iter().enumerate().all(|(i, s)| match s.as_ref() {
+        "-f" | "--format" => rest.get(i + 1).is_some_and(|f| f == "stylish"),
+        other => other
+            .strip_prefix("--format=")
+            .is_none_or(|format| format == "stylish"),
+    })
 }
 
 /// Whether the command runs a program of the user's own whose uncaught error ends
@@ -1186,10 +1379,131 @@ mod tests {
             (&["npx", "-p", "vitest", "vitest", "run"], Format::Raw),
             (&["npx", "vitest", "run", "--watch"], Format::Raw),
             (&["npx"], Format::Raw),
-            (&["pnpm", "install"], Format::Raw),
+            (&["pnpm", "exec"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), format, "{command:?}");
         }
+    }
+
+    #[test]
+    fn package_manager_and_checker_commands_are_detected() {
+        for (command, format) in [
+            (&["pnpm", "install"][..], Format::Pnpm),
+            (&["pnpm.cmd", "add", "left-pad"], Format::Pnpm),
+            (&["pnpm", "--silent", "update"], Format::Pnpm),
+            (&["pnpm", "dlx", "create-app"], Format::Raw),
+            (&["pnpm", "list"], Format::Raw),
+            (&["yarn"], Format::Yarn),
+            (&["yarn", "install", "--frozen-lockfile"], Format::Yarn),
+            (&["yarn.cmd", "add", "left-pad"], Format::Yarn),
+            (&["yarn", "dev"], Format::Raw),
+            (&["bun", "test"], Format::Bun),
+            (&["bun.exe", "test", "--bail"], Format::Bun),
+            (&["bun", "install"], Format::Raw),
+            (&["bun", "run", "dev"], Format::Raw),
+            (&["tsc"], Format::Tsc),
+            (&["tsc.cmd", "-p", "."], Format::Tsc),
+            (&["tsc", "--noEmit", "--watch"], Format::Raw),
+            (&["eslint", "."], Format::Eslint),
+            (&["eslint", "-f", "stylish", "src"], Format::Eslint),
+            (&["eslint", "--format=stylish", "src"], Format::Eslint),
+            (&["eslint", "-f", "json", "src"], Format::Raw),
+            (&["eslint", "--format", "unix"], Format::Raw),
+            (&["eslint", "-f"], Format::Raw),
+            (&["mypy", "pkg"], Format::Mypy),
+            (&["python", "-m", "mypy", "pkg"], Format::Mypy),
+            (&["py", "-m", "mypy"], Format::Mypy),
+            (&["npx", "tsc", "-p", "."], Format::Tsc),
+            (&["bunx", "eslint", "."], Format::Eslint),
+            (&["pnpm", "exec", "tsc"], Format::Tsc),
+            (&["bash", "-c", "mypy pkg"], Format::Mypy),
+        ] {
+            assert_eq!(detect_in(&args(command), None), format, "{command:?}");
+        }
+    }
+
+    fn package(scripts: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = format!("{{\"name\": \"app\", \"scripts\": {{{scripts}}}}}");
+        std::fs::write(dir.path().join("package.json"), manifest).unwrap();
+        dir
+    }
+
+    #[test]
+    fn package_scripts_are_judged_by_the_command_they_run() {
+        let dir = package(
+            r#""test": "vitest run", "build": "tsc -p .", "lint": "eslint . --ext .js",
+               "check": "mypy src", "both": "tsc && eslint .", "env": "NODE_ENV=test vitest run",
+               "serve": "vitest", "again": "npm run build", "cargo": "cargo test""#,
+        );
+        let sub = dir.path().join("src").join("deep");
+        std::fs::create_dir_all(&sub).unwrap();
+        for (command, format) in [
+            (&["npm", "test"][..], Format::Vitest),
+            (&["npm", "t"], Format::Vitest),
+            (&["npm", "run", "build"], Format::Tsc),
+            (&["npm", "run-script", "lint"], Format::Eslint),
+            (&["npm", "--silent", "run", "lint"], Format::Eslint),
+            (&["npm", "run", "check"], Format::Mypy),
+            (&["npm", "run", "env"], Format::Vitest),
+            (&["npm.cmd", "run", "build", "--", "--noEmit"], Format::Tsc),
+            (&["npm", "run", "build", "--", "--watch"], Format::Raw),
+            (&["npm", "run", "again"], Format::Tsc),
+            (&["npm", "run", "cargo"], Format::Cargo),
+            (&["pnpm", "test"], Format::Vitest),
+            (&["pnpm", "run", "build"], Format::Tsc),
+            (&["pnpm", "lint"], Format::Eslint),
+            (&["yarn", "test"], Format::Vitest),
+            (&["yarn", "build"], Format::Tsc),
+            (&["yarn", "run", "lint"], Format::Eslint),
+            (&["bun", "run", "build"], Format::Tsc),
+            (&["bash", "-c", "npm run lint"], Format::Eslint),
+            // More than one command, a script that serves, an unknown script, or a flag
+            // that may change the directory or the workspace.
+            (&["npm", "run", "both"], Format::Raw),
+            (&["npm", "run", "serve"], Format::Raw),
+            (&["npm", "run", "missing"], Format::Raw),
+            (&["npm", "run"], Format::Raw),
+            (&["npm", "--prefix", "web", "run", "build"], Format::Raw),
+            (&["npm", "run", "-w", "web", "build"], Format::Raw),
+            (&["pnpm", "--filter", "web", "build"], Format::Raw),
+            (&["pnpm", "install"], Format::Pnpm),
+            (&["yarn", "add", "x"], Format::Yarn),
+            // The builtin test runner of bun is not the script.
+            (&["bun", "test"], Format::Bun),
+            (&["npm", "install"], Format::Npm),
+        ] {
+            assert_eq!(detect_in(&args(command), Some(&sub)), format, "{command:?}");
+        }
+        // Without a directory (or without a package.json) nothing is looked up.
+        assert_eq!(detect_in(&args(&["npm", "test"]), None), Format::Raw);
+        let empty = tempfile::tempdir().unwrap();
+        assert_eq!(
+            detect_in(&args(&["npm", "test"]), Some(empty.path())),
+            Format::Raw
+        );
+        // A script is never followed to decide whether a trace may be buffered.
+        assert!(!may_trace(&args(&["npm", "run", "serve"])));
+    }
+
+    #[test]
+    fn a_manifest_without_scripts_or_with_broken_json_gives_no_script() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(package_script(dir.path(), "test"), None);
+        std::fs::write(dir.path().join("package.json"), "{ not json").unwrap();
+        assert_eq!(package_script(dir.path(), "test"), None);
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts": {"test": 5}}"#,
+        )
+        .unwrap();
+        assert_eq!(package_script(dir.path(), "test"), None);
+        std::fs::write(
+            dir.path().join("package.json"),
+            r#"{"scripts": {"test": "tsc"}}"#,
+        )
+        .unwrap();
+        assert_eq!(package_script(dir.path(), "test").as_deref(), Some("tsc"));
     }
 
     #[test]

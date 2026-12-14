@@ -1,0 +1,14 @@
+yarn install v1.22.22
+info No lockfile found.
+[1/4] Resolving packages...
+warning request@2.88.2: request has been deprecated, see https://github.com/request/request/issues/3142
+warning request > uuid@3.4.0: uuid@10 and below is no longer supported.  For ESM codebases, update to uuid@latest.  For CommonJS codebases, use uuid@11 (but be aware this version will likely be deprecated in 2028).
+warning request > har-validator@5.1.5: this library is no longer supported
+warning eslint@9.0.0: This version is no longer supported. Please see https://eslint.org/version-support for other options.
+warning eslint > @humanwhocodes/config-array@0.12.3: Use @eslint/config-array instead
+warning eslint > @humanwhocodes/config-array > @humanwhocodes/object-schema@2.0.3: Use @eslint/object-schema instead
+[2/4] Fetching packages...
+[3/4] Linking dependencies...
+[4/4] Building fresh packages...
+success Saved lockfile.
+Done in 6.17s.

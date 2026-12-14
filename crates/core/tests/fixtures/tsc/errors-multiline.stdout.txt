@@ -1,0 +1,28 @@
+src/cart.ts(3,43): error TS2741: Property 'email' is missing in type '{ id: number; name: string; }' but required in type 'User'.
+src/cart.ts(4,87): error TS2322: Type 'string' is not assignable to type 'number'.
+src/cart.ts(4,107): error TS2322: Type 'number' is not assignable to type 'string'.
+src/cart.ts(4,110): error TS2322: Type 'number' is not assignable to type 'string'.
+src/cart.ts(5,14): error TS2322: Type '(a: string) => string' is not assignable to type '(a: number) => string'.
+  Types of parameters 'a' and 'a' are incompatible.
+    Type 'number' is not assignable to type 'string'.
+src/invoice.ts(3,46): error TS2741: Property 'email' is missing in type '{ id: number; name: string; }' but required in type 'User'.
+src/invoice.ts(4,90): error TS2322: Type 'string' is not assignable to type 'number'.
+src/invoice.ts(4,110): error TS2322: Type 'number' is not assignable to type 'string'.
+src/invoice.ts(4,113): error TS2322: Type 'number' is not assignable to type 'string'.
+src/invoice.ts(5,14): error TS2322: Type '(a: string) => string' is not assignable to type '(a: number) => string'.
+  Types of parameters 'a' and 'a' are incompatible.
+    Type 'number' is not assignable to type 'string'.
+src/refund.ts(3,45): error TS2741: Property 'email' is missing in type '{ id: number; name: string; }' but required in type 'User'.
+src/refund.ts(4,89): error TS2322: Type 'string' is not assignable to type 'number'.
+src/refund.ts(4,109): error TS2322: Type 'number' is not assignable to type 'string'.
+src/refund.ts(4,112): error TS2322: Type 'number' is not assignable to type 'string'.
+src/refund.ts(5,14): error TS2322: Type '(a: string) => string' is not assignable to type '(a: number) => string'.
+  Types of parameters 'a' and 'a' are incompatible.
+    Type 'number' is not assignable to type 'string'.
+src/shipping.ts(3,47): error TS2741: Property 'email' is missing in type '{ id: number; name: string; }' but required in type 'User'.
+src/shipping.ts(4,91): error TS2322: Type 'string' is not assignable to type 'number'.
+src/shipping.ts(4,111): error TS2322: Type 'number' is not assignable to type 'string'.
+src/shipping.ts(4,114): error TS2322: Type 'number' is not assignable to type 'string'.
+src/shipping.ts(5,14): error TS2322: Type '(a: string) => string' is not assignable to type '(a: number) => string'.
+  Types of parameters 'a' and 'a' are incompatible.
+    Type 'number' is not assignable to type 'string'.

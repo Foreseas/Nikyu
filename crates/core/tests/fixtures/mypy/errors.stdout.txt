@@ -1,0 +1,29 @@
+pkg\users.py:1: error: Library stubs not installed for "requests"  [import-untyped]
+pkg\users.py:2: error: Library stubs not installed for "yaml"  [import-untyped]
+pkg\users.py:6: error: Incompatible return value type (got "str", expected "int")  [return-value]
+pkg\users.py:9: error: Incompatible return value type (got "int", expected "str")  [return-value]
+pkg\users.py:13: error: "Repo_users" has no attribute "cache"  [attr-defined]
+pkg\users.py:15: error: Incompatible types in assignment (expression has type "str", variable has type "int")  [assignment]
+pkg\reports.py:1: error: Library stubs not installed for "requests"  [import-untyped]
+pkg\reports.py:2: error: Library stubs not installed for "yaml"  [import-untyped]
+pkg\reports.py:6: error: Incompatible return value type (got "str", expected "int")  [return-value]
+pkg\reports.py:9: error: Incompatible return value type (got "int", expected "str")  [return-value]
+pkg\reports.py:13: error: "Repo_reports" has no attribute "cache"  [attr-defined]
+pkg\reports.py:15: error: Incompatible types in assignment (expression has type "str", variable has type "int")  [assignment]
+pkg\orders.py:1: error: Library stubs not installed for "requests"  [import-untyped]
+pkg\orders.py:2: error: Library stubs not installed for "yaml"  [import-untyped]
+pkg\orders.py:6: error: Incompatible return value type (got "str", expected "int")  [return-value]
+pkg\orders.py:9: error: Incompatible return value type (got "int", expected "str")  [return-value]
+pkg\orders.py:13: error: "Repo_orders" has no attribute "cache"  [attr-defined]
+pkg\orders.py:15: error: Incompatible types in assignment (expression has type "str", variable has type "int")  [assignment]
+pkg\billing.py:1: error: Library stubs not installed for "requests"  [import-untyped]
+pkg\billing.py:1: note: Hint: "python3 -m pip install types-requests"
+pkg\billing.py:1: note: (or run "mypy --install-types" to install all missing stub packages)
+pkg\billing.py:1: note: See https://mypy.readthedocs.io/en/stable/running_mypy.html#missing-imports
+pkg\billing.py:2: error: Library stubs not installed for "yaml"  [import-untyped]
+pkg\billing.py:2: note: Hint: "python3 -m pip install types-PyYAML"
+pkg\billing.py:6: error: Incompatible return value type (got "str", expected "int")  [return-value]
+pkg\billing.py:9: error: Incompatible return value type (got "int", expected "str")  [return-value]
+pkg\billing.py:13: error: "Repo_billing" has no attribute "cache"  [attr-defined]
+pkg\billing.py:15: error: Incompatible types in assignment (expression has type "str", variable has type "int")  [assignment]
+Found 24 errors in 4 files (checked 5 source files)

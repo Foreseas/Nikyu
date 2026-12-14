@@ -87,6 +87,31 @@ const NPM_AUDIT_ADVICE: [&str; 8] = [
     "a different dependency.",
     "Run `npm audit` for details.",
 ];
+/// yarn classic's deprecation warning: the dependency path ending in a package spec, then
+/// the message. `warning "x" has unmet peer dependency` lines never match.
+static YARN_DEPRECATED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^warning ((?:\S+ > )*\S+@[^\s:]+): (\S[^\r\n]*)$").unwrap());
+/// pnpm's progress line, which a terminal overwrites in place.
+static PNPM_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^Progress: resolved \d+, reused \d+, downloaded \d+, added \d+(?:, done)?$")
+        .unwrap()
+});
+/// The bar below `Packages: +N`: one character per added (`+`) or removed (`-`)
+/// package, or `↓` and `↑` for downloads and uploads.
+static PNPM_BAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+\-↓↑]{10,}$").unwrap());
+/// Bun's console line of one passing test, `(pass) suite > name [0.05ms]`.
+static BUN_PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(pass\) \S[^\r\n]*$").unwrap());
+/// A TypeScript diagnostic on one line: `src/a.ts(3,5): error TS2322: message`.
+static TSC_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\S[^\r\n]*?\(\d+,\d+\)): ((?:error|warning) TS\d+: \S[^\r\n]*)$").unwrap()
+});
+/// A mypy diagnostic: `path.py:3: error: message  [code]` (with or without a column).
+static MYPY_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(\S[^\r\n]*?:\d+(?::\d+)?): ((?:error|warning): \S[^\r\n]*)$").unwrap()
+});
+/// A line of ESLint's stylish format: indent, `line:column`, then severity, message and rule.
+static ESLINT_PROBLEM: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^( +)(\d+:\d+) +((?:error|warning) {2,}\S[^\r\n]*)$").unwrap());
 /// A stack frame line of Node.js, the JVM or .NET (the code after `at` varies).
 /// `dotnet` restore chatter that carries no result: the start line, the up-to-date
 /// notice and the per-project `Restored` lines.
@@ -170,6 +195,9 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String
         Format::GitDiff => return git_view(input, policy, false),
         Format::GitLog => return git_view(input, policy, true),
         Format::Trace => return trace_view(input, policy),
+        Format::Tsc | Format::Eslint | Format::Mypy => {
+            return diagnostics_view(input, format, policy);
+        }
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -300,6 +328,20 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     // The second copy of a line that was shown before that result is omitted.
     let mut dotnet_seen: HashSet<&str> = HashSet::new();
     let mut dotnet_summary = false;
+    // pnpm redraws one progress line in place; only the last one is a result.
+    let last_progress = if format == Format::Pnpm {
+        let mut offset = 0;
+        let mut last = None;
+        for raw in lines() {
+            if PNPM_PROGRESS.is_match(strip(raw)) {
+                last = Some(offset);
+            }
+            offset += raw.len();
+        }
+        last
+    } else {
+        None
+    };
     let mut tail = ReportTail::Other;
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
@@ -362,6 +404,11 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                         || dotnet_summary && dotnet_seen.contains(line)
                 }
                 Format::Cargo => is_test_ok(line),
+                Format::Pnpm => {
+                    PNPM_PROGRESS.is_match(line) && last_progress != Some(pos)
+                        || PNPM_BAR.is_match(line)
+                }
+                Format::Bun => BUN_PASS.is_match(line),
                 Format::GitStatus => {
                     // Only the exact standard advice syntax; paths and status are retained.
                     (input.starts_with("On branch ") || input.starts_with("HEAD detached "))
@@ -428,11 +475,14 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         }
         // A run of deprecation warnings states each distinct message once, followed by
         // every package version it applies to.
-        if eligible && format == Format::Npm && NPM_DEPRECATED.is_match(line) {
+        if eligible
+            && let Some((warning, prefix)) = deprecation_style(format)
+            && warning.is_match(line)
+        {
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
-                NPM_DEPRECATED.is_match(strip(next))
+                warning.is_match(strip(next))
             });
-            match group_deprecations(&input[pos..pos + bytes]) {
+            match group_deprecations(&input[pos..pos + bytes], warning, prefix) {
                 Some((grouped, omitted)) => {
                     out.push_str(&grouped);
                     removed += omitted;
@@ -499,6 +549,157 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     (out, removed)
 }
 
+/// One compiler or linter diagnostic split into the part that differs (where it is) and
+/// the part that repeats (what it says).
+struct Diagnostic<'a> {
+    /// Text in front of the location list of a grouped line (ESLint's indent).
+    indent: &'a str,
+    /// `src/a.ts(3,5)`, `pkg/a.py:3` or `3:5`.
+    loc: &'a str,
+    /// The message with severity and code; what two diagnostics must share to be grouped.
+    message: &'a str,
+}
+
+/// Parses one line of `tsc`, `mypy` or ESLint's stylish output. A diagnostic that is
+/// followed by a line which belongs to it (an indented continuation of tsc, a `note:`
+/// of mypy for the same location) is not returned: it stays as it is.
+fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Diagnostic<'a>> {
+    let next = strip(next);
+    match format {
+        Format::Tsc => {
+            let found = TSC_DIAGNOSTIC.captures(line)?;
+            if next.starts_with([' ', '\t']) {
+                return None;
+            }
+            Some(Diagnostic {
+                indent: "",
+                loc: found.get(1)?.as_str(),
+                message: found.get(2)?.as_str(),
+            })
+        }
+        Format::Mypy => {
+            let found = MYPY_DIAGNOSTIC.captures(line)?;
+            let loc = found.get(1)?.as_str();
+            let note = next
+                .strip_prefix(loc)
+                .is_some_and(|rest| rest.starts_with(": note:"));
+            if note || next.starts_with([' ', '\t']) {
+                return None;
+            }
+            Some(Diagnostic {
+                indent: "",
+                loc,
+                message: found.get(2)?.as_str(),
+            })
+        }
+        Format::Eslint => {
+            let found = ESLINT_PROBLEM.captures(line)?;
+            Some(Diagnostic {
+                indent: found.get(1)?.as_str(),
+                loc: found.get(2)?.as_str(),
+                message: found.get(3)?.as_str(),
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Calls `visit` for every line with its diagnostic and its scope. The scope separates
+/// the files of ESLint's report (a non-indented line starts a new one); the other
+/// formats have a single scope. Protected lines are never diagnostics.
+fn scan_diagnostics<'a>(
+    input: &'a str,
+    format: Format,
+    policy: &Policy,
+    mut visit: impl FnMut(&'a str, Option<(usize, Diagnostic<'a>)>),
+) {
+    let mut scope = 0;
+    let mut rest = input.split_inclusive('\n').enumerate().peekable();
+    while let Some((i, raw)) = rest.next() {
+        let line = strip(raw);
+        if format == Format::Eslint && !line.starts_with(' ') {
+            scope += 1;
+        }
+        let next = rest.peek().map_or("", |&(_, next)| next);
+        let found = if policy.protects(i + 1, raw) {
+            None
+        } else {
+            parse_diagnostic(format, line, next)
+        };
+        visit(raw, found.map(|d| (scope, d)));
+    }
+}
+
+/// The locations of one message, and whether its grouped line was written yet.
+#[derive(Default)]
+struct Occurrences<'a> {
+    locs: Vec<&'a str>,
+    written: bool,
+}
+
+/// `tsc`, `mypy` and ESLint repeat the same message for many places (ESLint per file).
+/// The first occurrence of a message that appears at least three times becomes one line
+/// that names every location exactly as it was printed; the later occurrences are
+/// omitted. Everything else, a diagnostic with a continuation or note included, stays
+/// as it was, in its place. Locations keep their order. The line order between
+/// different messages changes only by the omitted lines.
+///
+/// - tsc: `error TS7006: message [3x: src/a.ts(6,27); src/b.ts(6,30); src/c.ts(2,9)]`
+/// - mypy: `error: message  [code] [3x: a.py:1; b.py:1; c.py:1]`
+/// - ESLint: `  5:3, 9:3, 12:3  warning  message  rule [3x]`
+fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+    let mut groups: HashMap<(usize, &str), Occurrences> = HashMap::new();
+    scan_diagnostics(input, format, policy, |_, found| {
+        if let Some((scope, d)) = found {
+            groups
+                .entry((scope, d.message))
+                .or_default()
+                .locs
+                .push(d.loc);
+        }
+    });
+    groups.retain(|_, g| g.locs.len() >= 3);
+    if groups.is_empty() {
+        return (input.to_owned(), 0);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0;
+    scan_diagnostics(input, format, policy, |raw, found| {
+        let Some((scope, d)) = found else {
+            out.push_str(raw);
+            return;
+        };
+        let Some(group) = groups.get_mut(&(scope, d.message)) else {
+            out.push_str(raw);
+            return;
+        };
+        if group.written {
+            removed += 1;
+            return;
+        }
+        group.written = true;
+        let count = group.locs.len();
+        match format {
+            Format::Eslint => out.push_str(&format!(
+                "{}{}  {} [{count}x]",
+                d.indent,
+                group.locs.join(", "),
+                d.message
+            )),
+            _ => out.push_str(&format!(
+                "{} [{count}x: {}]",
+                d.message,
+                group.locs.join("; ")
+            )),
+        }
+        out.push_str(&raw[strip(raw).len()..]);
+        if !raw.ends_with('\n') {
+            out.push('\n');
+        }
+    });
+    (out, removed)
+}
+
 /// The line before byte `pos`, without its line break.
 fn previous_line(input: &str, pos: usize) -> Option<&str> {
     let before = input[..pos].strip_suffix('\n')?;
@@ -514,19 +715,29 @@ struct Deprecation<'a> {
     specs: Vec<(&'a str, usize)>,
 }
 
-/// Groups a run of `npm warn deprecated <package>@<version>: <message>` lines by message,
-/// in the order the messages first appear:
-/// `npm warn deprecated a@1, b@2 (2x): <message>`. Every package version, its count and
-/// every message stays; only the repetition of the text and the order between
-/// different messages is lost. Returns the lines and how many fewer there are, or
-/// `None` when no message repeats.
-fn group_deprecations(run: &str) -> Option<(String, usize)> {
+/// The deprecation warning of npm or yarn and the text in front of its package
+/// specs. Each match has the spec as group 1 and the message as group 2.
+fn deprecation_style(format: Format) -> Option<(&'static Regex, &'static str)> {
+    match format {
+        Format::Npm => Some((&NPM_DEPRECATED, "npm warn deprecated ")),
+        Format::Yarn => Some((&YARN_DEPRECATED, "warning ")),
+        _ => None,
+    }
+}
+
+/// Groups a run of `npm warn deprecated <package>@<version>: <message>` lines (or the
+/// like of yarn, see `deprecation_style`) by message, in the order the
+/// messages first appear: `npm warn deprecated a@1, b@2 (2x): <message>`. Every package
+/// version, its count and every message stays; only the repetition of the text and the
+/// order between different messages is lost. Returns the lines and how many fewer
+/// there are, or `None` when no message repeats.
+fn group_deprecations(run: &str, warning: &Regex, prefix: &str) -> Option<(String, usize)> {
     let mut groups: Vec<Deprecation> = Vec::new();
     let mut by_message: HashMap<&str, usize> = HashMap::new();
     let mut by_spec: HashMap<(usize, &str), usize> = HashMap::new();
     let mut lines = 0;
     for raw in run.split_inclusive('\n') {
-        let found = NPM_DEPRECATED.captures(strip(raw))?;
+        let found = warning.captures(strip(raw))?;
         let (spec, message) = (found.get(1)?.as_str(), found.get(2)?.as_str());
         let group = *by_message.entry(message).or_insert_with(|| {
             groups.push(Deprecation {
@@ -561,11 +772,7 @@ fn group_deprecations(run: &str) -> Option<(String, usize)> {
                 _ => format!("{spec} ({count}x)"),
             })
             .collect();
-        out.push_str(&format!(
-            "npm warn deprecated {}: {}",
-            specs.join(", "),
-            group.message
-        ));
+        out.push_str(&format!("{prefix}{}: {}", specs.join(", "), group.message));
         out.push_str(if group.first.ends_with("\r\n") {
             "\r\n"
         } else {

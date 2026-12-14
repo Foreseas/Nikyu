@@ -1,0 +1,55 @@
+
+> fx-vt@1.0.0 test
+> vitest run
+
+
+ RUN  v5.1.2 C:/work/proj-vt
+
+ ❯ test/bad.test.js (2 tests | 2 failed) 8ms
+   ❯ broken (2)
+     × fails on math 6ms
+     × fails on text 1ms
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 2 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  test/bad.test.js > broken > fails on math
+AssertionError: expected 4 to be 5 // Object.is equality
+
+- Expected
++ Received
+
+- 5
++ 4
+
+ ❯ test/bad.test.js:3:45
+      1| import { describe, it, expect } from 'vitest';
+      2| describe('broken', () => {
+      3|   it('fails on math', () => { expect(2 + 2).toBe(5); });
+       |                                             ^
+      4|   it('fails on text', () => { expect('abc').toContain('z'); });
+      5| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/2]⎯
+
+ FAIL  test/bad.test.js > broken > fails on text
+AssertionError: expected 'abc' to contain 'z'
+
+Expected: "z"
+Received: "abc"
+
+ ❯ test/bad.test.js:4:45
+      2| describe('broken', () => {
+      3|   it('fails on math', () => { expect(2 + 2).toBe(5); });
+      4|   it('fails on text', () => { expect('abc').toContain('z'); });
+       |                                             ^
+      5| });
+      6|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/2]⎯
+
+
+ Test Files  1 failed | 6 passed (7)
+      Tests  2 failed | 24 passed (26)
+   Start at  14:54:29
+   Duration  366ms (import 38%, worker 23%, transform 21%, tests 17%, environment 1%)
+

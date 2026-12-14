@@ -1,0 +1,15 @@
+bun install v1.4.5 (a7733435c)
+Resolving dependencies
+Resolved, downloaded and extracted [705]
+warn: deprecated eslint@9.0.0: This version is no longer supported. Please see https://eslint.org/version-support for other options.
+
+warn: deprecated request@2.88.2: request has been deprecated, see https://github.com/request/request/issues/3142
+Saved lockfile
+
++ eslint@9.0.0 (v10.17.0 available)
++ typescript@5.4.5 (v7.0.2 available)
++ express@4.17.1 (v5.3.0 available)
++ lodash@4.17.20 (v4.18.1 available)
++ request@2.88.2
+
+178 packages installed [35.79s]

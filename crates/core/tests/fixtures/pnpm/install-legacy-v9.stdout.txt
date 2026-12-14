@@ -1,0 +1,79 @@
+ WARN  deprecated rimraf@3.0.2: Rimraf versions prior to v4 are no longer supported
+Progress: resolved 1, reused 0, downloaded 0, added 0
+ WARN  deprecated request@2.88.2: request has been deprecated, see https://github.com/request/request/issues/3142
+ WARN  deprecated eslint@7.32.0: This version is no longer supported. Please see https://eslint.org/version-support for other options.
+Progress: resolved 44, reused 0, downloaded 32, added 0
+Progress: resolved 147, reused 0, downloaded 128, added 0
+Progress: resolved 298, reused 0, downloaded 270, added 0
+Progress: resolved 442, reused 0, downloaded 408, added 0
+Progress: resolved 592, reused 0, downloaded 543, added 0
+Progress: resolved 760, reused 0, downloaded 701, added 0
+ WARN  24 deprecated subdependencies found: @humanwhocodes/config-array@0.5.0, @humanwhocodes/object-schema@1.2.1, abab@2.0.6, copy-concurrently@1.0.5, domexception@2.0.1, figgy-pudding@3.5.2, fs-write-stream-atomic@1.0.10, fsevents@1.2.13, glob@7.1.6, glob@7.2.3, har-validator@5.1.5, inflight@1.0.6, move-concurrently@1.0.1, path-dirname@1.0.2, resolve-url@0.2.1, rimraf@2.7.1, sane@4.1.0, source-map-resolve@0.5.3, source-map-url@0.4.1, urix@0.1.0, uuid@3.4.0, uuid@8.3.2, w3c-hr-time@1.0.2, whatwg-encoding@1.0.5
+Packages: +786
+++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++++
+Progress: resolved 791, reused 0, downloaded 788, added 1
+Progress: resolved 791, reused 0, downloaded 788, added 39
+Progress: resolved 791, reused 0, downloaded 788, added 56
+Progress: resolved 791, reused 0, downloaded 788, added 72
+Progress: resolved 791, reused 0, downloaded 788, added 80
+Progress: resolved 791, reused 0, downloaded 788, added 98
+Progress: resolved 791, reused 0, downloaded 788, added 105
+Progress: resolved 791, reused 0, downloaded 788, added 110
+Progress: resolved 791, reused 0, downloaded 788, added 120
+Progress: resolved 791, reused 0, downloaded 788, added 131
+Progress: resolved 791, reused 0, downloaded 788, added 139
+Progress: resolved 791, reused 0, downloaded 788, added 147
+Progress: resolved 791, reused 0, downloaded 788, added 155
+Progress: resolved 791, reused 0, downloaded 788, added 162
+Progress: resolved 791, reused 0, downloaded 788, added 174
+Progress: resolved 791, reused 0, downloaded 788, added 184
+Progress: resolved 791, reused 0, downloaded 788, added 192
+Progress: resolved 791, reused 0, downloaded 788, added 201
+Progress: resolved 791, reused 0, downloaded 788, added 218
+Progress: resolved 791, reused 0, downloaded 788, added 246
+Progress: resolved 791, reused 0, downloaded 788, added 262
+Progress: resolved 791, reused 0, downloaded 788, added 279
+Progress: resolved 791, reused 0, downloaded 788, added 287
+Progress: resolved 791, reused 0, downloaded 788, added 299
+Progress: resolved 791, reused 0, downloaded 788, added 319
+Progress: resolved 791, reused 0, downloaded 788, added 332
+Progress: resolved 791, reused 0, downloaded 788, added 349
+Progress: resolved 791, reused 0, downloaded 788, added 374
+Progress: resolved 791, reused 0, downloaded 788, added 415
+Progress: resolved 791, reused 0, downloaded 788, added 428
+Progress: resolved 791, reused 0, downloaded 788, added 441
+Progress: resolved 791, reused 0, downloaded 788, added 465
+Progress: resolved 791, reused 0, downloaded 788, added 491
+Progress: resolved 791, reused 0, downloaded 788, added 502
+Progress: resolved 791, reused 0, downloaded 788, added 508
+Progress: resolved 791, reused 0, downloaded 788, added 530
+Progress: resolved 791, reused 0, downloaded 788, added 544
+Progress: resolved 791, reused 0, downloaded 788, added 568
+Progress: resolved 791, reused 0, downloaded 788, added 574
+Progress: resolved 791, reused 0, downloaded 788, added 593
+Progress: resolved 791, reused 0, downloaded 788, added 615
+Progress: resolved 791, reused 0, downloaded 788, added 626
+Progress: resolved 791, reused 0, downloaded 788, added 633
+Progress: resolved 791, reused 0, downloaded 788, added 641
+Progress: resolved 791, reused 0, downloaded 788, added 655
+Progress: resolved 791, reused 0, downloaded 788, added 687
+Progress: resolved 791, reused 0, downloaded 788, added 697
+Progress: resolved 791, reused 0, downloaded 788, added 719
+Progress: resolved 791, reused 0, downloaded 788, added 733
+Progress: resolved 791, reused 0, downloaded 789, added 747
+Progress: resolved 791, reused 0, downloaded 789, added 762
+Progress: resolved 791, reused 0, downloaded 789, added 768
+Progress: resolved 791, reused 0, downloaded 789, added 780
+Progress: resolved 791, reused 0, downloaded 789, added 784
+Progress: resolved 791, reused 0, downloaded 789, added 785
+Progress: resolved 791, reused 0, downloaded 789, added 786, done
+
+devDependencies:
++ eslint 7.32.0 (10.17.0 is available) deprecated
++ jest 26.6.3 (30.5.2 is available)
++ mocha 8.4.0 (12.0.3 is available)
++ request 2.88.2 deprecated
++ rimraf 3.0.2 (6.1.5 is available) deprecated
++ webpack 4.46.0 (5.113.0 is available)
+
+Done in 1m 4.3s using pnpm v9.15.9

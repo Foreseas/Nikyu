@@ -54,6 +54,12 @@ fn many_short_lines_need_memory_proportional_to_the_input_not_to_the_line_count(
         Format::Npm,
         Format::Pip,
         Format::Dotnet,
+        Format::Pnpm,
+        Format::Yarn,
+        Format::Bun,
+        Format::Tsc,
+        Format::Eslint,
+        Format::Mypy,
     ] {
         let base = CURRENT.load(Ordering::SeqCst);
         PEAK.store(base, Ordering::SeqCst);

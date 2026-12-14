@@ -1,0 +1,24 @@
+Progress: resolved 0, reused 0, downloaded 1, added 0
+Progress: resolved 0, reused 0, downloaded 57, added 0
+Progress: resolved 0, reused 0, downloaded 91, added 0
+Progress: resolved 0, reused 0, downloaded 155, added 0
+Packages are hard linked from the content-addressable store to the virtual store.
+  Content-addressable store is at: C:\Users\user\AppData\Local\pnpm\store\v11
+  Virtual store is at:             node_modules/.pnpm
+Downloading typescript@5.4.5: 5.82 MB/5.82 MB, done
+Progress: resolved 25, reused 0, downloaded 182, added 10
+Progress: resolved 32, reused 0, downloaded 182, added 18
+Progress: resolved 57, reused 0, downloaded 182, added 42
+Progress: resolved 76, reused 0, downloaded 182, added 61
+Progress: resolved 100, reused 0, downloaded 182, added 84
+Progress: resolved 136, reused 0, downloaded 182, added 120
+Progress: resolved 154, reused 0, downloaded 182, added 136
+Progress: resolved 181, reused 0, downloaded 182, added 168
+Progress: resolved 181, reused 0, downloaded 182, added 181, done
+Packages: +181 (100% downloaded)
+↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓↓
+
+✗ 6 packages are deprecated: @humanwhocodes/config-array@0.12.3, @humanwhocodes/object-schema@2.0.3, eslint@9.0.0 and 3 more (see "pnpm audit deprecations")
+· 4 dependencies have newer versions: eslint, express, lodash and 1 more (see "pnpm outdated")
+
+Done in 15.2s using pnpm v12.29.0
