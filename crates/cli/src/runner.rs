@@ -14,7 +14,160 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// The format `run` selects for a command line. A shell or package runner that
+/// starts one simple command (`bash -c "cargo test"`, `npx vitest run`) is judged
+/// by that command; the command that is executed stays the one that was given.
 fn detect(args: &[OsString]) -> Format {
+    detect_command(&resolve(args))
+}
+
+/// Whether the command may end in a stack trace; see `resolve` for wrapped commands.
+fn may_trace(args: &[OsString]) -> bool {
+    may_trace_command(&resolve(args))
+}
+
+/// Follows shell and package-runner wrappers (at most three levels) to the command
+/// they start. A wrapper that is not a single simple command is returned as given.
+fn resolve(args: &[OsString]) -> Vec<OsString> {
+    let mut command = args.to_vec();
+    for _ in 0..3 {
+        match inner_command(&command) {
+            Some(inner) => command = inner,
+            None => break,
+        }
+    }
+    command
+}
+
+/// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx` or `pnpm exec`
+/// starts, if there is exactly one.
+fn inner_command(args: &[OsString]) -> Option<Vec<OsString>> {
+    let name = program_name(args.first()?);
+    let rest: Vec<String> = args[1..]
+        .iter()
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let words = match name.as_str() {
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" => {
+            let [flag, script] = rest.as_slice() else {
+                return None;
+            };
+            // `-c`, also combined with other short flags (`-lc`, `-ec`).
+            let combined = flag.strip_prefix('-')?;
+            if !combined.contains('c') || !combined.bytes().all(|b| b.is_ascii_lowercase()) {
+                return None;
+            }
+            simple_words(script, true)?
+        }
+        "pwsh" | "powershell" => {
+            let mut options = rest.iter();
+            loop {
+                match options.next()?.to_ascii_lowercase().as_str() {
+                    "-nologo" | "-noprofile" | "-nop" | "-noninteractive" | "-noni" => (),
+                    "-executionpolicy" | "-ep" => {
+                        options.next()?;
+                    }
+                    "-command" | "-c" => break,
+                    _ => return None,
+                }
+            }
+            let script: Vec<&str> = options.map(String::as_str).collect();
+            if script.is_empty() {
+                return None;
+            }
+            simple_words(&script.join(" "), true)?
+        }
+        "cmd" => {
+            let mut options = rest.iter();
+            loop {
+                match options.next()?.to_ascii_lowercase().as_str() {
+                    "/d" | "/s" | "/q" => (),
+                    "/c" => break,
+                    _ => return None,
+                }
+            }
+            let script: Vec<&str> = options.map(String::as_str).collect();
+            if script.is_empty() {
+                return None;
+            }
+            simple_words(&script.join(" "), false)?
+        }
+        "npx" | "bunx" => runner_words(&rest)?,
+        "pnpm" if rest.first().is_some_and(|s| s == "exec") => runner_words(&rest[1..])?,
+        _ => return None,
+    };
+    Some(words.into_iter().map(OsString::from).collect())
+}
+
+/// The command after the flags of `npx`, `bunx` or `pnpm exec`. Only flags without a
+/// value are skipped; any other flag means the command is not found reliably.
+fn runner_words(rest: &[String]) -> Option<Vec<String>> {
+    let command = rest.iter().position(|s| {
+        !matches!(
+            s.as_str(),
+            "-y" | "--yes" | "--no" | "-q" | "--quiet" | "--no-install" | "--prefer-offline" | "--"
+        )
+    })?;
+    let words = &rest[command..];
+    (!words[0].starts_with('-')).then(|| words.to_vec())
+}
+
+/// The words of a script that is one plain command: leading `NAME=value` assignments
+/// are skipped and a trailing `2>&1` is dropped. A pipe, another redirect, `&`, `;`, a
+/// subshell, a variable, a backtick or a line break outside quotes means more than one
+/// command or a command that cannot be read reliably, so there is no answer; inside
+/// double quotes only `$` and the backtick do. Quotes group words and are removed;
+/// backslashes are literal, so Windows paths stay intact. `single_quotes` is false for
+/// `cmd`, where a single quote is an ordinary character.
+fn simple_words(script: &str, single_quotes: bool) -> Option<Vec<String>> {
+    let script = script.trim();
+    let script = script.strip_suffix("2>&1").map_or(script, str::trim_end);
+    if script.contains(['\n', '\r']) || script.contains("\\\"") || script.contains("\\'") {
+        return None;
+    }
+    let (mut words, mut word) = (Vec::new(), String::new());
+    let (mut quote, mut started) = (None, false);
+    for c in script.chars() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '$' | '`') => return None,
+            (Some(_), c) => word.push(c),
+            (None, '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, '\'') if single_quotes => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, '|' | '&' | ';' | '<' | '>' | '(' | ')' | '{' | '}' | '$' | '`') => return None,
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return None;
+    }
+    if started {
+        words.push(word);
+    }
+    let first = words.iter().position(|w| {
+        !w.split_once('=').is_some_and(|(name, _)| {
+            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        })
+    })?;
+    Some(words.split_off(first))
+}
+
+fn detect_command(args: &[OsString]) -> Format {
     let name = program_name(&args[0]);
     let rest: Vec<_> = args[1..].iter().map(|s| s.to_string_lossy()).collect();
     if rest
@@ -32,6 +185,14 @@ fn detect(args: &[OsString]) -> Format {
     match name.as_str() {
         "vitest" if rest.iter().any(|s| s == "run") => Format::Vitest,
         "ruff" if rest.first().is_some_and(|s| s == "check") => Format::Ruff,
+        "dotnet"
+            if rest
+                .iter()
+                .find(|s| !s.starts_with('-'))
+                .is_some_and(|s| matches!(s.as_ref(), "build" | "test" | "publish" | "pack")) =>
+        {
+            Format::Dotnet
+        }
         "git" => git_format(&rest),
         "npm"
             if rest.iter().find(|s| !s.starts_with('-')).is_some_and(|s| {
@@ -64,7 +225,7 @@ fn detect(args: &[OsString]) -> Format {
 /// Commands that wait for input or serve until they are stopped (a REPL, `--watch`,
 /// `--inspect`, `runserver`, `serve`, `python -m http.server`) are left alone, as
 /// they would show nothing until they end.
-fn may_trace(args: &[OsString]) -> bool {
+fn may_trace_command(args: &[OsString]) -> bool {
     let name = program_name(&args[0]);
     let rest: Vec<_> = args[1..].iter().map(|s| s.to_string_lossy()).collect();
     if rest.iter().any(|s| {
@@ -934,9 +1095,160 @@ mod tests {
             (&["pipx", "install", "ruff"], Format::Raw),
             (&["python", "-m", "pip", "list"], Format::Raw),
             (&["uv", "pip", "install", "rich"], Format::Raw),
+            (&["dotnet", "build"], Format::Dotnet),
+            (&["dotnet.exe", "test", "--no-build"], Format::Dotnet),
+            (
+                &["dotnet", "publish", "-c", "Release", "-v", "q"],
+                Format::Dotnet,
+            ),
+            (&["dotnet", "pack"], Format::Dotnet),
+            (&["dotnet", "run"], Format::Raw),
+            (&["dotnet", "new", "xunit"], Format::Raw),
+            (&["dotnet", "watch", "test"], Format::Raw),
+            (&["dotnet", "--list-sdks"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), format, "{command:?}");
         }
+    }
+
+    #[test]
+    fn shell_and_package_runner_wrappers_are_judged_by_the_command_they_start() {
+        for (command, format) in [
+            (&["bash", "-c", "cargo test"][..], Format::Cargo),
+            (&["sh", "-lc", "cargo test --workspace 2>&1"], Format::Cargo),
+            (&["/bin/zsh", "-c", "CI=1 pytest -q tests/"], Format::Pytest),
+            (&["fish", "-c", "git diff HEAD~1"], Format::GitDiff),
+            (&["bash", "-c", "bash -c 'cargo test'"], Format::Cargo),
+            (&["bash", "-c", "npx vitest run"], Format::Vitest),
+            (&["bash", "-c", "dotnet test --no-build"], Format::Dotnet),
+            (
+                &["powershell", "-NoProfile", "-Command", "cargo test"],
+                Format::Cargo,
+            ),
+            (
+                &[
+                    "pwsh",
+                    "-NoLogo",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-c",
+                    "dotnet",
+                    "test",
+                ],
+                Format::Dotnet,
+            ),
+            (&["cmd", "/c", "dotnet build"], Format::Dotnet),
+            (
+                &[
+                    "CMD.EXE",
+                    "/d",
+                    "/s",
+                    "/c",
+                    "\"C:\\tools\\dotnet.exe\" test --no-build",
+                ],
+                Format::Dotnet,
+            ),
+            (&["npx", "vitest", "run"], Format::Vitest),
+            (&["npx", "--yes", "vitest", "run"], Format::Vitest),
+            (&["pnpm", "exec", "vitest", "run"], Format::Vitest),
+            (&["bunx", "vitest", "run"], Format::Vitest),
+            // Not one plain command: the output is not the command's own.
+            (&["bash", "-c", "cd app && cargo test"], Format::Raw),
+            (&["bash", "-c", "cargo test | tail -n 20"], Format::Raw),
+            (&["bash", "-c", "cargo test > out.txt"], Format::Raw),
+            (&["bash", "-c", "cargo test; echo done"], Format::Raw),
+            (&["bash", "-c", "cargo test &"], Format::Raw),
+            (&["bash", "-c", "echo $(cargo test)"], Format::Raw),
+            (&["bash", "-c", "cargo test `pwd`"], Format::Raw),
+            (&["bash", "-c", "cargo test\ncargo build"], Format::Raw),
+            (&["bash", "-c", "cargo test 'unbalanced"], Format::Raw),
+            (&["bash", "-c", ""], Format::Raw),
+            (&["bash", "-c", "FOO=1"], Format::Raw),
+            (&["pwsh", "-Command", "& cargo test"], Format::Raw),
+            (&["cmd", "/c", "cargo test & echo done"], Format::Raw),
+            (
+                &[
+                    "pwsh",
+                    "-Command",
+                    "dotnet test --logger \"console;verbosity=normal\"",
+                ],
+                Format::Dotnet,
+            ),
+            (&["bash", "-c", "cargo test -- \"a;b\" | tail"], Format::Raw),
+            // Not a command string, interactive, or with arguments of its own.
+            (&["bash", "script.sh"], Format::Raw),
+            (&["bash", "-c", "cargo test", "name"], Format::Raw),
+            (&["bash"], Format::Raw),
+            (&["pwsh", "-File", "build.ps1"], Format::Raw),
+            (&["pwsh", "-NoExit", "-Command", "cargo test"], Format::Raw),
+            (&["cmd", "/k", "cargo test"], Format::Raw),
+            (&["cmd"], Format::Raw),
+            (&["npx", "-p", "vitest", "vitest", "run"], Format::Raw),
+            (&["npx", "vitest", "run", "--watch"], Format::Raw),
+            (&["npx"], Format::Raw),
+            (&["pnpm", "install"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn programs_that_may_end_in_a_trace_are_found_through_a_wrapper() {
+        assert!(may_trace(&args(&["bash", "-c", "python app.py"])));
+        assert!(may_trace(&args(&["npx", "tsx", "main.ts"])));
+        assert!(!may_trace(&args(&["bash", "-c", "node server.js --watch"])));
+        assert!(!may_trace(&args(&["bash", "-c", "python"])));
+        assert!(!may_trace(&args(&[
+            "bash",
+            "-c",
+            "python app.py | tee log"
+        ])));
+    }
+
+    #[test]
+    fn script_words_follow_quotes_and_skip_assignments() {
+        let words = |s| simple_words(s, true);
+        assert_eq!(
+            words("A=1 B_2='x y' cargo test --features \"a b\" -- --nocapture"),
+            Some(
+                ["cargo", "test", "--features", "a b", "--", "--nocapture"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        assert_eq!(
+            words("  C:\\Tools\\git.exe   status  "),
+            Some(vec!["C:\\Tools\\git.exe".to_owned(), "status".to_owned()])
+        );
+        assert_eq!(
+            words("echo ''"),
+            Some(vec!["echo".to_owned(), String::new()])
+        );
+        assert_eq!(words("a=b"), None);
+        // Quoted operators are text; quoted expansions and unquoted operators are not.
+        assert_eq!(
+            words("dotnet test --logger \"console;verbosity=normal\""),
+            Some(
+                ["dotnet", "test", "--logger", "console;verbosity=normal"]
+                    .map(String::from)
+                    .to_vec()
+            )
+        );
+        assert_eq!(
+            words("echo 'a | b'"),
+            Some(vec!["echo".to_owned(), "a | b".to_owned()])
+        );
+        assert_eq!(words("echo \"$HOME\""), None);
+        assert_eq!(words("echo '$HOME'").map(|w| w.len()), Some(2));
+        assert_eq!(words("echo \"a\" | tee"), None);
+        assert_eq!(words("echo \"a \\\" b\""), None);
+        // `cmd` has no single quotes: an operator after one is still an operator.
+        assert_eq!(simple_words("dotnet build 'x' & y", false), None);
+        assert_eq!(
+            simple_words("dotnet build \"a & b\"", false).map(|w| w.len()),
+            Some(3)
+        );
+        assert_eq!(words("   "), None);
     }
 
     struct Failing(io::ErrorKind);

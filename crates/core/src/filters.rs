@@ -88,6 +88,20 @@ const NPM_AUDIT_ADVICE: [&str; 8] = [
     "Run `npm audit` for details.",
 ];
 /// A stack frame line of Node.js, the JVM or .NET (the code after `at` varies).
+/// `dotnet` restore chatter that carries no result: the start line, the up-to-date
+/// notice and the per-project `Restored` lines.
+static DOTNET_RESTORE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"^\s+(?:Determining projects to restore\.\.\.|All projects are up-to-date for restore\.|Restored [^\r\n]+ \(in [^)\r\n]+\)\.)$",
+    )
+    .unwrap()
+});
+/// VSTest's console line of one passing test, `  Passed Ns.Class.Method [4 ms]`.
+static DOTNET_PASSED: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^\s+Passed \S[^\r\n]* \[[<\d][^\]\r\n]*\]$").unwrap());
+/// An MSBuild diagnostic line such as `File.cs(11,25): warning CS8602: ... [App.csproj]`.
+static DOTNET_DIAGNOSTIC: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r": (?:warning|error) [A-Za-z]+\d+: ").unwrap());
 static TRACE_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+at \S[^\r\n]*$").unwrap());
 /// pip's progress bar of one download (Unicode or ASCII).
 static PIP_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
@@ -282,6 +296,10 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     // pip names each file it fetches twice: as `.metadata` under its `Collecting`
     // line and again when it downloads the file itself. The second one is omitted.
     let mut pip_metadata: HashSet<&str> = HashSet::new();
+    // MSBuild prints every diagnostic again below `Build succeeded.` or `Build FAILED.`.
+    // The second copy of a line that was shown before that result is omitted.
+    let mut dotnet_seen: HashSet<&str> = HashSet::new();
+    let mut dotnet_summary = false;
     let mut tail = ReportTail::Other;
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
@@ -306,6 +324,13 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             protected_section = true;
         }
         let eligible = !protected && !protected_section;
+        if format == Format::Dotnet {
+            if matches!(line, "Build succeeded." | "Build FAILED.") {
+                dotnet_summary = true;
+            } else if !dotnet_summary && DOTNET_DIAGNOSTIC.is_match(line) {
+                dotnet_seen.insert(line);
+            }
+        }
         if format == Format::Pip
             && let Some(file) = PIP_METADATA.captures(line).and_then(|c| c.get(1))
         {
@@ -331,6 +356,11 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                         })
                 }
                 Format::Vitest => VITEST_PASS.is_match(line),
+                Format::Dotnet => {
+                    DOTNET_RESTORE.is_match(line)
+                        || DOTNET_PASSED.is_match(line)
+                        || dotnet_summary && dotnet_seen.contains(line)
+                }
                 Format::Cargo => is_test_ok(line),
                 Format::GitStatus => {
                     // Only the exact standard advice syntax; paths and status are retained.

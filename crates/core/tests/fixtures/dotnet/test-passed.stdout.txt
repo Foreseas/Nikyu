@@ -1,0 +1,32 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+C:\work\App.Tests\UnitTest1.cs(10,13): warning CS0219: The variable 'unused' is assigned but its value is never used [C:\work\App.Tests\App.Tests.csproj]
+  App.Tests -> C:\work\App.Tests\bin\Debug\net9.0\App.Tests.dll
+Test run for C:\work\App.Tests\bin\Debug\net9.0\App.Tests.dll (.NETCoreApp,Version=v9.0)
+VSTest version 17.14.1 (x64)
+
+Starting test execution, please wait...
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.8.2+699d445a1a (64-bit .NET 9.0.17)
+[xUnit.net 00:00:00.08]   Discovering: App.Tests
+[xUnit.net 00:00:00.13]   Discovered:  App.Tests
+[xUnit.net 00:00:00.13]   Starting:    App.Tests
+  Passed App.Tests.UnitTest1.Doubles(n: 9) [5 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 12) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 1) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 2) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 10) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 6) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 7) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 4) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 11) [< 1 ms]
+[xUnit.net 00:00:00.19]   Finished:    App.Tests
+  Passed App.Tests.UnitTest1.Doubles(n: 5) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 3) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 8) [< 1 ms]
+  Passed App.Tests.UnitTest1.Test1 [< 1 ms]
+
+Test Run Successful.
+Total tests: 13
+     Passed: 13
+ Total time: 0,6793 Seconds

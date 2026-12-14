@@ -30,6 +30,7 @@ pub enum Format {
     Trace,
     Npm,
     Pip,
+    Dotnet,
 }
 
 impl std::str::FromStr for Format {
@@ -49,8 +50,9 @@ impl std::str::FromStr for Format {
             "trace" => Ok(Self::Trace),
             "npm" => Ok(Self::Npm),
             "pip" => Ok(Self::Pip),
+            "dotnet" => Ok(Self::Dotnet),
             _ => Err(format!(
-                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip"
+                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet"
             )),
         }
     }

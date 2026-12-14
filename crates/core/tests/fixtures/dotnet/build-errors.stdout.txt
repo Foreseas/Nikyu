@@ -1,0 +1,15 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+C:\work\App.Tests\UnitTest1.cs(12,25): error CS0103: The name 'total' does not exist in the current context [C:\work\App.Tests\App.Tests.csproj]
+C:\work\App.Tests\UnitTest1.cs(13,27): error CS0103: The name 'missing' does not exist in the current context [C:\work\App.Tests\App.Tests.csproj]
+C:\work\App.Tests\UnitTest1.cs(10,13): warning CS0219: The variable 'unused' is assigned but its value is never used [C:\work\App.Tests\App.Tests.csproj]
+
+Build FAILED.
+
+C:\work\App.Tests\UnitTest1.cs(10,13): warning CS0219: The variable 'unused' is assigned but its value is never used [C:\work\App.Tests\App.Tests.csproj]
+C:\work\App.Tests\UnitTest1.cs(12,25): error CS0103: The name 'total' does not exist in the current context [C:\work\App.Tests\App.Tests.csproj]
+C:\work\App.Tests\UnitTest1.cs(13,27): error CS0103: The name 'missing' does not exist in the current context [C:\work\App.Tests\App.Tests.csproj]
+    1 Warning(s)
+    2 Error(s)
+
+Time Elapsed 00:00:01.29

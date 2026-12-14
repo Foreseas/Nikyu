@@ -53,6 +53,7 @@ fn many_short_lines_need_memory_proportional_to_the_input_not_to_the_line_count(
         Format::Trace,
         Format::Npm,
         Format::Pip,
+        Format::Dotnet,
     ] {
         let base = CURRENT.load(Ordering::SeqCst);
         PEAK.store(base, Ordering::SeqCst);

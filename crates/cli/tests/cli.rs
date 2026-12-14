@@ -1090,6 +1090,10 @@ fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
         ("npm", "npm/install-native-build-failure.stderr.txt"),
         ("pip", "pip/install.txt"),
         ("pip", "pip/download.stdout.txt"),
+        ("dotnet", "dotnet/build-warnings.stdout.txt"),
+        ("dotnet", "dotnet/build-errors.stdout.txt"),
+        ("dotnet", "dotnet/test-failures.stdout.txt"),
+        ("dotnet", "dotnet/test-passed.stdout.txt"),
     ] {
         let path = format!("{fixtures}/{name}");
         let original = std::fs::read(&path).unwrap();
@@ -1185,4 +1189,71 @@ fn run_leaves_interpreter_output_without_a_trace_and_opted_out_runs_alone() {
         .unwrap();
     assert_eq!(output.stderr, original);
     assert_eq!(output.status.code(), Some(1));
+}
+
+#[test]
+fn completions_print_a_script_for_each_shell() {
+    let root = tempfile::tempdir().unwrap();
+    for (shell, marker) in [
+        ("bash", "_nikyu()"),
+        ("zsh", "#compdef nikyu"),
+        ("fish", "complete -c nikyu"),
+        ("powershell", "Register-ArgumentCompleter"),
+        ("elvish", "edit:completion:arg-completer"),
+    ] {
+        let output = nikyu(root.path())
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{shell}");
+        let script = String::from_utf8(output.stdout).unwrap();
+        assert!(script.contains(marker), "{shell}: {marker}");
+        // Subcommands and the format values are completed.
+        for word in ["compact", "run", "completions"] {
+            assert!(script.contains(word), "{shell}: {word}");
+        }
+    }
+    let output = nikyu(root.path())
+        .args(["completions", "tcsh"])
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+}
+
+#[test]
+fn run_compacts_dotnet_output_directly_and_through_a_shell() {
+    let root = tempfile::tempdir().unwrap();
+    let dotnet = renamed_fixture(root.path(), "dotnet");
+    let original =
+        include_bytes!("../../core/tests/fixtures/dotnet/test-failures.stdout.txt").to_vec();
+    let direct = nikyu(root.path())
+        .args(["run", "--"])
+        .arg(&dotnet)
+        .arg("test")
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(1));
+    let direct = String::from_utf8(direct.stdout).unwrap();
+    assert!(direct.starts_with("[nikyu: "), "{direct}");
+    assert!(!direct.contains("  Passed App.Tests."), "{direct}");
+    assert!(direct.contains("Total tests: 14"), "{direct}");
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&direct)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(recovered.stdout, original);
+    // The same command started by a shell is compacted the same way.
+    let script = format!("{} test", dotnet.display());
+    let mut command = nikyu(root.path());
+    command.args(["run", "--"]);
+    if cfg!(windows) {
+        command.args(["powershell", "-NoProfile", "-Command"]);
+    } else {
+        command.args(["sh", "-c"]);
+    }
+    let wrapped = command.arg(&script).output().unwrap();
+    assert!(!wrapped.status.success());
+    let wrapped = String::from_utf8(wrapped.stdout).unwrap();
+    assert!(wrapped.starts_with("[nikyu: "), "{wrapped}");
+    assert!(wrapped.contains("Total tests: 14"), "{wrapped}");
 }

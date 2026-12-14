@@ -83,6 +83,22 @@ fn main() {
             );
             std::process::exit(1);
         }
+        "build" => {
+            // Real `dotnet build` output of a failed build, on stdout.
+            print!(
+                "{}",
+                include_str!("../../../core/tests/fixtures/dotnet/build-errors.stdout.txt")
+            );
+            std::process::exit(1);
+        }
+        "test" => {
+            // Real `dotnet test` output with two failing tests, on stdout.
+            print!(
+                "{}",
+                include_str!("../../../core/tests/fixtures/dotnet/test-failures.stdout.txt")
+            );
+            std::process::exit(1);
+        }
         "quiet-errors" => {
             println!("working");
             for _ in 0..4 {

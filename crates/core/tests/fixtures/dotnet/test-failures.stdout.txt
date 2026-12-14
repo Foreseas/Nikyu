@@ -1,0 +1,63 @@
+  Determining projects to restore...
+  All projects are up-to-date for restore.
+C:\work\App.Tests\UnitTest1.cs(12,25): warning CS8602: Dereference of a possibly null reference. [C:\work\App.Tests\App.Tests.csproj]
+C:\work\App.Tests\UnitTest1.cs(10,13): warning CS0219: The variable 'unused' is assigned but its value is never used [C:\work\App.Tests\App.Tests.csproj]
+  App.Tests -> C:\work\App.Tests\bin\Debug\net9.0\App.Tests.dll
+Test run for C:\work\App.Tests\bin\Debug\net9.0\App.Tests.dll (.NETCoreApp,Version=v9.0)
+VSTest version 17.14.1 (x64)
+
+Starting test execution, please wait...
+A total of 1 test files matched the specified pattern.
+[xUnit.net 00:00:00.00] xUnit.net VSTest Adapter v2.8.2+699d445a1a (64-bit .NET 9.0.17)
+[xUnit.net 00:00:00.44]   Discovering: App.Tests
+[xUnit.net 00:00:00.48]   Discovered:  App.Tests
+[xUnit.net 00:00:00.48]   Starting:    App.Tests
+  Passed App.Tests.UnitTest1.Doubles(n: 9) [108 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 12) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 1) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 2) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 10) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 6) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 7) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 4) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 11) [< 1 ms]
+[xUnit.net 00:00:00.69]     App.Tests.UnitTest1.Broken [FAIL]
+[xUnit.net 00:00:00.69]       Assert.Equal() Failure: Values differ
+[xUnit.net 00:00:00.69]       Expected: 5
+[xUnit.net 00:00:00.69]       Actual:   4
+[xUnit.net 00:00:00.69]       Stack Trace:
+[xUnit.net 00:00:00.69]         C:\work\App.Tests\UnitTest1.cs(36,0): at App.Tests.UnitTest1.Broken()
+[xUnit.net 00:00:00.69]            at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+[xUnit.net 00:00:00.69]            at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+[xUnit.net 00:00:00.69]     App.Tests.UnitTest1.Test1 [FAIL]
+[xUnit.net 00:00:00.69]       System.NullReferenceException : Object reference not set to an instance of an object.
+[xUnit.net 00:00:00.69]       Stack Trace:
+[xUnit.net 00:00:00.69]         C:\work\App.Tests\UnitTest1.cs(12,0): at App.Tests.UnitTest1.Test1()
+[xUnit.net 00:00:00.69]            at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+[xUnit.net 00:00:00.69]            at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+[xUnit.net 00:00:00.70]   Finished:    App.Tests
+  Passed App.Tests.UnitTest1.Doubles(n: 5) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 3) [< 1 ms]
+  Passed App.Tests.UnitTest1.Doubles(n: 8) [< 1 ms]
+  Failed App.Tests.UnitTest1.Broken [1 ms]
+  Error Message:
+   Assert.Equal() Failure: Values differ
+Expected: 5
+Actual:   4
+  Stack Trace:
+     at App.Tests.UnitTest1.Broken() in C:\work\App.Tests\UnitTest1.cs:line 36
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+  Failed App.Tests.UnitTest1.Test1 [< 1 ms]
+  Error Message:
+   System.NullReferenceException : Object reference not set to an instance of an object.
+  Stack Trace:
+     at App.Tests.UnitTest1.Test1() in C:\work\App.Tests\UnitTest1.cs:line 12
+   at System.RuntimeMethodHandle.InvokeMethod(Object target, Void** arguments, Signature sig, Boolean isConstructor)
+   at System.Reflection.MethodBaseInvoker.InvokeWithNoArgs(Object obj, BindingFlags invokeAttr)
+
+Test Run Failed.
+Total tests: 14
+     Passed: 12
+     Failed: 2
+ Total time: 1,5777 Seconds

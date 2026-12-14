@@ -2,7 +2,7 @@ mod mcp;
 mod runner;
 
 use anyhow::{Context as _, Result, ensure};
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use nikyu_core::{Compacted, Format, Policy, Tokenizer};
 use nikyu_store::Store;
 use std::{
@@ -102,6 +102,11 @@ enum Commands {
     Prune,
     /// Check store access, selected encoding, and supported capabilities.
     Doctor,
+    /// Print a completion script for a shell (bash, zsh, fish, powershell, elvish).
+    Completions {
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
     /// Serve file compaction and recovery over MCP stdio, confined to one root.
     Mcp {
         #[arg(long, default_value = ".")]
@@ -404,7 +409,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 ctx.tokenizer.count_kind()
             )?;
             out!(
-                "Formats: raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip"
+                "Formats: raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet"
             )?;
             out!("MCP: confined file access and recovery, no command execution")?;
             out!(
@@ -415,6 +420,11 @@ fn execute(cli: Cli) -> Result<i32> {
             out!(
                 "No network requests or telemetry. Host permissions still govern command execution."
             )?;
+        }
+        Commands::Completions { shell } => {
+            let mut script = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "nikyu", &mut script);
+            io::stdout().lock().write_all(&script)?;
         }
         Commands::Mcp { root } => mcp::serve(&ctx, &root)?,
     }
