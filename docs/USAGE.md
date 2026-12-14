@@ -10,7 +10,7 @@ This is an initial **0.1.1 prototype**. The CLI, recovery store, text-token acco
 
 ## Install and use
 
-Install `nikyu` globally, without cloning: a prebuilt binary or `cargo install --git https://github.com/Foreseas/Nikyu --locked nikyu`. The [README](../README.md#install) has the exact commands for Windows, Linux and macOS, the update command, the build requirements for source installs and the MCP host entry. Then check the installation from any folder:
+Install `nikyu` globally, without cloning: a prebuilt binary or `cargo install --git https://github.com/Foreseas/Nikyu --locked nikyu`. [INSTALL.md](INSTALL.md) has the exact commands for Windows, Linux and macOS, the update command and the build requirements for source installs; the MCP host entry is in [MCP.md](MCP.md#host-setup). Then check the installation from any folder:
 
 ```sh
 nikyu --version
@@ -53,3 +53,29 @@ nikyu prune
 ```
 
 Use `--session NAME` consistently when sharing a session between commands. `NIKYU_SESSION` and `NIKYU_STORE` are supported. Run `nikyu --help` and `nikyu run --help` for limits and options.
+
+## Configuration
+
+| Setting | Flag | Environment | Default |
+| --- | --- | --- | --- |
+| Session (share one across commands) | `--session NAME` | `NIKYU_SESSION` | `default` |
+| Store directory | `--store PATH` | `NIKYU_STORE` | user app-data, per project and session |
+| Token encoding | `--tokenizer` | | `cl100k_base` (also `o200k_base`, `estimate`) |
+| Original retention | `--ttl-seconds` | | 86400 (24 h) |
+| Session disk quota | `--quota-bytes` | | 134217728 (128 MiB) |
+| Output format (compact) | `--format` | | `raw` (also `cargo`, `pytest`, `vitest`, `logs`, `ruff`, `git-status`, `git-diff`, `git-log`, `trace`, `npm`, `pip`, `dotnet`, `json`) |
+| Keep matching lines | `--keep TEXT` | | none |
+| Token budget | `--max-tokens N` | | none |
+
+`run` picks the format from the command, also through a shell command string (`bash -c`, `pwsh -Command`, `cmd /c`) or `npx` (`cargo test|build|check|clippy`, `pytest`, `vitest run`, `ruff check`, `git status`, `git diff`, `git log`, `git show`, `npm install`, `pip install`, `dotnet build|test|publish|pack`); `python` and `node` scripts, `cargo run`, `dotnet run` and `java` are compacted with `trace` only when their output holds a stack trace; unknown commands pass through. Format rules: [FORMATS.md](FORMATS.md).
+
+## Shell completions
+
+`nikyu completions SHELL` prints a completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish`:
+
+```sh
+nikyu completions bash > ~/.local/share/bash-completion/completions/nikyu
+nikyu completions zsh > ~/.zfunc/_nikyu              # ~/.zfunc must be in fpath
+nikyu completions fish > ~/.config/fish/completions/nikyu.fish
+nikyu completions powershell | Out-String | Invoke-Expression   # add to $PROFILE
+```

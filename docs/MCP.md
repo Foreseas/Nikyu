@@ -8,5 +8,32 @@ Run `nikyu mcp --root /absolute/project/path` in a host that supports stdio MCP.
 
 The server confines file access to the configured root, including after symlink resolution. It does not execute commands. Requests are limited to 1 MiB per line including the line terminator, source files to 16 MiB, and responses to 128 KiB of text. A larger request line is discarded and answered with JSON-RPC error -32600 and a null id, even for a notification, because its id cannot be read reliably; the server keeps running. Lines may end in LF or CRLF, and a final message without a line terminator is still processed. Request line ranges for larger results. A range that ends after the last line returns up to the last line; `nikyu read --lines` then notes this on stderr, while MCP results stay exact text without a note. A handle for a selected range refers to that archived range, starting at line 1.
 
-Use the [generic MCP configuration example](../examples/mcp.json), replacing the project root. It assumes the globally installed `nikyu` is on PATH (see the [README](../README.md#use-it-from-an-mcp-host)); if the host does not search PATH, put the absolute path of the binary in `command`. This does not install or modify any host configuration. Compacting text after it has already entered the conversation does not reclaim those tokens.
+Use the [generic MCP configuration example](../examples/mcp.json), replacing the project root; [host setup](#host-setup) below shows where each host reads it. This does not install or modify any host configuration. Compacting text after it has already entered the conversation does not reclaim those tokens.
 
+## Host setup
+
+With `nikyu` installed globally (see [INSTALL.md](INSTALL.md)) the host entry needs no repository path; only the project root changes per project:
+
+```json
+{
+  "mcpServers": {
+    "nikyu": {
+      "command": "nikyu",
+      "args": ["mcp", "--root", "/absolute/path/to/project"]
+    }
+  }
+}
+```
+
+If the host does not search PATH, give the full path as `command`: `C:/Users/YOU/.cargo/bin/nikyu.exe` (Cargo install) or `C:/Users/YOU/AppData/Local/Programs/nikyu/nikyu.exe` (prebuilt) on Windows, `/home/YOU/.cargo/bin/nikyu` or `/home/YOU/.local/bin/nikyu` on Linux.
+
+Where hosts take this entry (the formats come from each host's documentation and were not tested against these hosts here; check the host's current docs):
+
+| Host | Setup |
+| --- | --- |
+| Claude Code | `claude mcp add nikyu -- nikyu mcp --root /absolute/path/to/project` |
+| Cursor and other hosts with an `mcpServers` JSON file | `.cursor/mcp.json` in the project (Cursor), or the host's own settings file: the JSON above |
+| VS Code | `.vscode/mcp.json`: the same entry under `"servers"` with `"type": "stdio"` |
+| Codex | `~/.codex/config.toml`: `[mcp_servers.nikyu]` with `command = "nikyu"` and `args = ["mcp", "--root", "/absolute/path/to/project"]` |
+
+The MCP server only reads files and recovers originals. To compact the output of commands, an agent has to run them through `nikyu run -- COMMAND` itself (for example from its instructions file); no host integration does that automatically yet.
