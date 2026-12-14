@@ -155,6 +155,14 @@ fn git_diff_with_a_line_outside_its_hunk_counts_passes_through() {
     let result = view(input, Format::GitDiff, &Policy::default());
     assert!(!result.report.changed);
     assert_eq!(result.content, input);
+    // A diff cut off inside a hunk is not complete; it passes through too.
+    let context: String = (0..25).map(|i| format!(" line {i}\n")).collect();
+    let truncated = format!(
+        "diff --git a/a.txt b/a.txt\nindex 1111111..2222222 100644\n--- a/a.txt\n+++ b/a.txt\n@@ -1,40 +1,40 @@\n-e\n+E\n{context}"
+    );
+    let result = view(&truncated, Format::GitDiff, &Policy::default());
+    assert!(!result.report.changed);
+    assert_eq!(result.content, truncated);
     // Combined diffs of merges are not two-way hunks and stay as they are.
     let combined = "diff --cc a.txt\nindex 1111111,2222222..3333333\n--- a/a.txt\n+++ b/a.txt\n@@@ -1,1 -1,1 +1,1 @@@\n- x\n -y\n++z\n";
     assert_eq!(

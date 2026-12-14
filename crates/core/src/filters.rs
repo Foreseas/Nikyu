@@ -975,7 +975,8 @@ enum GitState {
 /// line, and unchanged lines further away from a change (a gap between two changes
 /// becomes a counted marker). Hunks are tracked by their line counts, so a changed
 /// line that looks like a header is never mistaken for one. A hunk line that does
-/// not fit its counts leaves the whole input unchanged.
+/// not fit its counts, or a hunk cut off before its last line, leaves the whole
+/// input unchanged.
 ///
 /// With `log`, every standard `git log` commit header (`commit`, optional
 /// `Merge:`, `Author:`, `Date:` and the empty line) becomes one line with the
@@ -1102,8 +1103,9 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
         message = false;
         out.push_str(raw);
     }
+    // A hunk still waiting for lines was cut off, so its counts do not fit either.
     if let GitState::Hunk { .. } = state {
-        removed += context.flush(&mut out, input, after_change, false);
+        return (input.to_owned(), 0);
     }
     out.push_str(minus.unwrap_or(""));
     (out, removed)

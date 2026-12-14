@@ -60,6 +60,23 @@ pub fn is_busy(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<StoreBusy>())
 }
 
+/// Schema of the records this version writes. Schema 1 records are still read.
+/// Schema 2 marks records whose report may name a format or tokenizer that a 0.1
+/// reader does not know: such a reader skips them instead of quarantining them.
+const SCHEMA: u8 = 2;
+
+/// The fields of a record that do not depend on the formats a version knows.
+#[derive(Deserialize)]
+#[allow(dead_code)]
+struct RecordHeader {
+    handle: String,
+    created_at: u64,
+    expires_at: u64,
+    sha256: String,
+    archived: bool,
+    report: serde_json::Map<String, serde_json::Value>,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Record {
     pub schema: u8,
@@ -324,11 +341,19 @@ impl Store {
             Ok(value) => value,
             Err(e) => return Ok(Loaded::Corrupt(e.to_string())),
         };
-        if value.get("schema").and_then(serde_json::Value::as_u64) != Some(1) {
+        if !matches!(
+            value.get("schema").and_then(serde_json::Value::as_u64),
+            Some(1 | 2)
+        ) {
             return Ok(Loaded::Skipped("unsupported store schema".into()));
         }
-        let record: Record = match serde_json::from_value(value) {
+        let record = match Record::deserialize(&value) {
             Ok(record) => record,
+            // A complete record whose report names a format or tokenizer this
+            // version does not know was written by a newer version.
+            Err(e) if RecordHeader::deserialize(&value).is_ok() => {
+                return Ok(Loaded::Skipped(format!("record from a newer version: {e}")));
+            }
             Err(e) => return Ok(Loaded::Corrupt(e.to_string())),
         };
         if Some(record.handle.as_str()) != path.file_stem().and_then(|s| s.to_str()) {
@@ -339,7 +364,8 @@ impl Store {
 
     /// Load a record for iteration under the session lock. Corrupt metadata is
     /// quarantined and reported on stderr. Unusable records (another schema, a
-    /// mismatched handle, an oversized file) are skipped and left alone; they
+    /// report from a newer version, a mismatched handle, an oversized file) are
+    /// skipped and left alone; they
     /// are reported only when `report_skipped` is set (explicit `prune`), so a
     /// record from a newer Nikyu does not warn on every `stats` or `run`.
     fn load_locked(&self, path: &Path, report_skipped: bool) -> Result<Option<Record>> {
@@ -428,7 +454,7 @@ impl Store {
                 "duplicate source handle in batch"
             );
             let record = Record {
-                schema: 1,
+                schema: SCHEMA,
                 handle: id.to_owned(),
                 created_at: now(),
                 expires_at: now().saturating_add(self.ttl),

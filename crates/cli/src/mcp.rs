@@ -89,6 +89,9 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                 &Policy {
                     keep: args.keep,
                     max_tokens: args.max_tokens,
+                    // A line range is part of an output: a summary would speak
+                    // for the whole run (for example "cargo test: all passed").
+                    no_summary: args.start_line.is_some(),
                     ..Policy::default()
                 },
                 MAX_RESULT,
@@ -262,5 +265,38 @@ mod tests {
         };
         assert!(call(&ctx, &root_path, "nikyu_file", json!({"path":"large.txt"})).is_err());
         assert!(!ctx.store.exists());
+    }
+
+    #[test]
+    fn a_line_range_never_gets_the_summary_of_the_whole_run() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let binary = |name: &str| {
+            let tests: String = (0..40).map(|i| format!("test t{i} ... ok\n")).collect();
+            format!(
+                "     Running {name} (target/debug/deps/{name}-1)\n\nrunning 40 tests\n{tests}\ntest result: ok. 40 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n\n"
+            )
+        };
+        let binaries: String = ["a", "b", "c", "d", "e"].map(binary).concat();
+        let log = format!(
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.50s\n{binaries}"
+        );
+        fs::write(root_path.join("cargo.txt"), log).unwrap();
+        let ctx = Context {
+            store: root_path.join("store"),
+            session: "test".into(),
+            tokenizer: nikyu_core::Tokenizer::Estimate,
+            ttl: 86400,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let file = |args: Value| call(&ctx, &root_path, "nikyu_file", args).unwrap();
+        // The whole run passed: its summary is allowed.
+        let whole = file(json!({"path":"cargo.txt","format":"cargo"}));
+        assert!(whole.contains("all passed"), "{whole}");
+        // Only four of five binaries were selected: no claim about the whole run.
+        let part = file(json!({"path":"cargo.txt","format":"cargo","start_line":1,"end_line":184}));
+        assert!(!part.contains("all passed"), "{part}");
+        assert!(part.contains("test result: ok. 40 passed"), "{part}");
     }
 }

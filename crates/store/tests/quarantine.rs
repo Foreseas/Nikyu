@@ -129,8 +129,8 @@ fn readable_but_unusable_records_and_foreign_entries_are_left_alone() {
     let good = record(&store);
     let dir = session(root.path());
     let newer = handle();
-    let schema2 = format!(r#"{{"schema":2,"handle":"{newer}","future":true}}"#);
-    fs::write(dir.join(format!("{newer}.json")), &schema2).unwrap();
+    let schema3 = format!(r#"{{"schema":3,"handle":"{newer}","future":true}}"#);
+    fs::write(dir.join(format!("{newer}.json")), &schema3).unwrap();
     fs::write(dir.join(format!("{newer}.txt")), "kept").unwrap();
     let other = handle();
     let mismatch = fs::read_to_string(dir.join(format!("{good}.json"))).unwrap();
@@ -143,7 +143,7 @@ fn readable_but_unusable_records_and_foreign_entries_are_left_alone() {
     store.prune().unwrap();
     assert_eq!(
         fs::read_to_string(dir.join(format!("{newer}.json"))).unwrap(),
-        schema2
+        schema3
     );
     assert_eq!(
         fs::read_to_string(dir.join(format!("{newer}.txt"))).unwrap(),
@@ -157,6 +157,63 @@ fn readable_but_unusable_records_and_foreign_entries_are_left_alone() {
     assert!(dir.join("subdir").is_dir());
     assert!(!names(&dir).iter().any(|n| n.contains(".corrupt-")));
     assert!(store.read(&newer).is_err());
+}
+
+#[test]
+fn records_are_written_with_a_schema_older_readers_skip_and_schema_1_stays_readable() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path(), "s").unwrap();
+    let good = record(&store);
+    let dir = session(root.path());
+    let json = fs::read_to_string(dir.join(format!("{good}.json"))).unwrap();
+    let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(value["schema"], 2, "{json}");
+    // A record written by an earlier version is still recovered.
+    let older = handle();
+    let schema1 = json
+        .replace(&good, &older)
+        .replace(r#""schema":2"#, r#""schema":1"#);
+    assert!(schema1.contains(r#""schema":1"#));
+    fs::write(dir.join(format!("{older}.json")), &schema1).unwrap();
+    fs::copy(
+        dir.join(format!("{good}.txt")),
+        dir.join(format!("{older}.txt")),
+    )
+    .unwrap();
+    assert_eq!(store.read(&older).unwrap(), store.read(&good).unwrap());
+    assert_eq!(store.stats().unwrap().records, 2);
+}
+
+#[test]
+fn a_record_naming_an_unknown_format_is_skipped_not_quarantined() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path(), "s").unwrap();
+    let good = record(&store);
+    let dir = session(root.path());
+    let json = fs::read_to_string(dir.join(format!("{good}.json"))).unwrap();
+    // A newer version may record a format or tokenizer this one does not know.
+    let newer = handle();
+    let future = json
+        .replace(&good, &newer)
+        .replace(r#""format":"logs""#, r#""format":"future-format""#);
+    assert!(future.contains("future-format"), "{json}");
+    fs::write(dir.join(format!("{newer}.json")), &future).unwrap();
+    fs::write(dir.join(format!("{newer}.txt")), "kept").unwrap();
+
+    store.prune().unwrap();
+    assert_eq!(store.stats().unwrap().records, 1);
+    let error = store.read(&newer).unwrap_err();
+    assert!(!error.is::<QuarantinedRecord>(), "{error:#}");
+    assert!(!names(&dir).iter().any(|n| n.contains(".corrupt-")));
+    assert_eq!(
+        fs::read_to_string(dir.join(format!("{newer}.json"))).unwrap(),
+        future
+    );
+    assert_eq!(
+        fs::read_to_string(dir.join(format!("{newer}.txt"))).unwrap(),
+        "kept"
+    );
+    assert!(store.read(&good).is_ok());
 }
 
 #[test]

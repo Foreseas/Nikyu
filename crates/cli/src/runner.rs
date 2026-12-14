@@ -168,8 +168,25 @@ const MANAGER_COMMANDS: &[&str] = &[
 /// The command of the `package.json` script that `npm test`, `npm run build`, `pnpm test`,
 /// `yarn lint` or `bun run lint` starts, with the arguments given after the script name.
 /// Only flags without a value are skipped (a value could change the directory or the
-/// workspace); the script must be one plain command, see `simple_words`.
+/// workspace), and a directory or workspace option anywhere before `--` means no
+/// script; the script must be one plain command, see `simple_words`.
 fn package_script_words(manager: &str, rest: &[String], dir: &Path) -> Option<Vec<String>> {
+    // Options of npm, pnpm, yarn and bun that select another directory or workspace.
+    const SELECTORS: [&str; 13] = [
+        "--prefix",
+        "-w",
+        "--workspace",
+        "--workspaces",
+        "-ws",
+        "--include-workspace-root",
+        "--filter",
+        "-F",
+        "--dir",
+        "-C",
+        "-r",
+        "--recursive",
+        "--cwd",
+    ];
     const QUIET: [&str; 6] = [
         "-s",
         "--silent",
@@ -204,6 +221,17 @@ fn package_script_words(manager: &str, rest: &[String], dir: &Path) -> Option<Ve
         return None;
     };
     if name.starts_with('-') {
+        return None;
+    }
+    // After the script name they still reach the package manager.
+    let selects = |arg: &String| {
+        SELECTORS.contains(&arg.split_once('=').map_or(arg.as_str(), |(flag, _)| flag))
+    };
+    if rest[after.min(rest.len())..]
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(selects)
+    {
         return None;
     }
     let script = package_script(dir, name)?;
@@ -474,6 +502,11 @@ fn program_name(program: &OsString) -> String {
     let name = Path::new(program)
         .file_name()
         .and_then(|s| s.to_str())
+        .unwrap_or("");
+    // A Windows path inside a command string on another host, or a Unix path on Windows.
+    let name = name
+        .rsplit(['/', '\\'])
+        .next()
         .unwrap_or("")
         .to_ascii_lowercase();
     for extension in [".exe", ".cmd", ".bat", ".com"] {
@@ -542,6 +575,10 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         .iter()
         .any(|s| s.starts_with("--word-diff") || s.starts_with("--color-words"))
     {
+        return Format::Raw;
+    }
+    // `git show REV:path` prints a file at a revision, not a patch.
+    if subcommand == Some("show") && args.any(|arg| !arg.starts_with('-') && arg.contains(':')) {
         return Format::Raw;
     }
     match subcommand {
@@ -1264,6 +1301,10 @@ mod tests {
             ),
             (&["git", "log", "-p", "-n", "3"], Format::GitLog),
             (&["git.exe", "show", "HEAD"], Format::GitLog),
+            // A file at a revision is a blob, not a patch.
+            (&["git", "show", "HEAD:src/main.rs"], Format::Raw),
+            (&["git", "show", "v1.0:README.md"], Format::Raw),
+            (&["git", "show", ":staged.txt"], Format::Raw),
             (
                 &["git", "-c", "core.pager=cat", "status"],
                 Format::GitStatus,
@@ -1386,6 +1427,18 @@ mod tests {
     }
 
     #[test]
+    fn program_names_split_windows_and_unix_paths_on_every_host() {
+        for (program, name) in [
+            (r"C:\tools\dotnet.exe", "dotnet"),
+            (r"..\node_modules\.bin\tsc.CMD", "tsc"),
+            ("/usr/bin/cargo", "cargo"),
+            ("python3.12", "python3.12"),
+        ] {
+            assert_eq!(program_name(&OsString::from(program)), name, "{program}");
+        }
+    }
+
+    #[test]
     fn package_manager_and_checker_commands_are_detected() {
         for (command, format) in [
             (&["pnpm", "install"][..], Format::Pnpm),
@@ -1467,6 +1520,17 @@ mod tests {
             (&["npm", "--prefix", "web", "run", "build"], Format::Raw),
             (&["npm", "run", "-w", "web", "build"], Format::Raw),
             (&["pnpm", "--filter", "web", "build"], Format::Raw),
+            (&["npm", "run", "build", "--workspace", "web"], Format::Raw),
+            (&["npm", "run", "build", "--workspace=web"], Format::Raw),
+            (&["npm", "run", "build", "--prefix", "web"], Format::Raw),
+            (&["npm", "test", "-w", "web"], Format::Raw),
+            (&["npm", "test", "--workspaces"], Format::Raw),
+            (&["pnpm", "build", "--filter", "web"], Format::Raw),
+            (&["pnpm", "run", "build", "-C", "web"], Format::Raw),
+            (&["pnpm", "test", "--recursive"], Format::Raw),
+            (&["yarn", "build", "--cwd", "web"], Format::Raw),
+            (&["bun", "run", "build", "--cwd=web"], Format::Raw),
+            (&["npm", "run", "build", "--silent"], Format::Tsc),
             (&["pnpm", "install"], Format::Pnpm),
             (&["yarn", "add", "x"], Format::Yarn),
             // The builtin test runner of bun is not the script.

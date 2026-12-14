@@ -908,7 +908,7 @@ fn unusable_records_are_reported_by_prune_only() {
     let path = root
         .path()
         .join(format!(".nikyu/sessions/default/{newer}.json"));
-    std::fs::write(&path, format!(r#"{{"schema":2,"handle":"{newer}"}}"#)).unwrap();
+    std::fs::write(&path, format!(r#"{{"schema":3,"handle":"{newer}"}}"#)).unwrap();
     for args in [&["stats"][..], &["doctor"][..]] {
         let output = nikyu(root.path()).args(args).output().unwrap();
         assert!(output.status.success());
