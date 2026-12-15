@@ -1,0 +1,43 @@
+# Changelog
+
+All notable changes to this project are documented in this file. The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- New `dotnet` format for `dotnet build`, `test`, `publish` and `pack`: omits restore chatter, passing-test lines and the second copy of each MSBuild diagnostic repeated below the build result.
+- New `pnpm`, `yarn`, `bun`, `tsc`, `eslint` and `mypy` formats: pnpm progress lines except the last, grouped yarn classic deprecation warnings, passing bun tests, and repeated tsc, eslint (stylish) and mypy messages as one line that names every location.
+- `run` follows the `package.json` script that `npm test`, `npm run <script>`, `pnpm`, `yarn` or `bun run <script>` starts and uses the format of the command it runs, unless a directory or workspace option is given.
+- `run` judges a shell command string (`sh`/`bash`/`zsh`/`fish -c`, `pwsh`/`powershell -Command`, `cmd /c`) and `npx`, `bunx` or `pnpm exec` by the one plain command it starts; compound strings still pass through.
+- New `nikyu completions SHELL` command for bash, zsh, fish, PowerShell and elvish.
+- New [docs/INSTALL.md](docs/INSTALL.md) with global install, checksum verification, update and build requirements.
+
+### Changed
+
+- Shorter README with a quickstart; install, MCP host setup, configuration and shell completions moved to [docs/INSTALL.md](docs/INSTALL.md), [docs/MCP.md](docs/MCP.md) and [docs/USAGE.md](docs/USAGE.md).
+- Install instructions lead with global installs and no longer need a GitHub CLI login; the broken PowerShell line is fixed.
+- [examples/mcp.json](examples/mcp.json) uses `nikyu` from PATH instead of an absolute path.
+
+### Fixed
+
+- Store records are written with schema 2, which Nikyu 0.1.x skips instead of quarantining them as corrupt when they name a format it does not know, so both versions can share a store without losing originals. Records of schema 1 are still read.
+- An MCP `nikyu_file` line range no longer gets a summary of the whole run, such as `cargo test: all passed`.
+- A program path with backslashes (`C:\tools\dotnet.exe`) inside a shell command string is now recognized on every host.
+- Directory and workspace options after the script name, such as `npm run build --workspace web` or `--prefix web`, keep the output raw instead of following the script of the current directory.
+- `git show REV:path`, which prints a file at a revision, keeps its output raw instead of treating it as a diff.
+- A `git-diff` input that is cut off inside a hunk stays unchanged instead of being compacted as if the hunk were complete.
+
+## [0.1.1] - 2026-12-13
+
+### Added
+
+- Initial public release.
+- `nikyu run`, `compact`, `read`, `count`, `stats`, `prune`, `doctor` and `mcp` commands; every omitted line is stored locally under a handle and recovered exactly with `nikyu read`.
+- Formats `cargo`, `pytest`, `vitest`, `logs`, `ruff`, `git-status`, `git-diff`, `git-log`, `trace`, `npm`, `pip` and `json`; `run` picks the format from the command, unknown output passes through unchanged.
+- Stdio MCP server with `nikyu_file`, `nikyu_read` and `nikyu_stats`, confined to one root.
+- Prebuilt binaries for Windows x64, Linux x64, macOS x64 and macOS arm64 with `SHA256SUMS`.
+- MIT license.
+
+[Unreleased]: https://github.com/Foreseas/Nikyu/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/Foreseas/Nikyu/releases/tag/v0.1.1

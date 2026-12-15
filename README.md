@@ -45,7 +45,7 @@ cargo test --workspace --all-features --locked
 cargo install --path crates/cli --locked   # optional: install your local build
 ```
 
-The toolchain is pinned in `rust-toolchain.toml`; Windows build notes are in [docs/USAGE.md](docs/USAGE.md#development-build). More: [correctness and limits](docs/CORRECTNESS.md), [verification](docs/VERIFICATION.md), [validation record](VALIDATION.md), [contracts](docs/CONTRACTS.md), [roadmap](docs/ROADMAP.md), [benchmarks](benchmarks/README.md), [contributing](CONTRIBUTING.md).
+The toolchain is pinned in `rust-toolchain.toml`; Windows build notes are in [docs/USAGE.md](docs/USAGE.md#development-build). More: [correctness and limits](docs/CORRECTNESS.md), [verification](docs/VERIFICATION.md), [validation record](VALIDATION.md), [contracts](docs/CONTRACTS.md), [roadmap](docs/ROADMAP.md), [benchmarks](benchmarks/README.md), [contributing](CONTRIBUTING.md), [changelog](CHANGELOG.md).
 
 ## License
 
