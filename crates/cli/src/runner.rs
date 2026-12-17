@@ -334,13 +334,27 @@ fn simple_words(script: &str, single_quotes: bool) -> Option<Vec<String>> {
     Some(words.split_off(first))
 }
 
+/// Whether a lone `-w` on this program should force raw passthrough because it
+/// means watch or workspace (`tsc`, package managers) rather than something
+/// else (`git --ignore-all-space`, `uv run --with`).
+fn dash_w_forces_raw(name: &str) -> bool {
+    match name {
+        "git" | "uv" => false,
+        "tsc" | "vitest" | "eslint" | "npm" | "pnpm" | "yarn" | "bun" => true,
+        _ => true,
+    }
+}
+
+fn has_interactive_run_flags(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    rest.iter()
+        .any(|s| matches!(s.as_ref(), "--pdb" | "--trace" | "--watch" | "--ui"))
+        || rest.iter().any(|s| s.as_ref() == "-w") && dash_w_forces_raw(name)
+}
+
 fn detect_command(args: &[OsString]) -> Format {
     let name = program_name(&args[0]);
     let rest: Vec<_> = args[1..].iter().map(|s| s.to_string_lossy()).collect();
-    if rest
-        .iter()
-        .any(|s| matches!(s.as_ref(), "--pdb" | "--trace" | "--watch" | "--ui" | "-w"))
-    {
+    if has_interactive_run_flags(&name, &rest) {
         return Format::Raw;
     }
     if is_pytest(&name, &rest) || name == "uv" && uv_runs_pytest(&rest) {
@@ -454,7 +468,6 @@ fn may_trace_command(args: &[OsString]) -> bool {
             s.as_ref(),
             "-i" | "--interactive"
                 | "--repl"
-                | "-w"
                 | "--watch"
                 | "--inspect"
                 | "--inspect-brk"
@@ -463,7 +476,8 @@ fn may_trace_command(args: &[OsString]) -> bool {
                 | "runserver"
                 | "serve"
         )
-    }) {
+    }) || rest.iter().any(|s| s.as_ref() == "-w") && dash_w_forces_raw(&name)
+    {
         return false;
     }
     let runs_something = rest.iter().any(|s| !s.starts_with('-'))
@@ -1058,6 +1072,44 @@ mod tests {
             detect(&args(&["python", "-m", "pytest", "-v"])),
             Format::Pytest
         );
+    }
+
+    #[test]
+    fn dash_w_is_not_interactive_for_git_or_uv_run() {
+        for (command, format) in [
+            (&["git", "diff", "-w", "HEAD~5"][..], Format::GitDiff),
+            (
+                &["git", "diff", "--ignore-all-space", "HEAD~5"],
+                Format::GitDiff,
+            ),
+            (&["git", "log", "-w", "-5"], Format::GitLog),
+            (&["git", "log", "-5"], Format::GitLog),
+            (
+                &["uv", "run", "-w", "pytest", "pytest", "-v"],
+                Format::Pytest,
+            ),
+            (
+                &["uv", "run", "--with", "pytest", "pytest", "-v"],
+                Format::Pytest,
+            ),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn dash_w_still_forces_raw_for_watch_and_workspace_commands() {
+        for command in [
+            &["tsc", "-w"][..],
+            &["tsc", "--noEmit", "--watch"],
+            &["vitest", "run", "--watch"],
+            &["npm", "test", "-w", "web"],
+            &["npm", "run", "-w", "web", "build"],
+            &["pytest", "--pdb"],
+            &["unknown-cmd", "-w"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
     }
 
     #[test]

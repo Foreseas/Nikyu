@@ -21,6 +21,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- `run` no longer treats every `-w` as watch or workspace: Git `-w` (`--ignore-all-space`) and `uv run -w` (`--with`) use their normal formats again; `-w` still forces raw passthrough on tools where it means watch or workspace.
 - Store records are written with schema 2, which Nikyu 0.1.x skips instead of quarantining them as corrupt when they name a format it does not know, so both versions can share a store without losing originals. Records of schema 1 are still read.
 - An MCP `nikyu_file` line range no longer gets a summary of the whole run, such as `cargo test: all passed`.
 - A program path with backslashes (`C:\tools\dotnet.exe`) inside a shell command string is now recognized on every host.
