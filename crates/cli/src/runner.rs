@@ -48,8 +48,8 @@ fn resolve(args: &[OsString], dir: Option<&Path>) -> Vec<OsString> {
     command
 }
 
-/// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx` or `pnpm exec`
-/// starts, if there is exactly one.
+/// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx`, `pnpm exec` or
+/// `uv run` starts, if there is exactly one.
 fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>> {
     let name = program_name(args.first()?);
     let rest: Vec<String> = args[1..]
@@ -104,6 +104,7 @@ fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>>
         "npx" | "bunx" => runner_words(&rest)?,
         "pnpm" if rest.first().is_some_and(|s| s == "exec") => runner_words(&rest[1..])?,
         "npm" | "pnpm" | "yarn" | "bun" => package_script_words(&name, &rest, dir?)?,
+        "uv" => uv_run_words(&rest)?,
         _ => return None,
     };
     Some(words.into_iter().map(OsString::from).collect())
@@ -357,7 +358,7 @@ fn detect_command(args: &[OsString]) -> Format {
     if has_interactive_run_flags(&name, &rest) {
         return Format::Raw;
     }
-    if is_pytest(&name, &rest) || name == "uv" && uv_runs_pytest(&rest) {
+    if is_pytest(&name, &rest) {
         return Format::Pytest;
     }
     if is_pip_install(&name, &rest) {
@@ -643,79 +644,87 @@ fn python_module<'a>(rest: &'a [std::borrow::Cow<'a, str>], launcher: bool) -> O
     None
 }
 
-/// `uv run [options] [--] <pytest command>`, also `uv run -m pytest`. The
-/// command after the options must itself be recognized as pytest. Options
-/// that take a separate value skip it; an unknown option with a separate
-/// value makes the value look like the command, so detection falls back to
-/// raw passthrough.
-fn uv_runs_pytest(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    const VALUE_OPTIONS: [&str; 48] = [
-        "--with",
-        "-w",
-        "--with-editable",
-        "--with-requirements",
-        "--python",
-        "-p",
-        "--project",
-        "--directory",
-        "--extra",
-        "--no-extra",
-        "--group",
-        "--only-group",
-        "--no-group",
-        "--package",
-        "--env-file",
-        "--no-editable-package",
-        "--index",
-        "--default-index",
-        "--index-url",
-        "-i",
-        "--extra-index-url",
-        "--find-links",
-        "-f",
-        "--index-strategy",
-        "--keyring-provider",
-        "--cache-dir",
-        "--config-file",
-        "--color",
-        "--python-platform",
-        "--reinstall-package",
-        "--refresh-package",
-        "--upgrade-package",
-        "-P",
-        "--upgrade-group",
-        "--no-build-package",
-        "--no-binary-package",
-        "--no-build-isolation-package",
-        "--prerelease",
-        "--resolution",
-        "--fork-strategy",
-        "--exclude-newer",
-        "--exclude-newer-package",
-        "--no-sources-package",
-        "--link-mode",
-        "--config-setting",
-        "-C",
-        "--config-settings-package",
-        "--allow-insecure-host",
-    ];
+/// Options of `uv` and `uv run` that take a separate value; used when unwrapping
+/// `uv run [global options] run [run options] [--] <command>`.
+const UV_RUN_VALUE_OPTIONS: [&str; 48] = [
+    "--with",
+    "-w",
+    "--with-editable",
+    "--with-requirements",
+    "--python",
+    "-p",
+    "--project",
+    "--directory",
+    "--extra",
+    "--no-extra",
+    "--group",
+    "--only-group",
+    "--no-group",
+    "--package",
+    "--env-file",
+    "--no-editable-package",
+    "--index",
+    "--default-index",
+    "--index-url",
+    "-i",
+    "--extra-index-url",
+    "--find-links",
+    "-f",
+    "--index-strategy",
+    "--keyring-provider",
+    "--cache-dir",
+    "--config-file",
+    "--color",
+    "--python-platform",
+    "--reinstall-package",
+    "--refresh-package",
+    "--upgrade-package",
+    "-P",
+    "--upgrade-group",
+    "--no-build-package",
+    "--no-binary-package",
+    "--no-build-isolation-package",
+    "--prerelease",
+    "--resolution",
+    "--fork-strategy",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--no-sources-package",
+    "--link-mode",
+    "--config-setting",
+    "-C",
+    "--config-settings-package",
+    "--allow-insecure-host",
+];
+
+/// The command after `uv [global options] run [run options] [--]`, not `uv tool run`.
+/// With `-m` / `--module`, returns `python -m <mod> …`. Options that take a separate
+/// value skip it; an unknown option with a separate value makes the value look like
+/// the command.
+fn uv_run_words(rest: &[String]) -> Option<Vec<String>> {
     let mut i = 0;
-    // Global options may precede the subcommand.
     while i < rest.len() && rest[i] != "run" {
         if !rest[i].starts_with('-') {
-            return false;
+            return None;
         }
-        i += if VALUE_OPTIONS.contains(&rest[i].as_ref()) {
+        i += if UV_RUN_VALUE_OPTIONS.contains(&rest[i].as_str()) {
             2
         } else {
             1
         };
     }
+    if i >= rest.len() {
+        return None;
+    }
     i += 1;
     while i < rest.len() {
-        let arg = rest[i].as_ref();
+        let arg = rest[i].as_str();
         if matches!(arg, "-m" | "--module") {
-            return rest.get(i + 1).is_some_and(|module| module == "pytest");
+            let module = rest.get(i + 1)?.to_owned();
+            i += 2;
+            let mut words = vec!["python".into(), "-m".into(), module];
+            words.extend(rest[i..].iter().cloned());
+            return Some(words);
         }
         if arg == "--" {
             i += 1;
@@ -724,14 +733,13 @@ fn uv_runs_pytest(rest: &[std::borrow::Cow<'_, str>]) -> bool {
         if !arg.starts_with('-') {
             break;
         }
-        i += if VALUE_OPTIONS.contains(&arg) { 2 } else { 1 };
+        i += if UV_RUN_VALUE_OPTIONS.contains(&arg) {
+            2
+        } else {
+            1
+        };
     }
-    rest.get(i).is_some_and(|command| {
-        is_pytest(
-            &program_name(&OsString::from(command.as_ref())),
-            &rest[i + 1..],
-        )
-    })
+    (i < rest.len()).then(|| rest[i..].to_vec())
 }
 
 /// The Cargo subcommand after an optional `+toolchain` and global options.
@@ -1193,7 +1201,6 @@ mod tests {
             &["uv", "run"],
             &["uv", "pip", "install", "pytest"],
             &["uv", "tool", "run", "pytest"],
-            &["uv", "run", "cargo", "test"],
             &["uv", "run", "--unknown-option", "value", "pytest"],
             &["uv", "run", "-m", "pip"],
             &["uv", "run", "pytest", "--pdb"],
@@ -1214,6 +1221,35 @@ mod tests {
                 "-c",
                 "pass",
             ],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn uv_run_unwraps_wrapped_commands_for_format_detection() {
+        for (command, format) in [
+            (&["uv", "run", "pytest"][..], Format::Pytest),
+            (
+                &["uv", "run", "-w", "pytest", "pytest", "-v"],
+                Format::Pytest,
+            ),
+            (&["uv", "run", "--with", "pytest", "pytest"], Format::Pytest),
+            (&["uv", "run", "-m", "pytest"], Format::Pytest),
+            (&["uv", "run", "ruff", "check"], Format::Ruff),
+            (&["uv", "run", "mypy", "src"], Format::Mypy),
+            (&["uv", "run", "-m", "mypy", "src"], Format::Mypy),
+            (&["uv", "run", "cargo", "test"], Format::Cargo),
+            (&["uv", "run", "git", "diff"], Format::GitDiff),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+        for command in [
+            &["uv", "run"][..],
+            &["uv", "tool", "run", "pytest"],
+            &["uv", "run", "pytest", "--pdb"],
+            &["uv", "run", "--unknown-option", "value", "pytest"],
+            &["uv", "run", "-m", "pip"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
         }
@@ -1312,6 +1348,7 @@ mod tests {
             &["cargo", "r"],
             &["dotnet", "run", "--project", "App"],
             &["java", "-jar", "app.jar"],
+            &["uv", "run", "python", "app.py"],
         ] {
             assert!(may_trace(&args(command)), "{command:?}");
         }

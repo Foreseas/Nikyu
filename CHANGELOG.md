@@ -15,6 +15,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- `run` unwraps `uv run` as a general command wrapper (including `-m` / `--module`), so formats apply to the inner command the same way as for `npx` or a shell `-c` string.
 - Shorter README with a quickstart; install, MCP host setup, configuration and shell completions moved to [docs/INSTALL.md](docs/INSTALL.md), [docs/MCP.md](docs/MCP.md) and [docs/USAGE.md](docs/USAGE.md).
 - Install instructions lead with global installs and no longer need a GitHub CLI login; the broken PowerShell line is fixed.
 - [examples/mcp.json](examples/mcp.json) uses `nikyu` from PATH instead of an absolute path.
