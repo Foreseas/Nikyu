@@ -365,7 +365,11 @@ fn detect_command(args: &[OsString]) -> Format {
         return Format::Pip;
     }
     if runs_python_module(&name, &rest, "mypy") {
-        return Format::Mypy;
+        return if mypy_prints_text(&rest) {
+            Format::Mypy
+        } else {
+            Format::Raw
+        };
     }
     let first = rest
         .iter()
@@ -373,7 +377,7 @@ fn detect_command(args: &[OsString]) -> Format {
         .map(|s| s.as_ref());
     match name.as_str() {
         "tsc" => Format::Tsc,
-        "mypy" => Format::Mypy,
+        "mypy" if mypy_prints_text(&rest) => Format::Mypy,
         "eslint" if eslint_prints_stylish(&rest) => Format::Eslint,
         "pnpm"
             if first.is_some_and(|s| {
@@ -408,8 +412,10 @@ fn detect_command(args: &[OsString]) -> Format {
             Format::Yarn
         }
         "bun" if first == Some("test") => Format::Bun,
-        "vitest" if rest.iter().any(|s| s == "run") => Format::Vitest,
-        "ruff" if rest.first().is_some_and(|s| s == "check") => Format::Ruff,
+        "vitest" if rest.iter().any(|s| s == "run") && vitest_prints_text(&rest) => Format::Vitest,
+        "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
+            Format::Ruff
+        }
         "dotnet"
             if rest
                 .iter()
@@ -434,7 +440,7 @@ fn detect_command(args: &[OsString]) -> Format {
                 matches!(s, "test" | "t" | "build" | "b" | "check" | "c" | "clippy")
             }) && !rest.iter().any(|s| {
                 matches!(s.as_ref(), "--nocapture" | "--no-capture" | "--show-output")
-            }) =>
+            }) && cargo_prints_text(&rest) =>
         {
             Format::Cargo
         }
@@ -450,6 +456,49 @@ fn eslint_prints_stylish(rest: &[std::borrow::Cow<'_, str>]) -> bool {
         other => other
             .strip_prefix("--format=")
             .is_none_or(|format| format == "stylish"),
+    })
+}
+
+/// Whether every named option is absent or has a value accepted by `ok`.
+/// `--flag value` and `--flag=value` are both checked; a missing value fails.
+fn every_option_value(
+    rest: &[std::borrow::Cow<'_, str>],
+    flag: &str,
+    ok: impl Fn(&str) -> bool,
+) -> bool {
+    let eq = format!("{flag}=");
+    rest.iter().enumerate().all(|(i, s)| match s.as_ref() {
+        name if name == flag => rest.get(i + 1).is_some_and(|value| ok(value)),
+        other => other.strip_prefix(&eq).is_none_or(&ok),
+    })
+}
+
+/// Whether `ruff check` prints a human text report: no `--output-format`, or one
+/// that names `full`, `concise` or `grouped`.
+fn ruff_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    every_option_value(rest, "--output-format", |format| {
+        matches!(format, "full" | "concise" | "grouped")
+    })
+}
+
+/// Whether Cargo prints human diagnostics: no `--message-format`, or one whose
+/// comma-separated tokens all have a value and none starts with `json`.
+fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    every_option_value(rest, "--message-format", |format| {
+        !format.is_empty() && format.split(',').all(|token| !token.starts_with("json"))
+    })
+}
+
+/// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
+fn mypy_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    every_option_value(rest, "--output", |format| format == "default")
+}
+
+/// Whether `vitest run` prints a standard text report: no `--reporter`, or one
+/// that names `default`, `verbose` or `basic`.
+fn vitest_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    every_option_value(rest, "--reporter", |reporter| {
+        matches!(reporter, "default" | "verbose" | "basic")
     })
 }
 
@@ -1561,6 +1610,94 @@ mod tests {
             (&["bash", "-c", "mypy pkg"], Format::Mypy),
         ] {
             assert_eq!(detect_in(&args(command), None), format, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn structured_output_flags_keep_ruff_cargo_mypy_and_vitest_raw() {
+        for (command, format) in [
+            (&["ruff", "check"][..], Format::Ruff),
+            (
+                &["ruff", "check", "--output-format", "concise"],
+                Format::Ruff,
+            ),
+            (&["ruff", "check", "--output-format=full"], Format::Ruff),
+            (
+                &["ruff", "check", "--output-format", "grouped"],
+                Format::Ruff,
+            ),
+            (&["uv", "run", "ruff", "check"], Format::Ruff),
+            (
+                &["uv", "run", "ruff", "check", "--output-format", "concise"],
+                Format::Ruff,
+            ),
+            (&["ruff", "check", "--output-format", "json"], Format::Raw),
+            (&["ruff", "check", "--output-format=json"], Format::Raw),
+            (&["ruff", "check", "--output-format", "sarif"], Format::Raw),
+            (&["ruff", "check", "--output-format=sarif"], Format::Raw),
+            (&["ruff", "check", "--output-format", "junit"], Format::Raw),
+            (&["ruff", "check", "--output-format=junit"], Format::Raw),
+            (
+                &["ruff", "check", "--output-format", "json-lines"],
+                Format::Raw,
+            ),
+            (&["ruff", "check", "--output-format"], Format::Raw),
+            (
+                &["uv", "run", "ruff", "check", "--output-format", "json"],
+                Format::Raw,
+            ),
+            (&["cargo", "check"], Format::Cargo),
+            (
+                &["cargo", "build", "--message-format", "short"],
+                Format::Cargo,
+            ),
+            (
+                &["cargo", "clippy", "--message-format=human"],
+                Format::Cargo,
+            ),
+            (&["cargo", "check", "--message-format", "json"], Format::Raw),
+            (
+                &["cargo", "build", "--message-format=json-render-diagnostics"],
+                Format::Raw,
+            ),
+            (
+                &["cargo", "clippy", "--message-format=json-diagnostic-short"],
+                Format::Raw,
+            ),
+            (&["cargo", "test", "--message-format=json"], Format::Raw),
+            (
+                &["cargo", "test", "--message-format", "short,json"],
+                Format::Raw,
+            ),
+            (&["cargo", "check", "--message-format"], Format::Raw),
+            (&["mypy", "src"], Format::Mypy),
+            (&["python", "-m", "mypy", "src"], Format::Mypy),
+            (&["mypy", "--output", "default", "src"], Format::Mypy),
+            (&["mypy", "--output=default", "src"], Format::Mypy),
+            (&["mypy", "--output", "json", "src"], Format::Raw),
+            (&["mypy", "--output=json", "src"], Format::Raw),
+            (
+                &["python", "-m", "mypy", "--output=json", "src"],
+                Format::Raw,
+            ),
+            (
+                &["python", "-m", "mypy", "--output", "json", "src"],
+                Format::Raw,
+            ),
+            (&["mypy", "--output"], Format::Raw),
+            (&["vitest", "run"], Format::Vitest),
+            (&["vitest", "run", "--reporter", "verbose"], Format::Vitest),
+            (&["vitest", "run", "--reporter=default"], Format::Vitest),
+            (&["vitest", "run", "--reporter", "basic"], Format::Vitest),
+            (&["npx", "vitest", "run"], Format::Vitest),
+            (&["vitest", "run", "--reporter", "json"], Format::Raw),
+            (&["vitest", "run", "--reporter=junit"], Format::Raw),
+            (&["vitest", "run", "--reporter", "tap"], Format::Raw),
+            (&["vitest", "run", "--reporter=tap-flat"], Format::Raw),
+            (&["vitest", "run", "--reporter"], Format::Raw),
+            (&["npx", "vitest", "run", "--reporter=json"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
         }
     }
 
