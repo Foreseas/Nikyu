@@ -1,0 +1,57 @@
+=== RUN   TestAdd
+--- PASS: TestAdd (0.00s)
+=== RUN   TestSub
+    mathutil_test.go:12: checking subtraction
+--- PASS: TestSub (0.00s)
+=== RUN   TestTable
+=== RUN   TestTable/zero
+=== RUN   TestTable/positive
+=== RUN   TestTable/negative
+=== RUN   TestTable/mixed
+--- PASS: TestTable (0.00s)
+    --- PASS: TestTable/zero (0.00s)
+    --- PASS: TestTable/positive (0.00s)
+    --- PASS: TestTable/negative (0.00s)
+    --- PASS: TestTable/mixed (0.00s)
+=== RUN   TestParallel
+=== RUN   TestParallel/first
+=== PAUSE TestParallel/first
+=== RUN   TestParallel/second
+=== PAUSE TestParallel/second
+=== CONT  TestParallel/first
+=== CONT  TestParallel/second
+--- PASS: TestParallel (0.00s)
+    --- PASS: TestParallel/first (0.00s)
+    --- PASS: TestParallel/second (0.00s)
+=== RUN   TestSkipped
+    mathutil_test.go:54: requires external database
+--- SKIP: TestSkipped (0.00s)
+PASS
+ok  	example.com/demo/mathutil	0.002s
+=== RUN   TestHealthyOne
+--- PASS: TestHealthyOne (0.00s)
+=== RUN   TestHealthyTwo
+    failing_test.go:7: all good here
+--- PASS: TestHealthyTwo (0.00s)
+=== RUN   TestHealthyThree
+--- PASS: TestHealthyThree (0.00s)
+=== RUN   TestDiscount
+    failing_test.go:12: applying seasonal coupon
+    failing_test.go:16: discount total = 95, want 80
+--- FAIL: TestDiscount (0.00s)
+=== RUN   TestCheckout
+=== RUN   TestCheckout/valid_card
+=== RUN   TestCheckout/expired_card
+    failing_test.go:27: card expired in 2023
+    failing_test.go:28: expected ErrExpiredCard, got nil
+=== RUN   TestCheckout/empty_cart
+--- FAIL: TestCheckout (0.00s)
+    --- PASS: TestCheckout/valid_card (0.00s)
+    --- FAIL: TestCheckout/expired_card (0.00s)
+    --- PASS: TestCheckout/empty_cart (0.00s)
+=== RUN   TestSkippedFeature
+    failing_test.go:34: feature flag disabled
+--- SKIP: TestSkippedFeature (0.00s)
+FAIL
+FAIL	example.com/demo/failing	0.002s
+FAIL

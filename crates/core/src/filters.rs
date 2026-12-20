@@ -198,6 +198,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String
         Format::Tsc | Format::Eslint | Format::Mypy => {
             return diagnostics_view(input, format, policy);
         }
+        Format::GoTest => return go_test_view(input, policy),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -1434,4 +1435,183 @@ mod tests {
             "{summary_wins} {view_wins}"
         );
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GoTestOutcome {
+    Pass,
+    Fail,
+    Skip,
+}
+
+/// Whether `line` closes a package section in `go test` output.
+fn is_go_test_package_summary(line: &str) -> bool {
+    line.starts_with("ok  \t")
+        || line.starts_with("ok\t")
+        || line.starts_with("FAIL\t")
+        || line.starts_with("?   \t")
+}
+
+/// Parses a `go test -v` lifecycle line (`=== RUN`, `=== PAUSE`, `=== CONT`, `=== NAME`).
+/// Returns `(test_name, starts_active_output)`.
+fn parse_go_test_event(line: &str) -> Option<(&str, bool)> {
+    if let Some(name) = line
+        .strip_prefix("=== RUN   ")
+        .or_else(|| line.strip_prefix("=== CONT  "))
+        .or_else(|| line.strip_prefix("=== NAME  "))
+    {
+        return (!name.is_empty()).then_some((name, true));
+    }
+    if let Some(name) = line.strip_prefix("=== PAUSE ") {
+        return (!name.is_empty()).then_some((name, false));
+    }
+    None
+}
+
+/// Parses an optionally 4-space-indented `--- PASS:`, `--- FAIL:` or `--- SKIP:` line.
+fn parse_go_test_result(line: &str) -> Option<(GoTestOutcome, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    if !(line.len() - trimmed.len()).is_multiple_of(4) {
+        return None;
+    }
+    let (outcome, rest) = if let Some(rest) = trimmed.strip_prefix("--- PASS: ") {
+        (GoTestOutcome::Pass, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("--- FAIL: ") {
+        (GoTestOutcome::Fail, rest)
+    } else {
+        let rest = trimmed.strip_prefix("--- SKIP: ")?;
+        (GoTestOutcome::Skip, rest)
+    };
+    let (name, duration) = rest.rsplit_once(" (")?;
+    if name.is_empty() || !duration.ends_with(')') {
+        return None;
+    }
+    Some((outcome, name))
+}
+
+/// Whether `line` is a standard 4-space-indented `t.Log` line (`    foo_test.go:12: ...`)
+/// with no failure or panic markers.
+fn is_go_test_log_line(line: &str) -> bool {
+    if !line.starts_with("    ") {
+        return false;
+    }
+    let rest = line.trim_start_matches(' ');
+    if rest.contains("Error Trace") || rest.contains("FAIL") || rest.contains("panic:") {
+        return false;
+    }
+    let Some((loc, _)) = rest.split_once(": ") else {
+        return false;
+    };
+    let Some((file, lineno)) = loc.rsplit_once(':') else {
+        return false;
+    };
+    file.ends_with(".go")
+        && !file.contains(['/', '\\'])
+        && !file.chars().any(char::is_whitespace)
+        && !lineno.is_empty()
+        && lineno.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Omits passing test lifecycle lines (`=== RUN`, `=== PAUSE`, `=== CONT`, `--- PASS:`)
+/// and unambiguous `t.Log` lines of passing tests from `go test -v` output.
+///
+/// Processed per package chunk in two linear passes without indexing all lines, so memory
+/// stays proportional to the input size. Failures, skips, panics, stack traces, build
+/// errors, package summaries, protected lines and unrecognized output stay byte-exact.
+fn go_test_view(input: &str, policy: &Policy) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0usize;
+    let mut chunk_start = 0usize;
+    let mut chunk_first_line = 1usize;
+    let mut pos = 0usize;
+
+    for (line_no, raw) in (1usize..).zip(input.split_inclusive('\n')) {
+        pos += raw.len();
+        let line = strip(raw);
+        let at_end = pos == input.len();
+        if is_go_test_package_summary(line) || at_end {
+            let chunk = &input[chunk_start..pos];
+            removed += compact_go_test_chunk(chunk, chunk_first_line, policy, &mut out);
+            chunk_start = pos;
+            chunk_first_line = line_no + 1;
+        }
+    }
+    (out, removed)
+}
+
+fn compact_go_test_chunk(
+    chunk: &str,
+    first_line: usize,
+    policy: &Policy,
+    out: &mut String,
+) -> usize {
+    let mut passed = HashSet::new();
+    let mut non_passed = HashSet::new();
+
+    for raw in chunk.split_inclusive('\n') {
+        if let Some((outcome, name)) = parse_go_test_result(strip(raw)) {
+            match outcome {
+                GoTestOutcome::Pass => {
+                    passed.insert(name);
+                }
+                GoTestOutcome::Fail | GoTestOutcome::Skip => {
+                    non_passed.insert(name);
+                }
+            }
+        }
+    }
+    for name in &non_passed {
+        passed.remove(name);
+    }
+    if passed.is_empty() {
+        out.push_str(chunk);
+        return 0;
+    }
+
+    let mut removed = 0usize;
+    let mut current_test: Option<&str> = None;
+    for (offset, raw) in chunk.split_inclusive('\n').enumerate() {
+        let line_no = first_line + offset;
+        let line = strip(raw);
+        if policy.protects(line_no, raw) {
+            if let Some((name, active)) = parse_go_test_event(line) {
+                current_test = active.then_some(name);
+            } else if parse_go_test_result(line).is_some()
+                || is_go_test_package_summary(line)
+                || line == "PASS"
+                || line == "FAIL"
+                || line.starts_with("panic:")
+            {
+                current_test = None;
+            }
+            out.push_str(raw);
+            continue;
+        }
+        if let Some((name, active)) = parse_go_test_event(line) {
+            current_test = active.then_some(name);
+            if passed.contains(name) {
+                removed += 1;
+                continue;
+            }
+        } else if let Some((outcome, name)) = parse_go_test_result(line) {
+            current_test = None;
+            if outcome == GoTestOutcome::Pass && passed.contains(name) {
+                removed += 1;
+                continue;
+            }
+        } else if is_go_test_package_summary(line)
+            || line == "PASS"
+            || line == "FAIL"
+            || line.starts_with("panic:")
+        {
+            current_test = None;
+        } else if current_test.is_some_and(|name| passed.contains(name))
+            && is_go_test_log_line(line)
+        {
+            removed += 1;
+            continue;
+        }
+        out.push_str(raw);
+    }
+    removed
 }

@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- New `go-test` format and `run` auto-detection for `go test` (keeping `go test -json` raw): omits passing test lifecycle and `t.Log` lines while preserving failures, skips, panics, build errors and package summaries.
 - `run` unwraps `npm exec`, `yarn exec`, `pnpm dlx`, `yarn dlx` and `bun x` by the inner command they start, the same way as for `npx`, `bunx` and `pnpm exec`.
 - New `dotnet` format for `dotnet build`, `test`, `publish` and `pack`: omits restore chatter, passing-test lines and the second copy of each MSBuild diagnostic repeated below the build result.
 - New `pnpm`, `yarn`, `bun`, `tsc`, `eslint` and `mypy` formats: pnpm progress lines except the last, grouped yarn classic deprecation warnings, passing bun tests, and repeated tsc, eslint (stylish) and mypy messages as one line that names every location.

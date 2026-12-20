@@ -1,0 +1,47 @@
+=== RUN   TestAdd
+--- PASS: TestAdd (0.00s)
+=== RUN   TestSub
+    mathutil_test.go:12: checking subtraction
+--- PASS: TestSub (0.00s)
+=== RUN   TestTable
+=== RUN   TestTable/zero
+=== RUN   TestTable/positive
+=== RUN   TestTable/negative
+=== RUN   TestTable/mixed
+--- PASS: TestTable (0.00s)
+    --- PASS: TestTable/zero (0.00s)
+    --- PASS: TestTable/positive (0.00s)
+    --- PASS: TestTable/negative (0.00s)
+    --- PASS: TestTable/mixed (0.00s)
+=== RUN   TestParallel
+=== RUN   TestParallel/first
+=== PAUSE TestParallel/first
+=== RUN   TestParallel/second
+=== PAUSE TestParallel/second
+=== CONT  TestParallel/first
+=== CONT  TestParallel/second
+--- PASS: TestParallel (0.00s)
+    --- PASS: TestParallel/first (0.00s)
+    --- PASS: TestParallel/second (0.00s)
+=== RUN   TestSkipped
+    mathutil_test.go:54: requires external database
+--- SKIP: TestSkipped (0.00s)
+PASS
+ok  	example.com/demo/mathutil	0.003s
+=== RUN   TestCreateOrder
+--- PASS: TestCreateOrder (0.00s)
+=== RUN   TestCancelOrder
+--- PASS: TestCancelOrder (0.00s)
+=== RUN   TestTotal
+=== RUN   TestTotal/empty
+=== RUN   TestTotal/single
+=== RUN   TestTotal/discount
+=== RUN   TestTotal/tax
+--- PASS: TestTotal (0.00s)
+    --- PASS: TestTotal/empty (0.00s)
+    --- PASS: TestTotal/single (0.00s)
+    --- PASS: TestTotal/discount (0.00s)
+    --- PASS: TestTotal/tax (0.00s)
+PASS
+ok  	example.com/demo/orders	0.002s
+?   	example.com/demo/empty	[no test files]

@@ -1,0 +1,4 @@
+# example.com/demo/broken [example.com/demo/broken.test]
+broken/broken_test.go:6:7: undefined: undefinedSymbol
+FAIL	example.com/demo/broken [build failed]
+FAIL

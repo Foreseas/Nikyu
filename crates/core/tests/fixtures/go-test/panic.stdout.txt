@@ -1,0 +1,22 @@
+=== RUN   TestBeforeCrash
+--- PASS: TestBeforeCrash (0.00s)
+=== RUN   TestNilPointer
+--- FAIL: TestNilPointer (0.00s)
+panic: runtime error: invalid memory address or nil pointer dereference [recovered, repanicked]
+[signal SIGSEGV: segmentation violation code=0x1 addr=0x0 pc=0x543862]
+
+goroutine 19 [running]:
+testing.tRunner.func1.2({0x6b52d0, 0x6ed000})
+	testing/testing.go:2125 +0x232
+testing.tRunner.func1()
+	testing/testing.go:2128 +0x329
+panic({0x6b52d0?, 0x6ed000?})
+	runtime/panic.go:859 +0x125
+example.com/demo/crash.TestNilPointer(0x2a29061de488?)
+	example.com/demo/crash/crash_test.go:9 +0x2
+testing.tRunner(0x2a29061de488, 0x6d2dd8)
+	testing/testing.go:2195 +0xea
+created by testing.(*T).Run in goroutine 1
+	testing/testing.go:2260 +0x4d4
+FAIL	example.com/demo/crash	0.004s
+FAIL

@@ -37,6 +37,7 @@ pub enum Format {
     Tsc,
     Eslint,
     Mypy,
+    GoTest,
 }
 
 impl std::str::FromStr for Format {
@@ -63,8 +64,9 @@ impl std::str::FromStr for Format {
             "tsc" => Ok(Self::Tsc),
             "eslint" => Ok(Self::Eslint),
             "mypy" => Ok(Self::Mypy),
+            "go-test" => Ok(Self::GoTest),
             _ => Err(format!(
-                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy"
+                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy, go-test"
             )),
         }
     }

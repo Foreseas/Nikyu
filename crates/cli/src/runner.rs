@@ -433,6 +433,9 @@ fn detect_command(args: &[OsString]) -> Format {
         "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
             Format::Ruff
         }
+        "go" if rest.first().is_some_and(|s| s == "test") && go_test_prints_text(&rest) => {
+            Format::GoTest
+        }
         "dotnet"
             if rest
                 .iter()
@@ -509,6 +512,18 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
 fn mypy_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--output", |format| format == "default")
+}
+
+/// Whether `go test` prints human text rather than JSON events (`-json`).
+fn go_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    rest.iter()
+        .take_while(|s| !matches!(s.as_ref(), "-args" | "--"))
+        .all(|s| {
+            !matches!(s.as_ref(), "-json" | "--json")
+                && s.strip_prefix("-json=")
+                    .or_else(|| s.strip_prefix("--json="))
+                    .is_none_or(|v| matches!(v, "false" | "0"))
+        })
 }
 
 /// Whether `vitest run` prints a standard text report: no `--reporter`, or one
@@ -2049,6 +2064,37 @@ mod tests {
             );
             assert_eq!(result.unwrap_err().kind(), kind);
             assert_eq!(calls, 1);
+        }
+    }
+
+    #[test]
+    fn detects_go_test_and_leaves_json_and_other_go_subcommands_raw() {
+        for (command, expected) in [
+            (&["go", "test"][..], Format::GoTest),
+            (&["go", "test", "-v", "./..."], Format::GoTest),
+            (
+                &["go.exe", "test", "-count=1", "-v", "./pkg/..."],
+                Format::GoTest,
+            ),
+            (
+                &["/usr/local/bin/go", "test", "-v", "./..."],
+                Format::GoTest,
+            ),
+            (&["sh", "-c", "go test -v ./..."], Format::GoTest),
+            (&["bash", "-c", "go test ./..."], Format::GoTest),
+            (
+                &["go", "test", "-json=false", "-v", "./..."],
+                Format::GoTest,
+            ),
+            (&["go", "test", "-json", "./..."], Format::Raw),
+            (&["go", "test", "--json", "./..."], Format::Raw),
+            (&["go", "test", "-json=true", "./..."], Format::Raw),
+            (&["sh", "-c", "go test -json ./..."], Format::Raw),
+            (&["go", "build", "./..."], Format::Raw),
+            (&["go", "run", "."], Format::Raw),
+            (&["go", "vet", "./..."], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
     }
 }
