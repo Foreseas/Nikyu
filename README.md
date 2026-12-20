@@ -14,7 +14,7 @@ nikyu read HANDLE --lines 80:130         # recover the exact original (the handl
 nikyu stats                              # local metrics per encoding
 ```
 
-Windows, Linux and macOS install commands (prebuilt binaries with checksums, update, build requirements): [docs/INSTALL.md](docs/INSTALL.md).
+Prebuilt global installers (`scripts/install.sh` for Linux/macOS, `scripts/install.ps1` for Windows), manual checksums, update and build requirements: [docs/INSTALL.md](docs/INSTALL.md).
 
 ## What it does
 

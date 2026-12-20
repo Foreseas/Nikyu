@@ -409,7 +409,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 ctx.tokenizer.count_kind()
             )?;
             out!(
-                "Formats: raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy"
+                "Formats: raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy, go-test"
             )?;
             out!("MCP: confined file access and recovery, no command execution")?;
             out!(

@@ -4,29 +4,13 @@ Nikyu is one binary named `nikyu`. Install it once, globally, and use it in any 
 
 ## Windows (PowerShell)
 
-**Prebuilt binary** (no Rust needed). The release is public, so no login or GitHub CLI is required. This downloads the archive, verifies its SHA-256 against `SHA256SUMS`, installs `nikyu.exe` into `%LOCALAPPDATA%\Programs\nikyu` and puts that folder on your user PATH:
+**Install script** (prebuilt binary, no Rust needed; verifies SHA-256 against `SHA256SUMS`, installs `nikyu.exe` into `%LOCALAPPDATA%\nikyu\bin` and adds it to your user PATH):
 
 ```powershell
-$v    = (Invoke-RestMethod https://api.github.com/repos/Foreseas/Nikyu/releases/latest).tag_name.TrimStart('v')
-$name = "nikyu-$v-x86_64-pc-windows-msvc"
-$base = "https://github.com/Foreseas/Nikyu/releases/download/v$v"
-$tmp  = Join-Path $env:TEMP "nikyu-$v"
-New-Item -ItemType Directory -Force $tmp | Out-Null
-Invoke-WebRequest "$base/$name.zip" -OutFile "$tmp\$name.zip"
-Invoke-WebRequest "$base/SHA256SUMS" -OutFile "$tmp\SHA256SUMS"
-$want = ((Select-String -Path "$tmp\SHA256SUMS" -Pattern "$name.zip" -SimpleMatch).Line -split '\s+')[0]
-$have = (Get-FileHash "$tmp\$name.zip" -Algorithm SHA256).Hash.ToLower()
-if ($have -ne $want) { throw "SHA-256 mismatch: expected $want, got $have" }
-Expand-Archive "$tmp\$name.zip" -DestinationPath $tmp -Force
-$dir = Join-Path $env:LOCALAPPDATA 'Programs\nikyu'
-New-Item -ItemType Directory -Force $dir | Out-Null
-Copy-Item "$tmp\$name\nikyu.exe" $dir -Force
-$userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-if (($userPath -split ';') -notcontains $dir) {
-    [Environment]::SetEnvironmentVariable('Path', "$dir;$userPath", 'User')
-}
-& "$dir\nikyu.exe" --version                  # new terminals find plain nikyu
+irm https://raw.githubusercontent.com/Foreseas/Nikyu/main/scripts/install.ps1 | iex
 ```
+
+To pin a version or custom folder, download [scripts/install.ps1](../scripts/install.ps1) and pass `-Version 0.1.1` or `-InstallDir C:\tools\nikyu` (or set `NIKYU_VERSION` / `NIKYU_INSTALL_DIR`).
 
 **From source** with Cargo (see the [build requirements](#build-requirements-for-source-installs)):
 
@@ -39,7 +23,19 @@ Cargo installs `nikyu.exe` into `%USERPROFILE%\.cargo\bin`, which rustup already
 
 ## Linux and macOS (sh)
 
-Prebuilt binary; pick `T` for your platform (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` or `x86_64-apple-darwin`):
+**Install script** (prebuilt binary, no Rust needed; detects OS/architecture, verifies SHA-256 against `SHA256SUMS`, installs into `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Foreseas/Nikyu/main/scripts/install.sh | sh
+```
+
+Options: `--version 0.1.1`, `--dir /usr/local/bin`, `--target TRIPLE` (or `NIKYU_VERSION`, `NIKYU_INSTALL_DIR`, `NIKYU_TARGET`). Example:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/Foreseas/Nikyu/main/scripts/install.sh | sh -s -- --dir "$HOME/.local/bin"
+```
+
+**Manual download** (replace `T` with one of `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`):
 
 ```sh
 V=$(curl -fsSL https://api.github.com/repos/Foreseas/Nikyu/releases/latest | sed -n 's/.*"tag_name": *"v\([^"]*\)".*/\1/p')
@@ -52,14 +48,21 @@ mkdir -p ~/.local/bin && cp "nikyu-$V-$T/nikyu" ~/.local/bin/   # ~/.local/bin m
 nikyu --version
 ```
 
-From source: `cargo install --git https://github.com/Foreseas/Nikyu --locked nikyu` (installs into `~/.cargo/bin`).
+**From source:** `cargo install --git https://github.com/Foreseas/Nikyu --locked nikyu` (installs into `~/.cargo/bin`).
 
-The binaries are built by `.github/workflows/release.yml` when a `v*` tag is pushed. macOS may quarantine a downloaded binary; `xattr -d com.apple.quarantine ~/.local/bin/nikyu` clears it.
+Prebuilt archives are produced by `.github/workflows/release.yml` for Windows x64 (`x86_64-pc-windows-msvc`), Linux x64 (`x86_64-unknown-linux-gnu` and static `x86_64-unknown-linux-musl`), Linux arm64 (`aarch64-unknown-linux-gnu`), macOS arm64 (`aarch64-apple-darwin`) and macOS x64 (`x86_64-apple-darwin`). macOS may quarantine a downloaded binary; `xattr -d com.apple.quarantine ~/.local/bin/nikyu` clears it.
+
+## Verify
+
+```sh
+nikyu --version
+nikyu doctor
+```
 
 ## Update
 
+- Prebuilt binary: re-run the install script; it replaces the installed binary.
 - Source install: `cargo install --git https://github.com/Foreseas/Nikyu --locked --force nikyu`
-- Prebuilt binary: run the same download commands again; they replace the installed binary.
 
 ## Build requirements for source installs
 
