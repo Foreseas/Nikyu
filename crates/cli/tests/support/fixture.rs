@@ -91,6 +91,21 @@ fn main() {
             );
             std::process::exit(1);
         }
+        "test" if args.get(1).is_some_and(|a| a == "-v") => {
+            // Real `go test -v` output with passing and failing tests, on stdout.
+            print!(
+                "{}",
+                include_str!("../../../core/tests/fixtures/go-test/fail-verbose.stdout.txt")
+            );
+            std::process::exit(1);
+        }
+        "test" if args.get(1).is_some_and(|a| a == "-json") => {
+            // Structured output must stay raw even when lines resemble verbose output.
+            print!(
+                "{}",
+                include_str!("../../../core/tests/fixtures/go-test/pass-verbose.stdout.txt")
+            );
+        }
         "test" => {
             // Real `dotnet test` output with two failing tests, on stdout.
             print!(

@@ -1400,3 +1400,172 @@ fn read_rejects_traversal_handles_and_invalid_line_ranges() {
         assert!(!out.status.success(), "expected failure for --lines {spec}");
     }
 }
+
+#[test]
+fn count_handles_file_stdin_json_and_missing_file() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let sample = root.path().join("sample.txt");
+    let text = "hello world from nikyu\nsecond line\n";
+    std::fs::write(&sample, text).unwrap();
+
+    let plain = nikyu(root.path())
+        .args(["count"])
+        .arg(&sample)
+        .output()
+        .unwrap();
+    assert!(plain.status.success());
+    let plain_out = String::from_utf8(plain.stdout).unwrap();
+    assert!(
+        plain_out.contains("text tokens (Cl100kBase, exact-text-encoding)"),
+        "{plain_out}"
+    );
+
+    let mut child = nikyu(root.path())
+        .args(["count", "-", "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(text.as_bytes())
+        .unwrap();
+    let json_out = child.wait_with_output().unwrap();
+    assert!(json_out.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(parsed["bytes"], text.len());
+    assert!(parsed["text_tokens"].as_u64().unwrap() > 0);
+    assert_eq!(parsed["count_kind"], "exact-text-encoding");
+
+    let missing = nikyu(root.path())
+        .args(["count"])
+        .arg(root.path().join("does-not-exist.txt"))
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(
+        String::from_utf8_lossy(&missing.stderr).contains("cannot open"),
+        "{}",
+        String::from_utf8_lossy(&missing.stderr)
+    );
+}
+
+#[test]
+fn compact_json_stats_and_prune_contracts() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture_path = format!(
+        "{}/../core/tests/fixtures/go-test/pass-verbose.stdout.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+
+    let compacted = nikyu(root.path())
+        .args(["compact", "--format", "go-test", "--json", &fixture_path])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    assert_eq!(parsed["report"]["version"], "nikyu/1");
+    assert_eq!(parsed["report"]["format"], "go-test");
+    assert_eq!(parsed["report"]["changed"], true);
+    assert!(parsed["source"].as_str().unwrap().len() == 32);
+    assert!(
+        parsed["report"]["emitted_tokens"].as_u64().unwrap()
+            < parsed["report"]["original_tokens"].as_u64().unwrap()
+    );
+
+    let stats_json = nikyu(root.path())
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(stats_json.status.success());
+    let stats: serde_json::Value = serde_json::from_slice(&stats_json.stdout).unwrap();
+    assert_eq!(stats["records"], 1);
+    assert_eq!(stats["compactions"], 1);
+
+    let stats_plain = nikyu(root.path()).arg("stats").output().unwrap();
+    assert!(stats_plain.status.success());
+    let plain_out = String::from_utf8(stats_plain.stdout).unwrap();
+    assert!(
+        plain_out.contains("Recorded outputs: 1 | Compacted: 1"),
+        "{plain_out}"
+    );
+
+    let prune = nikyu(root.path()).arg("prune").output().unwrap();
+    assert!(prune.status.success());
+    assert!(
+        String::from_utf8(prune.stdout)
+            .unwrap()
+            .contains("Removed 0 expired records.")
+    );
+
+    let missing = nikyu(root.path())
+        .args(["compact", "--format", "logs"])
+        .arg(root.path().join("missing.log"))
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+    assert!(String::from_utf8_lossy(&missing.stderr).contains("cannot open"));
+}
+
+#[test]
+fn run_compacts_go_test_directly_through_env_and_leaves_json_raw() {
+    let root = tempfile::tempdir().unwrap();
+    let go = renamed_fixture(root.path(), "go");
+    let fail_original =
+        include_bytes!("../../core/tests/fixtures/go-test/fail-verbose.stdout.txt").to_vec();
+    let pass_original =
+        include_bytes!("../../core/tests/fixtures/go-test/pass-verbose.stdout.txt").to_vec();
+
+    // Direct go test -v
+    let direct = nikyu(root.path())
+        .args(["run", "--"])
+        .arg(&go)
+        .args(["test", "-v", "./..."])
+        .output()
+        .unwrap();
+    assert_eq!(direct.status.code(), Some(1));
+    let direct_out = String::from_utf8(direct.stdout).unwrap();
+    assert!(direct_out.starts_with("[nikyu: "), "{direct_out}");
+    assert!(!direct_out.contains("--- PASS:"), "{direct_out}");
+    assert!(
+        direct_out.contains("--- FAIL: TestDiscount"),
+        "{direct_out}"
+    );
+    let recovered = nikyu(root.path())
+        .args(["read", &handles(&direct_out)[0]])
+        .output()
+        .unwrap();
+    assert_eq!(recovered.stdout, fail_original);
+
+    // Through env CI=1 ... wrapper on Unix
+    #[cfg(unix)]
+    {
+        let wrapped = nikyu(root.path())
+            .args(["run", "--", "env", "CI=1"])
+            .arg(&go)
+            .args(["test", "-v", "./..."])
+            .output()
+            .unwrap();
+        assert_eq!(wrapped.status.code(), Some(1));
+        let wrapped_out = String::from_utf8(wrapped.stdout).unwrap();
+        assert!(wrapped_out.starts_with("[nikyu: "), "{wrapped_out}");
+        assert!(!wrapped_out.contains("--- PASS:"), "{wrapped_out}");
+        assert!(
+            wrapped_out.contains("--- FAIL: TestDiscount"),
+            "{wrapped_out}"
+        );
+    }
+
+    // go test -json stays completely raw
+    let raw = nikyu(root.path())
+        .args(["run", "--"])
+        .arg(&go)
+        .args(["test", "-json", "./..."])
+        .output()
+        .unwrap();
+    assert!(raw.status.success());
+    assert_eq!(raw.stdout, pass_original);
+}
