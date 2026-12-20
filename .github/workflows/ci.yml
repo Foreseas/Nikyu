@@ -21,6 +21,15 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Lint
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - name: Docs
+        shell: bash
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps --locked
+      - name: Check install script
+        if: runner.os == 'Linux'
+        shell: bash
+        run: sh -n scripts/install.sh
       - name: Test
         run: cargo test --workspace --all-features --locked
       - name: Build
