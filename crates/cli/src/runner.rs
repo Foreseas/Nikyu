@@ -1038,7 +1038,7 @@ pub fn run(
     command.wrap(process_wrap::std::ProcessGroup::leader());
     #[cfg(windows)]
     command.wrap(process_wrap::std::JobObject);
-    let mut child = match command.spawn() {
+    let mut child = match spawn_retrying_busy(|| command.spawn(), thread::sleep) {
         Ok(child) => child,
         Err(e) => {
             nikyu_store::warn!("could not launch {:?}: {e}", args[0]);
@@ -1129,6 +1129,34 @@ pub fn run(
     } else {
         code
     })
+}
+
+/// Maximum number of extra spawn attempts after a transient `ExecutableFileBusy`.
+const SPAWN_BUSY_RETRIES: u32 = 5;
+
+/// Runs `spawn` and retries it with a short backoff while it fails with
+/// `ExecutableFileBusy` (`ETXTBSY` on Linux). That error means no process was
+/// started: another thread still holds a write handle to a freshly written
+/// executable, typically inherited by a concurrent fork. Every other error,
+/// and any success, is returned at once, so a started process is never
+/// started again.
+fn spawn_retrying_busy<T>(
+    mut spawn: impl FnMut() -> io::Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> io::Result<T> {
+    let mut retries = 0;
+    loop {
+        match spawn() {
+            Err(e)
+                if e.kind() == io::ErrorKind::ExecutableFileBusy
+                    && retries < SPAWN_BUSY_RETRIES =>
+            {
+                retries += 1;
+                sleep(Duration::from_millis(10 + 2 * u64::from(retries)));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1965,5 +1993,62 @@ mod tests {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         write_streams(&parts, &mut stdout, &mut stderr).unwrap();
         assert_eq!((stdout, stderr), (b"a".to_vec(), b"b".to_vec()));
+    }
+
+    #[test]
+    fn spawn_retries_a_busy_executable_until_it_is_free() {
+        let mut calls = 0;
+        let mut slept = Vec::new();
+        let result = super::spawn_retrying_busy(
+            || {
+                calls += 1;
+                if calls <= 3 {
+                    Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+                } else {
+                    Ok(calls)
+                }
+            },
+            |d| slept.push(d),
+        );
+        assert_eq!(result.unwrap(), 4);
+        assert_eq!(slept.len(), 3);
+    }
+
+    #[test]
+    fn spawn_gives_up_on_a_busy_executable_after_the_limit() {
+        let mut calls = 0;
+        let mut total = std::time::Duration::ZERO;
+        let result: std::io::Result<()> = super::spawn_retrying_busy(
+            || {
+                calls += 1;
+                Err(std::io::Error::from(std::io::ErrorKind::ExecutableFileBusy))
+            },
+            |d| total += d,
+        );
+        assert_eq!(
+            result.unwrap_err().kind(),
+            std::io::ErrorKind::ExecutableFileBusy
+        );
+        assert_eq!(calls, 1 + super::SPAWN_BUSY_RETRIES);
+        assert!(total <= std::time::Duration::from_millis(150), "{total:?}");
+    }
+
+    #[test]
+    fn spawn_does_not_retry_other_errors() {
+        for kind in [
+            std::io::ErrorKind::NotFound,
+            std::io::ErrorKind::PermissionDenied,
+        ] {
+            let mut calls = 0;
+            let result: std::io::Result<()> = super::spawn_retrying_busy(
+                || {
+                    calls += 1;
+                    Err(std::io::Error::from(kind))
+                },
+                |_| panic!("must not sleep"),
+            );
+            assert_eq!(result.unwrap_err().kind(), kind);
+            assert_eq!(calls, 1);
+        }
     }
 }
