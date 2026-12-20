@@ -48,8 +48,9 @@ fn resolve(args: &[OsString], dir: Option<&Path>) -> Vec<OsString> {
     command
 }
 
-/// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx`, `pnpm exec` or
-/// `uv run` starts, if there is exactly one.
+/// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx`, `npm exec`,
+/// `yarn exec`, `pnpm exec`, `pnpm dlx`, `yarn dlx`, `bun x` or `uv run` starts, if
+/// there is exactly one.
 fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>> {
     let name = program_name(args.first()?);
     let rest: Vec<String> = args[1..]
@@ -102,7 +103,22 @@ fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>>
             simple_words(&script.join(" "), false)?
         }
         "npx" | "bunx" => runner_words(&rest)?,
-        "pnpm" if rest.first().is_some_and(|s| s == "exec") => runner_words(&rest[1..])?,
+        "npm" if rest.first().is_some_and(|s| s == "exec") => runner_words(&rest[1..])?,
+        "pnpm"
+            if rest
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "exec" | "dlx")) =>
+        {
+            runner_words(&rest[1..])?
+        }
+        "yarn"
+            if rest
+                .first()
+                .is_some_and(|s| matches!(s.as_str(), "exec" | "dlx")) =>
+        {
+            runner_words(&rest[1..])?
+        }
+        "bun" if rest.first().is_some_and(|s| s == "x") => runner_words(&rest[1..])?,
         "npm" | "pnpm" | "yarn" | "bun" => package_script_words(&name, &rest, dir?)?,
         "uv" => uv_run_words(&rest)?,
         _ => return None,
@@ -267,8 +283,9 @@ fn package_script(dir: &Path, name: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The command after the flags of `npx`, `bunx` or `pnpm exec`. Only flags without a
-/// value are skipped; any other flag means the command is not found reliably.
+/// The command after the flags of `npx`, `bunx`, `npm exec`, `yarn exec`, `pnpm exec`,
+/// `pnpm dlx`, `yarn dlx` or `bun x`. Only flags without a value are skipped; any other
+/// flag means the command is not found reliably.
 fn runner_words(rest: &[String]) -> Option<Vec<String>> {
     let command = rest.iter().position(|s| {
         !matches!(
@@ -1565,6 +1582,36 @@ mod tests {
     }
 
     #[test]
+    fn exec_dlx_and_bun_x_wrappers_are_judged_by_the_command_they_start() {
+        for (command, format) in [
+            (&["npm", "exec", "--", "vitest", "run"][..], Format::Vitest),
+            (&["npm", "exec", "-y", "--", "tsc", "--noEmit"], Format::Tsc),
+            (&["yarn", "exec", "vitest", "run"], Format::Vitest),
+            (&["yarn", "exec", "eslint", "."], Format::Eslint),
+            (&["pnpm", "dlx", "tsc", "--noEmit"], Format::Tsc),
+            (&["yarn", "dlx", "vitest", "run"], Format::Vitest),
+            (&["bun", "x", "vitest", "run"], Format::Vitest),
+            (&["bun", "x", "--yes", "tsc", "-p", "."], Format::Tsc),
+            (&["bash", "-c", "npm exec -- vitest run"], Format::Vitest),
+            (&["bash", "-c", "bun x tsc --noEmit"], Format::Tsc),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+        for command in [
+            &["npm", "exec", "-w", "web", "--", "vitest", "run"][..],
+            &["npm", "exec", "-c", "vitest run"],
+            &["pnpm", "dlx", "--package=foo", "vitest", "run"],
+            &["yarn", "dlx", "-p", "typescript", "tsc"],
+            &["pnpm", "--filter", "web", "exec", "vitest", "run"],
+            &["npm", "exec", "--", "tsc", "-w"],
+            &["bun", "x", "vitest", "run", "--watch"],
+            &["yarn", "exec", "eslint", ".", "-f", "json"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
     fn program_names_split_windows_and_unix_paths_on_every_host() {
         for (program, name) in [
             (r"C:\tools\dotnet.exe", "dotnet"),
@@ -1800,6 +1847,9 @@ mod tests {
     fn programs_that_may_end_in_a_trace_are_found_through_a_wrapper() {
         assert!(may_trace(&args(&["bash", "-c", "python app.py"])));
         assert!(may_trace(&args(&["npx", "tsx", "main.ts"])));
+        assert!(may_trace(&args(&["npm", "exec", "--", "node", "app.js"])));
+        assert!(may_trace(&args(&["yarn", "exec", "tsx", "app.ts"])));
+        assert!(may_trace(&args(&["bun", "x", "node", "app.js"])));
         assert!(!may_trace(&args(&["bash", "-c", "node server.js --watch"])));
         assert!(!may_trace(&args(&["bash", "-c", "python"])));
         assert!(!may_trace(&args(&[

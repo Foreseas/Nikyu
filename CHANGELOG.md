@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `run` unwraps `npm exec`, `yarn exec`, `pnpm dlx`, `yarn dlx` and `bun x` by the inner command they start, the same way as for `npx`, `bunx` and `pnpm exec`.
 - New `dotnet` format for `dotnet build`, `test`, `publish` and `pack`: omits restore chatter, passing-test lines and the second copy of each MSBuild diagnostic repeated below the build result.
 - New `pnpm`, `yarn`, `bun`, `tsc`, `eslint` and `mypy` formats: pnpm progress lines except the last, grouped yarn classic deprecation warnings, passing bun tests, and repeated tsc, eslint (stylish) and mypy messages as one line that names every location.
 - `run` follows the `package.json` script that `npm test`, `npm run <script>`, `pnpm`, `yarn` or `bun run <script>` starts and uses the format of the command it runs, unless a directory or workspace option is given.
