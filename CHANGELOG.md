@@ -27,6 +27,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- `nikyu_store::lines` avoids integer overflow on extreme line ranges (such as `1:usize::MAX`), and `Store::stats` uses saturating arithmetic.
+- MCP stdio server ignores blank lines on stdin and treats `"arguments": null` in `tools/call` the same as an omitted object.
 - `run` retries launching a program a few times when Linux reports `ETXTBSY` for a freshly written executable, instead of failing with exit code 126.
 - `run` keeps `ruff check`, `cargo`, `mypy` and `vitest run` output raw when a structured or non-text format is requested (`--output-format json`, `--message-format json`, `--output json`, `--reporter json` and similar).
 - `run` no longer treats every `-w` as watch or workspace: Git `-w` (`--ignore-all-space`) and `uv run -w` (`--with`) use their normal formats again; `-w` still forces raw passthrough on tools where it means watch or workspace.

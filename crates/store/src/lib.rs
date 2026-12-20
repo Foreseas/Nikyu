@@ -661,13 +661,23 @@ impl Store {
             }
             stats.records += 1;
             stats.compactions += usize::from(record.report.changed);
-            stats.original_bytes += record.report.original_bytes;
-            stats.emitted_bytes += record.report.emitted_bytes;
+            stats.original_bytes = stats
+                .original_bytes
+                .saturating_add(record.report.original_bytes);
+            stats.emitted_bytes = stats
+                .emitted_bytes
+                .saturating_add(record.report.emitted_bytes);
             let label = format!("{:?}/{}", record.report.tokenizer, record.report.count_kind);
             let totals = stats.by_encoding.entry(label).or_default();
-            totals.original_tokens += record.report.original_tokens;
-            totals.emitted_tokens += record.report.emitted_tokens;
-            totals.saved_tokens += record.report.saved_tokens();
+            totals.original_tokens = totals
+                .original_tokens
+                .saturating_add(record.report.original_tokens);
+            totals.emitted_tokens = totals
+                .emitted_tokens
+                .saturating_add(record.report.emitted_tokens);
+            totals.saved_tokens = totals
+                .saved_tokens
+                .saturating_add(record.report.saved_tokens());
         }
         Ok(stats)
     }
@@ -861,7 +871,7 @@ pub fn lines(text: &str, start: usize, end: usize) -> Result<String> {
     let selected: String = text
         .split_inclusive('\n')
         .skip(start - 1)
-        .take(end - start + 1)
+        .take((end - start).saturating_add(1))
         .collect();
     if selected.is_empty() {
         bail!(

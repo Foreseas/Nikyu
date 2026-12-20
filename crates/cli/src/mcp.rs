@@ -179,10 +179,10 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
             if !matches!(name, "nikyu_file" | "nikyu_read" | "nikyu_stats") {
                 return Some(error(id, -32602, "unknown tool"));
             }
-            let args = message
-                .pointer("/params/arguments")
-                .cloned()
-                .unwrap_or_else(|| json!({}));
+            let args = match message.pointer("/params/arguments") {
+                Some(v) if !v.is_null() => v.clone(),
+                _ => json!({}),
+            };
             match call(ctx, root, name, args) {
                 Ok(text) => json!({"content":[{"type":"text","text":text}],"isError":false}),
                 Err(e) => {
@@ -233,6 +233,8 @@ pub fn serve(ctx: &Context, root: &Path) -> Result<()> {
             ))
         } else if line.is_empty() {
             break;
+        } else if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
         } else {
             match serde_json::from_slice(&line) {
                 Ok(message) => dispatch(ctx, &root, message, &mut initialized),
@@ -310,5 +312,115 @@ mod tests {
             .map(|v| v.as_str().unwrap())
             .collect();
         assert_eq!(names, Format::all_names());
+    }
+
+    #[test]
+    fn dispatch_handles_error_paths_and_null_arguments() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let ctx = Context {
+            store: root_path.join("store"),
+            session: "test".into(),
+            tokenizer: nikyu_core::Tokenizer::Estimate,
+            ttl: 86400,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let mut init = false;
+
+        // Non-object JSON -> -32600
+        let r = dispatch(&ctx, &root_path, json!([1, 2]), &mut init).unwrap();
+        assert_eq!(r["error"]["code"], -32600);
+
+        // Call before initialize -> -32002
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["error"]["code"], -32002);
+
+        // Initialize missing protocolVersion -> -32602
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":2,"method":"initialize","params":{}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["error"]["code"], -32602);
+        assert!(!init);
+
+        // Valid initialize
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":3,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}),
+            &mut init,
+        )
+        .unwrap();
+        assert!(r["result"]["protocolVersion"].is_string());
+        assert!(init);
+
+        // Unknown method -> -32601
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":4,"method":"no/such/method"}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["error"]["code"], -32601);
+
+        // Unknown tool -> -32602
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nope"}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["error"]["code"], -32602);
+
+        // Null arguments for nikyu_stats succeeds (treated as {})
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_stats","arguments":null}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["result"]["isError"], false);
+
+        // Invalid format & path traversal return isError: true
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"missing.txt","format":"bogus"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"../../etc/passwd"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["result"]["isError"], true);
+
+        // Path traversal handle in nikyu_read -> isError: true
+        let r = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":"../../etc/passwd"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r["result"]["isError"], true);
     }
 }

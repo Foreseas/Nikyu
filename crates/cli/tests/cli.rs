@@ -1345,3 +1345,58 @@ fn doctor_lists_every_format_from_format_all() {
     let expected = format!("Formats: {}", nikyu_core::Format::all_names().join(", "));
     assert!(stdout.lines().any(|line| line == expected), "{stdout}");
 }
+
+#[test]
+fn mcp_ignores_blank_lines_and_recovers_after_malformed_json() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let mut child = nikyu(root.path())
+        .args(["mcp", "--root"])
+        .arg(root.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin).unwrap();
+        writeln!(stdin, "   ").unwrap();
+        writeln!(stdin, "{{not valid json").unwrap();
+        writeln!(stdin).unwrap();
+        writeln!(
+            stdin,
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}}"
+        )
+        .unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let responses: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 2, "{stdout}");
+    assert_eq!(responses[0]["error"]["code"], -32700);
+    assert_eq!(responses[1]["id"], 1);
+    assert_eq!(responses[1]["result"], serde_json::json!({}));
+}
+
+#[test]
+fn read_rejects_traversal_handles_and_invalid_line_ranges() {
+    let root = tempfile::tempdir().unwrap();
+    let bad = nikyu(root.path())
+        .args(["read", "../../etc/passwd"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    for spec in ["0:5", "5:3", "abc", "1:", ":5"] {
+        let out = nikyu(root.path())
+            .args(["read", "0123456789abcdef0123456789abcdef", "--lines", spec])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "expected failure for --lines {spec}");
+    }
+}
