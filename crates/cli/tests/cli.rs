@@ -1335,3 +1335,13 @@ fn run_compacts_dotnet_output_directly_and_through_a_shell() {
     assert!(wrapped.starts_with("[nikyu: "), "{wrapped}");
     assert!(wrapped.contains("Total tests: 14"), "{wrapped}");
 }
+
+#[test]
+fn doctor_lists_every_format_from_format_all() {
+    let root = tempfile::tempdir().unwrap();
+    let output = nikyu(root.path()).arg("doctor").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let expected = format!("Formats: {}", nikyu_core::Format::all_names().join(", "));
+    assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+}

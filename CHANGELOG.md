@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `run` unwraps `env` (with `-i`, `-u`, `-C`, `--` and `KEY=VALUE` assignments), `command` and `exec` wrappers, including nested combinations such as `env CI=1 uv run pytest`.
+- Single-source-of-truth `Format::ALL` / `Format::as_str` driving `FromStr`, `nikyu doctor` and the MCP schema, backed by anti-drift and edge-case robustness tests across every format.
 - Global install scripts (`scripts/install.sh` for Linux/macOS and `scripts/install.ps1` for Windows) with SHA-256 verification against `SHA256SUMS`, plus `aarch64-unknown-linux-gnu` and static `x86_64-unknown-linux-musl` release targets.
 - New `go-test` format and `run` auto-detection for `go test` (keeping `go test -json` raw): omits passing test lifecycle and `t.Log` lines while preserving failures, skips, panics, build errors and package summaries.
 - `run` unwraps `npm exec`, `yarn exec`, `pnpm dlx`, `yarn dlx` and `bun x` by the inner command they start, the same way as for `npx`, `bunx` and `pnpm exec`.

@@ -40,35 +40,73 @@ pub enum Format {
     GoTest,
 }
 
+impl Format {
+    /// Every supported format in canonical CLI/MCP order.
+    pub const ALL: &'static [Format] = &[
+        Self::Raw,
+        Self::Logs,
+        Self::Pytest,
+        Self::Vitest,
+        Self::Ruff,
+        Self::GitStatus,
+        Self::Json,
+        Self::Cargo,
+        Self::GitDiff,
+        Self::GitLog,
+        Self::Trace,
+        Self::Npm,
+        Self::Pip,
+        Self::Dotnet,
+        Self::Pnpm,
+        Self::Yarn,
+        Self::Bun,
+        Self::Tsc,
+        Self::Eslint,
+        Self::Mypy,
+        Self::GoTest,
+    ];
+
+    /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Raw => "raw",
+            Self::Logs => "logs",
+            Self::Pytest => "pytest",
+            Self::Vitest => "vitest",
+            Self::Ruff => "ruff",
+            Self::GitStatus => "git-status",
+            Self::Json => "json",
+            Self::Cargo => "cargo",
+            Self::GitDiff => "git-diff",
+            Self::GitLog => "git-log",
+            Self::Trace => "trace",
+            Self::Npm => "npm",
+            Self::Pip => "pip",
+            Self::Dotnet => "dotnet",
+            Self::Pnpm => "pnpm",
+            Self::Yarn => "yarn",
+            Self::Bun => "bun",
+            Self::Tsc => "tsc",
+            Self::Eslint => "eslint",
+            Self::Mypy => "mypy",
+            Self::GoTest => "go-test",
+        }
+    }
+
+    /// Every canonical format name in `Self::ALL` order.
+    pub fn all_names() -> Vec<&'static str> {
+        Self::ALL.iter().map(|f| f.as_str()).collect()
+    }
+}
+
 impl std::str::FromStr for Format {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "raw" => Ok(Self::Raw),
-            "logs" => Ok(Self::Logs),
-            "pytest" => Ok(Self::Pytest),
-            "vitest" => Ok(Self::Vitest),
-            "ruff" => Ok(Self::Ruff),
-            "git-status" => Ok(Self::GitStatus),
-            "json" => Ok(Self::Json),
-            "cargo" => Ok(Self::Cargo),
-            "git-diff" => Ok(Self::GitDiff),
-            "git-log" => Ok(Self::GitLog),
-            "trace" => Ok(Self::Trace),
-            "npm" => Ok(Self::Npm),
-            "pip" => Ok(Self::Pip),
-            "dotnet" => Ok(Self::Dotnet),
-            "pnpm" => Ok(Self::Pnpm),
-            "yarn" => Ok(Self::Yarn),
-            "bun" => Ok(Self::Bun),
-            "tsc" => Ok(Self::Tsc),
-            "eslint" => Ok(Self::Eslint),
-            "mypy" => Ok(Self::Mypy),
-            "go-test" => Ok(Self::GoTest),
-            _ => Err(format!(
-                "unknown format {s:?}; use raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy, go-test"
-            )),
-        }
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|f| f.as_str() == s)
+            .ok_or_else(|| format!("unknown format {s:?}; use {}", Self::all_names().join(", ")))
     }
 }
 

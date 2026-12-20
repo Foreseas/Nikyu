@@ -408,9 +408,7 @@ fn execute(cli: Cli) -> Result<i32> {
                 ctx.tokenizer,
                 ctx.tokenizer.count_kind()
             )?;
-            out!(
-                "Formats: raw, logs, pytest, vitest, ruff, git-status, json, cargo, git-diff, git-log, trace, npm, pip, dotnet, pnpm, yarn, bun, tsc, eslint, mypy, go-test"
-            )?;
+            out!("Formats: {}", Format::all_names().join(", "))?;
             out!("MCP: confined file access and recovery, no command execution")?;
             out!(
                 "Originals: local, expires after {} seconds; session quota {} bytes",

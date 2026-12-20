@@ -39,7 +39,7 @@ fn may_trace(args: &[OsString]) -> bool {
 /// command is returned as given.
 fn resolve(args: &[OsString], dir: Option<&Path>) -> Vec<OsString> {
     let mut command = args.to_vec();
-    for _ in 0..3 {
+    for _ in 0..5 {
         match inner_command(&command, dir) {
             Some(inner) => command = inner,
             None => break,
@@ -121,6 +121,9 @@ fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>>
         "bun" if rest.first().is_some_and(|s| s == "x") => runner_words(&rest[1..])?,
         "npm" | "pnpm" | "yarn" | "bun" => package_script_words(&name, &rest, dir?)?,
         "uv" => uv_run_words(&rest)?,
+        "env" => env_words(&rest)?,
+        "command" => command_builtin_words(&rest)?,
+        "exec" => exec_builtin_words(&rest)?,
         _ => return None,
     };
     Some(words.into_iter().map(OsString::from).collect())
@@ -304,6 +307,100 @@ fn runner_words(rest: &[String]) -> Option<Vec<String>> {
 /// double quotes only `$` and the backtick do. Quotes group words and are removed;
 /// backslashes are literal, so Windows paths stay intact. `single_quotes` is false for
 /// `cmd`, where a single quote is an ordinary character.
+/// Whether `word` is a POSIX shell environment assignment (`NAME=VALUE`).
+fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty()
+            && !name.starts_with(|c: char| c.is_ascii_digit())
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
+}
+
+/// The command that `env` runs after recognized options (`-i`, `-u NAME`, `-C DIR`,
+/// `--`) and `KEY=VALUE` assignments. Unknown options or bare `env` return `None`.
+fn env_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    let mut options_done = false;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if !options_done && arg == "--" {
+            options_done = true;
+            i += 1;
+            continue;
+        }
+        if !options_done && arg.starts_with('-') && arg.len() > 1 {
+            match arg {
+                "-i" | "--ignore-environment" | "-0" | "--null" | "-v" | "--debug" => {
+                    i += 1;
+                }
+                "-u" | "--unset" | "-C" | "--chdir" => {
+                    i += 2;
+                    if i > rest.len() {
+                        return None;
+                    }
+                }
+                other
+                    if other.starts_with("--unset=")
+                        || other.starts_with("--chdir=")
+                        || other.starts_with("-u")
+                        || other.starts_with("-C") =>
+                {
+                    i += 1;
+                }
+                _ => return None,
+            }
+            continue;
+        }
+        if is_env_assignment(arg) {
+            i += 1;
+            continue;
+        }
+        return Some(rest[i..].to_vec());
+    }
+    None
+}
+
+/// The command that POSIX `command [-p] [--] CMD...` runs. Query flags (`-v`, `-V`)
+/// print a path instead of running the command and return `None`.
+fn command_builtin_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-p" => i += 1,
+            "--" => {
+                i += 1;
+                break;
+            }
+            arg if arg.starts_with('-') && arg.len() > 1 => return None,
+            _ => break,
+        }
+    }
+    (i < rest.len()).then(|| rest[i..].to_vec())
+}
+
+/// The command that shell `exec [-c] [-l] [-a NAME] [--] CMD...` runs.
+fn exec_builtin_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "-c" | "-l" => i += 1,
+            "-a" => {
+                i += 2;
+                if i > rest.len() {
+                    return None;
+                }
+            }
+            "--" => {
+                i += 1;
+                break;
+            }
+            arg if arg.starts_with('-') && arg.len() > 1 => return None,
+            _ => break,
+        }
+    }
+    (i < rest.len()).then(|| rest[i..].to_vec())
+}
+
 fn simple_words(script: &str, single_quotes: bool) -> Option<Vec<String>> {
     let script = script.trim();
     let script = script.strip_suffix("2>&1").map_or(script, str::trim_end);
@@ -344,11 +441,7 @@ fn simple_words(script: &str, single_quotes: bool) -> Option<Vec<String>> {
     if started {
         words.push(word);
     }
-    let first = words.iter().position(|w| {
-        !w.split_once('=').is_some_and(|(name, _)| {
-            !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-        })
-    })?;
+    let first = words.iter().position(|w| !is_env_assignment(w))?;
     Some(words.split_off(first))
 }
 
@@ -2093,6 +2186,45 @@ mod tests {
             (&["go", "build", "./..."], Format::Raw),
             (&["go", "run", "."], Format::Raw),
             (&["go", "vet", "./..."], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unwraps_env_command_and_exec_wrappers_including_nested() {
+        for (command, expected) in [
+            (
+                &["env", "RUST_LOG=debug", "cargo", "test"][..],
+                Format::Cargo,
+            ),
+            (&["env", "CI=1", "pytest", "-q"], Format::Pytest),
+            (
+                &["env", "-i", "PATH=/usr/bin", "go", "test", "./..."],
+                Format::GoTest,
+            ),
+            (
+                &["env", "-u", "FOO", "--", "go", "test", "-v", "./..."],
+                Format::GoTest,
+            ),
+            (
+                &["env", "--unset=FOO", "-C", "/tmp", "cargo", "clippy"],
+                Format::Cargo,
+            ),
+            (&["env", "CI=1", "uv", "run", "pytest"], Format::Pytest),
+            (&["sh", "-c", "RUST_BACKTRACE=1 cargo test"], Format::Cargo),
+            (&["sh", "-c", "CI=1 npx vitest run"], Format::Vitest),
+            (&["sh", "-c", "env CI=1 uv run pytest -q"], Format::Pytest),
+            (&["sh", "-c", "exec cargo test"], Format::Cargo),
+            (&["sh", "-c", "command -p -- go test ./..."], Format::GoTest),
+            (&["env"][..], Format::Raw),
+            (&["env", "FOO=1", "BAR=2"], Format::Raw),
+            (&["env", "-u"], Format::Raw),
+            (&["env", "-S", "cargo test"], Format::Raw),
+            (&["env", "--unknown-flag", "cargo", "test"], Format::Raw),
+            (&["command", "-v", "cargo"], Format::Raw),
+            (&["exec"], Format::Raw),
+            (&["exec", "-a"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
