@@ -49,8 +49,8 @@ fn resolve(args: &[OsString], dir: Option<&Path>) -> Vec<OsString> {
 }
 
 /// The command that `sh -c`, `pwsh -Command`, `cmd /c`, `npx`, `bunx`, `npm exec`,
-/// `yarn exec`, `pnpm exec`, `pnpm dlx`, `yarn dlx`, `bun x` or `uv run` starts, if
-/// there is exactly one.
+/// `yarn exec`, `pnpm exec`, `pnpm dlx`, `yarn dlx`, `bun x`, `uv run`, `uvx` or
+/// `uv tool run` starts, if there is exactly one.
 fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>> {
     let name = program_name(args.first()?);
     let rest: Vec<String> = args[1..]
@@ -120,7 +120,8 @@ fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>>
         }
         "bun" if rest.first().is_some_and(|s| s == "x") => runner_words(&rest[1..])?,
         "npm" | "pnpm" | "yarn" | "bun" => package_script_words(&name, &rest, dir?)?,
-        "uv" => uv_run_words(&rest)?,
+        "uv" => uv_run_words(&rest).or_else(|| uv_tool_run_words(&rest))?,
+        "uvx" => uvx_words(&rest)?,
         "env" => env_words(&rest)?,
         "command" => command_builtin_words(&rest)?,
         "exec" => exec_builtin_words(&rest)?,
@@ -447,10 +448,10 @@ fn simple_words(script: &str, single_quotes: bool) -> Option<Vec<String>> {
 
 /// Whether a lone `-w` on this program should force raw passthrough because it
 /// means watch or workspace (`tsc`, package managers) rather than something
-/// else (`git --ignore-all-space`, `uv run --with`).
+/// else (`git --ignore-all-space`, `uv run --with`, `uvx --with`).
 fn dash_w_forces_raw(name: &str) -> bool {
     match name {
-        "git" | "uv" => false,
+        "git" | "uv" | "uvx" => false,
         "tsc" | "vitest" | "eslint" | "npm" | "pnpm" | "yarn" | "bun" => true,
         _ => true,
     }
@@ -870,6 +871,75 @@ const UV_RUN_VALUE_OPTIONS: [&str; 48] = [
     "--config-settings-package",
     "--allow-insecure-host",
 ];
+
+/// Options of `uv tool run` and `uvx` that take a separate value and are not
+/// already listed in `UV_RUN_VALUE_OPTIONS`.
+const UV_TOOL_RUN_VALUE_OPTIONS: [&str; 2] = ["--from", "--with-executables-from"];
+
+/// Whether `arg` is a `uv` option that consumes the following token as its value.
+/// `--flag=value` is a single token and does not take a separate value.
+fn uv_option_takes_separate_value(arg: &str, tool_run: bool) -> bool {
+    if arg.contains('=') {
+        return false;
+    }
+    UV_RUN_VALUE_OPTIONS.contains(&arg) || (tool_run && UV_TOOL_RUN_VALUE_OPTIONS.contains(&arg))
+}
+
+/// How many tokens a `uv` option occupies, including a separate value when present.
+fn uv_option_width(arg: &str, tool_run: bool) -> usize {
+    if uv_option_takes_separate_value(arg, tool_run) {
+        2
+    } else {
+        1
+    }
+}
+
+/// The command after `uvx [options] [--]` or after the `run` of `uv tool run`.
+/// Options that take a separate value skip it; `--` ends option parsing. An
+/// unknown option with a separate value makes the value look like the command.
+/// Version specifiers on the command token are left unchanged.
+fn uv_tool_command_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if arg == "--" {
+            i += 1;
+            break;
+        }
+        if !arg.starts_with('-') {
+            break;
+        }
+        i += uv_option_width(arg, true);
+    }
+    (i < rest.len()).then(|| rest[i..].to_vec())
+}
+
+/// The command after `uvx [options] [--] <command>`.
+fn uvx_words(rest: &[String]) -> Option<Vec<String>> {
+    uv_tool_command_words(rest)
+}
+
+/// The command after `uv [global options] tool run [options] [--]`. Other
+/// `uv tool` subcommands (`install`, `list`, `upgrade`, `uninstall`, …) return
+/// `None`.
+fn uv_tool_run_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() && rest[i] != "tool" {
+        if !rest[i].starts_with('-') {
+            return None;
+        }
+        i += uv_option_width(&rest[i], false);
+    }
+    if rest.get(i).map(String::as_str) != Some("tool") {
+        return None;
+    }
+    i += 1;
+    if rest.get(i).map(String::as_str) != Some("run") {
+        return None;
+    }
+    i += 1;
+    uv_tool_command_words(&rest[i..])
+}
 
 /// The command after `uv [global options] run [run options] [--]`, not `uv tool run`.
 /// With `-m` / `--module`, returns `python -m <mod> …`. Options that take a separate
@@ -1302,6 +1372,11 @@ mod tests {
                 &["uv", "run", "--with", "pytest", "pytest", "-v"],
                 Format::Pytest,
             ),
+            (&["uvx", "-w", "pytest-cov", "pytest", "-v"], Format::Pytest),
+            (
+                &["uv", "tool", "run", "-w", "pytest-cov", "pytest", "-v"],
+                Format::Pytest,
+            ),
         ] {
             assert_eq!(detect(&args(command)), format, "{command:?}");
         }
@@ -1402,7 +1477,7 @@ mod tests {
             &["uv"],
             &["uv", "run"],
             &["uv", "pip", "install", "pytest"],
-            &["uv", "tool", "run", "pytest"],
+            &["uv", "tool", "install", "pytest"],
             &["uv", "run", "--unknown-option", "value", "pytest"],
             &["uv", "run", "-m", "pip"],
             &["uv", "run", "pytest", "--pdb"],
@@ -1443,15 +1518,74 @@ mod tests {
             (&["uv", "run", "-m", "mypy", "src"], Format::Mypy),
             (&["uv", "run", "cargo", "test"], Format::Cargo),
             (&["uv", "run", "git", "diff"], Format::GitDiff),
+            (&["uv", "tool", "run", "pytest"], Format::Pytest),
         ] {
             assert_eq!(detect(&args(command)), format, "{command:?}");
         }
         for command in [
             &["uv", "run"][..],
-            &["uv", "tool", "run", "pytest"],
+            &["uv", "tool", "install", "pytest"],
             &["uv", "run", "pytest", "--pdb"],
             &["uv", "run", "--unknown-option", "value", "pytest"],
             &["uv", "run", "-m", "pip"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn uvx_and_uv_tool_run_unwrap_wrapped_commands_for_format_detection() {
+        for (command, format) in [
+            (&["uvx", "ruff", "check"][..], Format::Ruff),
+            (&["uvx", "pytest", "-v"], Format::Pytest),
+            (&["uvx", "mypy", "src"], Format::Mypy),
+            (&["uvx", "--from", "ruff", "ruff", "check"], Format::Ruff),
+            (&["uvx", "--from=pytest", "pytest", "-v"], Format::Pytest),
+            (&["uvx", "-w", "pytest-cov", "pytest", "-v"], Format::Pytest),
+            (&["uvx", "--with", "pytest-cov", "pytest"], Format::Pytest),
+            (&["uvx", "--", "ruff", "check"], Format::Ruff),
+            (
+                &["uvx", "--with-executables-from", "pkg", "ruff", "check"],
+                Format::Ruff,
+            ),
+            (
+                &["uvx", "--with-executables-from=pkg", "mypy", "src"],
+                Format::Mypy,
+            ),
+            (&["uv", "tool", "run", "ruff", "check"], Format::Ruff),
+            (
+                &[
+                    "uv", "--quiet", "tool", "run", "--from", "ruff", "ruff", "check",
+                ],
+                Format::Ruff,
+            ),
+            (
+                &["uv", "tool", "run", "-w", "pytest-cov", "pytest", "-v"],
+                Format::Pytest,
+            ),
+            (&["uv", "tool", "run", "--", "mypy", "src"], Format::Mypy),
+            (
+                &["uv", "tool", "run", "--from=ruff", "ruff", "check"],
+                Format::Ruff,
+            ),
+            (&["env", "CI=1", "uvx", "pytest", "-v"], Format::Pytest),
+            (&["bash", "-c", "uvx ruff check"], Format::Ruff),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+        for command in [
+            &["uv", "tool", "install", "ruff"][..],
+            &["uv", "tool", "list"],
+            &["uv", "tool", "upgrade", "ruff"],
+            &["uv", "tool", "uninstall", "ruff"],
+            &["uvx"],
+            &["uvx", "--from", "ruff"],
+            &["uvx", "-w", "pkg"],
+            &["uv", "tool", "run"],
+            &["uv", "tool", "run", "--"],
+            &["uvx", "ruff", "check", "--output-format", "json"],
+            &["uv", "tool", "run", "mypy", "--output", "json", "src"],
+            &["uvx", "ruff@0.9", "check"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
         }

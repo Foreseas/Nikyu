@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `run` unwraps `uvx` and `uv tool run` as command wrappers, the same way as `uv run`, `npx` and `bunx`.
 - `run` unwraps `env` (with `-i`, `-u`, `-C`, `--` and `KEY=VALUE` assignments), `command` and `exec` wrappers, including nested combinations such as `env CI=1 uv run pytest`.
 - Single-source-of-truth `Format::ALL` / `Format::as_str` driving `FromStr`, `nikyu doctor` and the MCP schema, backed by anti-drift and edge-case robustness tests across every format.
 - Global install scripts (`scripts/install.sh` for Linux/macOS and `scripts/install.ps1` for Windows) with SHA-256 verification against `SHA256SUMS`, plus `aarch64-unknown-linux-gnu` and static `x86_64-unknown-linux-musl` release targets.
