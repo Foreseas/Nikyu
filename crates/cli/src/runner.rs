@@ -58,17 +58,7 @@ fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>>
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     let words = match name.as_str() {
-        "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" => {
-            let [flag, script] = rest.as_slice() else {
-                return None;
-            };
-            // `-c`, also combined with other short flags (`-lc`, `-ec`).
-            let combined = flag.strip_prefix('-')?;
-            if !combined.contains('c') || !combined.bytes().all(|b| b.is_ascii_lowercase()) {
-                return None;
-            }
-            simple_words(script, true)?
-        }
+        "sh" | "bash" | "zsh" | "fish" | "dash" | "ash" | "ksh" => posix_shell_words(&rest)?,
         "pwsh" | "powershell" => {
             let mut options = rest.iter();
             loop {
@@ -308,6 +298,76 @@ fn runner_words(rest: &[String]) -> Option<Vec<String>> {
 /// double quotes only `$` and the backtick do. Quotes group words and are removed;
 /// backslashes are literal, so Windows paths stay intact. `single_quotes` is false for
 /// `cmd`, where a single quote is an ordinary character.
+const POSIX_SHELL_LONG_OPTS: &[&str] =
+    &["--login", "--noprofile", "--norc", "--posix", "--no-config"];
+const POSIX_SHELL_UNSAFE_SHORT: &[u8] = b"insxv";
+const POSIX_SHELL_REJECTED_O_OPTS: &[&str] = &["xtrace", "verbose", "noexec"];
+
+fn posix_shell_short_cluster_safe(letters: &str) -> bool {
+    !letters.is_empty()
+        && letters.bytes().all(|b| b.is_ascii_lowercase())
+        && !letters
+            .bytes()
+            .any(|b| POSIX_SHELL_UNSAFE_SHORT.contains(&b))
+}
+
+/// The command that `sh`/`bash`/`zsh`/`fish`/`dash`/`ash`/`ksh` runs with `-c` after
+/// recognized separate, long and `-o` options.
+fn posix_shell_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_str();
+        if POSIX_SHELL_LONG_OPTS.contains(&arg) {
+            i += 1;
+            continue;
+        }
+        if arg == "-o" {
+            i += 1;
+            let opt = rest.get(i)?;
+            if POSIX_SHELL_REJECTED_O_OPTS.contains(&opt.as_str()) {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        let combined = arg.strip_prefix('-')?;
+        if combined.is_empty() || arg.starts_with("--") {
+            return None;
+        }
+        if combined.contains('o') && combined.contains('c') {
+            return None;
+        }
+        if !posix_shell_short_cluster_safe(combined) {
+            return None;
+        }
+        if combined.contains('o') && !combined.ends_with('o') {
+            return None;
+        }
+        if combined.contains('c') {
+            i += 1;
+            if rest.get(i).is_some_and(|s| s == "--") {
+                i += 1;
+            }
+            let script = rest.get(i)?;
+            if i + 1 != rest.len() {
+                return None;
+            }
+            return simple_words(script, true);
+        }
+        if combined.ends_with('o') {
+            i += 1;
+            let opt = rest.get(i)?;
+            if POSIX_SHELL_REJECTED_O_OPTS.contains(&opt.as_str()) {
+                return None;
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Whether `word` is a POSIX shell environment assignment (`NAME=VALUE`).
 fn is_env_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
@@ -2323,6 +2383,68 @@ mod tests {
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
+    }
+
+    #[test]
+    fn posix_shell_unwraps_separate_long_and_o_flags_before_c() {
+        for (command, format) in [
+            (&["bash", "-l", "-c", "cargo test"][..], Format::Cargo),
+            (&["sh", "-e", "-u", "-c", "pytest"], Format::Pytest),
+            (
+                &["bash", "-e", "-o", "pipefail", "-c", "cargo test"],
+                Format::Cargo,
+            ),
+            (
+                &["bash", "-eo", "pipefail", "-c", "cargo test"],
+                Format::Cargo,
+            ),
+            (&["bash", "--login", "-c", "pytest"], Format::Pytest),
+            (
+                &["bash", "--noprofile", "--norc", "-c", "go test ./..."],
+                Format::GoTest,
+            ),
+            (&["zsh", "-l", "-c", "ruff check"], Format::Ruff),
+            (
+                &["fish", "--no-config", "-c", "git diff HEAD~1"],
+                Format::GitDiff,
+            ),
+            (&["bash", "-c", "--", "cargo test"], Format::Cargo),
+            (&["bash", "-l", "-c", "uv run pytest"], Format::Pytest),
+            (&["sh", "-lc", "cargo test --workspace 2>&1"], Format::Cargo),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
+        for command in [
+            &["bash", "-i", "-c", "cargo test"][..],
+            &["bash", "-ic", "cargo test"],
+            &["bash", "--interactive", "-c", "cargo test"],
+            &["bash", "-x", "-c", "cargo test"],
+            &["bash", "-xc", "cargo test"],
+            &["bash", "-v", "-c", "cargo test"],
+            &["bash", "-n", "-c", "cargo test"],
+            &["bash", "-e", "-o", "xtrace", "-c", "cargo test"],
+            &["bash", "-e", "-o", "verbose", "-c", "cargo test"],
+            &["bash", "-o"],
+            &["bash", "--rcfile", "foo", "-c", "cargo test"],
+            &["bash", "-c", "cargo test", "name"],
+            &["bash", "-c", "--"],
+            &["bash", "-e", "-o", "noexec", "-c", "cargo test"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn posix_shell_may_trace_follows_interactive_and_login_flags() {
+        assert!(may_trace(&args(&["bash", "-l", "-c", "python app.py"])));
+        assert!(!may_trace(&args(&["bash", "-i", "-c", "python app.py"])));
+        assert!(!may_trace(&args(&[
+            "bash",
+            "--interactive",
+            "-c",
+            "python app.py"
+        ])));
+        assert!(!may_trace(&args(&["bash", "-x", "-c", "python app.py"])));
     }
 
     #[test]
