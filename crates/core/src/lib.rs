@@ -1,7 +1,9 @@
 //! Deterministic, recoverable views of tool output. No network or model calls.
 mod filters;
+mod search;
 mod tokens;
 
+pub use search::{GrepError, GrepOptions, GrepOutput, MAX_GREP_CONTEXT, grep};
 use serde::{Deserialize, Serialize};
 pub use tokens::Tokenizer;
 

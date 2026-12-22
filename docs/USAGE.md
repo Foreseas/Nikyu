@@ -46,6 +46,7 @@ nikyu --tokenizer o200k_base compact tests.txt --format pytest --json
 
 # Recover an original using the handle printed in the compacted output.
 nikyu read HANDLE --lines 80:130
+nikyu read HANDLE --grep "ERROR|FAIL" -i -C 2
 
 # Inspect local metrics, separated by encoding.
 nikyu stats

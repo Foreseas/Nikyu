@@ -83,6 +83,15 @@ enum Commands {
         /// One-based inclusive range, e.g. 80:130.
         #[arg(long)]
         lines: Option<String>,
+        /// Filter recovered lines by a regular expression (prints 1-based line numbers).
+        #[arg(long)]
+        grep: Option<String>,
+        /// Lines of context before and after each --grep match (0..=100).
+        #[arg(short = 'C', long, requires = "grep")]
+        context: Option<usize>,
+        /// Case-insensitive matching for --grep.
+        #[arg(short = 'i', long, requires = "grep")]
+        ignore_case: bool,
         #[arg(long, default_value_t = 1048576)]
         max_bytes: usize,
     },
@@ -321,6 +330,9 @@ fn execute(cli: Cli) -> Result<i32> {
         Commands::Read {
             handle,
             lines,
+            grep,
+            context,
+            ignore_case,
             max_bytes,
         } => {
             let range = lines.as_deref().map(parse_lines).transpose()?;
@@ -342,11 +354,35 @@ fn execute(cli: Cli) -> Result<i32> {
                 }
                 None => original,
             };
-            ensure!(
-                content.len() <= max_bytes,
-                "source exceeds max-bytes; request --lines START:END or increase --max-bytes"
-            );
-            io::stdout().lock().write_all(content.as_bytes())?;
+            let output = if let Some(pattern) = grep.as_deref() {
+                let res = nikyu_core::grep(
+                    &content,
+                    pattern,
+                    nikyu_core::GrepOptions {
+                        ignore_case,
+                        context: context.unwrap_or(0),
+                        start_line: range.map_or(1, |(start, _)| start),
+                        max_bytes,
+                    },
+                )
+                .map_err(|err| match err {
+                    nikyu_core::GrepError::OutputTooLarge { .. } => anyhow::anyhow!(
+                        "grep output exceeds max-bytes; narrow --grep, reduce --context, add --lines START:END, or increase --max-bytes"
+                    ),
+                    other => anyhow::Error::new(other),
+                })?;
+                if res.matches == 0 {
+                    nikyu_store::warn!("no lines matched --grep pattern");
+                }
+                res.text
+            } else {
+                ensure!(
+                    content.len() <= max_bytes,
+                    "source exceeds max-bytes; request --lines START:END or increase --max-bytes"
+                );
+                content
+            };
+            io::stdout().lock().write_all(output.as_bytes())?;
         }
         Commands::Count { input, json } => {
             let text = input_text(&input)?;

@@ -1569,3 +1569,106 @@ fn run_compacts_go_test_directly_through_env_and_leaves_json_raw() {
     assert!(raw.status.success());
     assert_eq!(raw.stdout, pass_original);
 }
+
+#[test]
+fn read_grep_filters_stored_originals_with_context_ignore_case_and_lines() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::new();
+    for _ in 1..=30 {
+        input.push_str("info: steady progress\n");
+    }
+    input.push_str("ERROR: database connection refused\n");
+    input.push_str("retrying in 1s\n");
+    input.push_str("info: steady progress\n");
+    input.push_str("info: steady progress\n");
+    input.push_str("error: timeout waiting for pool\n");
+    input.push_str("shutdown complete\n");
+
+    let mut compact_cmd = nikyu(root.path());
+    compact_cmd
+        .args(["compact", "-", "--format", "logs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = compact_cmd.spawn().unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let compacted = child.wait_with_output().unwrap();
+    assert!(compacted.status.success());
+    let compacted_out = String::from_utf8(compacted.stdout).unwrap();
+    let handle = handles(&compacted_out)[0].clone();
+
+    // Case-insensitive grep with -C 1
+    let grepped = nikyu(root.path())
+        .args(["read", &handle, "--grep", "error:", "-i", "-C", "1"])
+        .output()
+        .unwrap();
+    assert!(grepped.status.success());
+    let out = String::from_utf8(grepped.stdout).unwrap();
+    assert_eq!(
+        out,
+        concat!(
+            "30-info: steady progress\n",
+            "31:ERROR: database connection refused\n",
+            "32-retrying in 1s\n",
+            "--\n",
+            "34-info: steady progress\n",
+            "35:error: timeout waiting for pool\n",
+            "36-shutdown complete\n",
+        )
+    );
+
+    // Combining --lines and --grep preserves original 1-based line numbers
+    let ranged = nikyu(root.path())
+        .args(["read", &handle, "--lines", "33:36", "--grep", "timeout"])
+        .output()
+        .unwrap();
+    assert!(ranged.status.success());
+    assert_eq!(
+        String::from_utf8(ranged.stdout).unwrap(),
+        "35:error: timeout waiting for pool\n"
+    );
+
+    // Zero matches exits 0 with empty stdout and a warning on stderr
+    let none = nikyu(root.path())
+        .args(["read", &handle, "--grep", "never_matches_anything"])
+        .output()
+        .unwrap();
+    assert!(none.status.success());
+    assert!(none.stdout.is_empty());
+    assert!(
+        String::from_utf8_lossy(&none.stderr).contains("no lines matched --grep pattern"),
+        "{}",
+        String::from_utf8_lossy(&none.stderr)
+    );
+
+    // Invalid regex exits 2
+    let bad_re = nikyu(root.path())
+        .args(["read", &handle, "--grep", "[unclosed"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_re.status.code(), Some(2));
+
+    // --max-bytes stops oversized grep output cleanly
+    let too_big = nikyu(root.path())
+        .args(["read", &handle, "--grep", "info", "--max-bytes", "32"])
+        .output()
+        .unwrap();
+    assert_eq!(too_big.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&too_big.stderr).contains("grep output exceeds max-bytes"),
+        "{}",
+        String::from_utf8_lossy(&too_big.stderr)
+    );
+
+    // --context without --grep is rejected by clap
+    let no_grep = nikyu(root.path())
+        .args(["read", &handle, "-C", "2"])
+        .output()
+        .unwrap();
+    assert!(!no_grep.status.success());
+}
