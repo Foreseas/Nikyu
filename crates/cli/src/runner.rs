@@ -587,9 +587,7 @@ fn detect_command(args: &[OsString]) -> Format {
         "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
             Format::Ruff
         }
-        "go" if rest.first().is_some_and(|s| s == "test") && go_test_prints_text(&rest) => {
-            Format::GoTest
-        }
+        "go" if go_test_args(&rest).is_some_and(go_test_prints_text) => Format::GoTest,
         "dotnet"
             if rest
                 .iter()
@@ -666,6 +664,22 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
 fn mypy_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--output", |format| format == "default")
+}
+
+/// The arguments after `test` when `rest` is `go test` or `go -C dir test`
+/// (`-C` must be the first flag before the subcommand).
+fn go_test_args<'a>(
+    rest: &'a [std::borrow::Cow<'a, str>],
+) -> Option<&'a [std::borrow::Cow<'a, str>]> {
+    let is_test = |i: usize| rest.get(i).is_some_and(|s| s == "test");
+    match rest.first().map(|s| s.as_ref()) {
+        Some("test") => Some(&rest[1..]),
+        Some("-C") if rest.get(1).is_some_and(|d| !d.is_empty()) && is_test(2) => Some(&rest[3..]),
+        Some(first) if first.strip_prefix("-C=").is_some_and(|d| !d.is_empty()) && is_test(1) => {
+            Some(&rest[2..])
+        }
+        _ => None,
+    }
 }
 
 /// Whether `go test` prints human text rather than JSON events (`-json`).
@@ -2373,6 +2387,34 @@ mod tests {
                 &["go", "test", "-json=false", "-v", "./..."],
                 Format::GoTest,
             ),
+            (&["go", "-C", "api", "test"], Format::GoTest),
+            (&["go", "-C", "api", "test", "-v", "./..."], Format::GoTest),
+            (&["go", "-C=api", "test", "./..."], Format::GoTest),
+            (&["go", "-C", "-json", "test", "./..."], Format::GoTest),
+            (
+                &["go", "-C", "api", "test", "-json=false", "./..."],
+                Format::GoTest,
+            ),
+            (
+                &["go", "-C", "api", "test", "-args", "-json"],
+                Format::GoTest,
+            ),
+            (
+                &["env", "CI=1", "go", "-C", "api", "test", "-v", "./..."],
+                Format::GoTest,
+            ),
+            (&["bash", "-c", "go -C api test ./..."], Format::GoTest),
+            (&["go", "-C"], Format::Raw),
+            (&["go", "-C", "", "test"], Format::Raw),
+            (&["go", "-C=", "test"], Format::Raw),
+            (&["go", "-C", "api", "build"], Format::Raw),
+            (&["go", "-C", "api", "run", "."], Format::Raw),
+            (&["go", "-C", "api", "vet", "./..."], Format::Raw),
+            (&["go", "-C", "api", "test", "-json", "./..."], Format::Raw),
+            (&["go", "-C", "api", "test", "--json"], Format::Raw),
+            (&["go", "-C", "api", "test", "-json=true"], Format::Raw),
+            (&["go", "-C", "api", "-v", "test"], Format::Raw),
+            (&["go", "-C", "api", "-C", "other", "test"], Format::Raw),
             (&["go", "test", "-json", "./..."], Format::Raw),
             (&["go", "test", "--json", "./..."], Format::Raw),
             (&["go", "test", "-json=true", "./..."], Format::Raw),

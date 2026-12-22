@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `run` detects `go test` after Go's leading `-C dir` (or `-C=dir`) flag, such as `go -C api test ./...`.
 - `run` unwraps POSIX shell `-c` wrappers when separate short flags, long login/profile options or `-o opt` appear before `-c` (with an optional `--` before the command string); interactive, trace and noexec shell options still pass through.
 - `run` unwraps `uvx` and `uv tool run` as command wrappers, the same way as `uv run`, `npx` and `bunx`.
 - `run` unwraps `env` (with `-i`, `-u`, `-C`, `--` and `KEY=VALUE` assignments), `command` and `exec` wrappers, including nested combinations such as `env CI=1 uv run pytest`.
