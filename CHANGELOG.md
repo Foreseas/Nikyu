@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `nikyu list [--limit N] [--json]` (backed by `Store::list`) and MCP `nikyu_list` list active session handles newest first with size, format and archive metadata while safely ignoring corrupt or foreign files.
+- MCP `nikyu_file` supports optional `grep`, `context` and `ignore_case` parameters (combinable with `start_line`/`end_line`, bounded to 128 KiB), matching `nikyu_read`.
+
 - `run` unwraps `poetry run`, `pipenv run`, `pdm run`, `hatch run`, GNU `timeout`, and `python -m ruff check` for format detection.
 - New `node-test` format and `run` auto-detection for `node --test` (keeping non-`spec` `--test-reporter` formats and `--watch` raw): omits passing test lines and fully passing suite headers while preserving failures, skips, todos, `ℹ` summaries and full `✖ failing tests:` details.
 - `nikyu read` supports `--grep PATTERN` (with `-C`/`--context` and `-i`/`--ignore-case`, combinable with `--lines`) and MCP `nikyu_read` supports optional `grep`, `context` and `ignore_case` parameters for memory-bounded regex search over stored originals.

@@ -48,7 +48,8 @@ nikyu --tokenizer o200k_base compact tests.txt --format pytest --json
 nikyu read HANDLE --lines 80:130
 nikyu read HANDLE --grep "ERROR|FAIL" -i -C 2
 
-# Inspect local metrics, separated by encoding.
+# List active handles and inspect local metrics, separated by encoding.
+nikyu list
 nikyu stats
 nikyu prune
 ```

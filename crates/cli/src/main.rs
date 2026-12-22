@@ -102,6 +102,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// List active handles in the current store/session (newest first).
+    List {
+        /// Maximum number of entries to show (0 for all).
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Emit entries as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Local recorded output savings; does not estimate your API bill.
     Stats {
         #[arg(long)]
@@ -400,6 +409,51 @@ fn execute(cli: Cli) -> Result<i32> {
                 )?;
             }
         }
+        Commands::List { limit, json } => {
+            let mut entries = ctx
+                .open_store()?
+                .list()
+                .map_err(|e| explain_busy(e, "store list unavailable; retry"))?;
+            let total = entries.len();
+            if limit > 0 && entries.len() > limit {
+                entries.truncate(limit);
+            }
+            if json {
+                out!("{}", serde_json::to_string(&entries)?)?;
+            } else if entries.is_empty() {
+                out!("No active records in this session.")?;
+            } else {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                out!(
+                    "{:<32}  {:<10}  {:>10}  {:>10}  {:<8}  AGE",
+                    "HANDLE",
+                    "FORMAT",
+                    "ORIG_B",
+                    "EMIT_B",
+                    "ARCHIVED"
+                )?;
+                for entry in &entries {
+                    let age = format_age(now.saturating_sub(entry.created_at));
+                    out!(
+                        "{:<32}  {:<10}  {:>10}  {:>10}  {:<8}  {age}",
+                        entry.handle,
+                        entry.format.as_str(),
+                        entry.original_bytes,
+                        entry.emitted_bytes,
+                        if entry.archived { "yes" } else { "no" },
+                    )?;
+                }
+                if total > entries.len() {
+                    out!(
+                        "Showing {} of {total} active records; use --limit 0 for all.",
+                        entries.len()
+                    )?;
+                }
+            }
+        }
         Commands::Stats { json } => {
             let stats = ctx
                 .open_store()?
@@ -463,6 +517,18 @@ fn execute(cli: Cli) -> Result<i32> {
         Commands::Mcp { root } => mcp::serve(&ctx, &root)?,
     }
     Ok(0)
+}
+
+fn format_age(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m", secs / 60)
+    } else if secs < 86400 {
+        format!("{}h", secs / 3600)
+    } else {
+        format!("{}d", secs / 86400)
+    }
 }
 
 fn main() {

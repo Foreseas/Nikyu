@@ -200,7 +200,7 @@ fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
     let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
     let file = exchange(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
     );
@@ -411,7 +411,7 @@ fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
     );
     assert_eq!(responses[2], json!({"jsonrpc":"2.0","id":3,"result":{}}));
     assert_eq!(responses[3]["id"], 4);
-    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 3);
+    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 4);
 }
 
 #[test]
@@ -1673,4 +1673,85 @@ fn read_grep_filters_stored_originals_with_context_ignore_case_and_lines() {
         .output()
         .unwrap();
     assert!(!no_grep.status.success());
+}
+
+#[test]
+fn cli_list_shows_handles_with_limit_and_json() {
+    let root = tempfile::tempdir().unwrap();
+
+    // Empty session
+    let empty = nikyu(root.path()).args(["list"]).output().unwrap();
+    assert!(empty.status.success());
+    assert!(
+        String::from_utf8_lossy(&empty.stdout).contains("No active records"),
+        "{}",
+        String::from_utf8_lossy(&empty.stdout)
+    );
+    let empty_json = nikyu(root.path())
+        .args(["list", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_json.status.success());
+    assert_eq!(String::from_utf8(empty_json.stdout).unwrap().trim(), "[]");
+
+    // Compact two inputs into the same session
+    let log_file = root.path().join("build.log");
+    std::fs::write(
+        &log_file,
+        format!("{}ERROR: boom\n", "INFO ok\n".repeat(35)),
+    )
+    .unwrap();
+    let c1 = nikyu(root.path())
+        .args([
+            "compact",
+            log_file.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c1.status.success());
+    let j1: serde_json::Value = serde_json::from_slice(&c1.stdout).unwrap();
+    let h1 = j1["source"].as_str().unwrap().to_owned();
+
+    let raw_file = root.path().join("plain.txt");
+    std::fs::write(&raw_file, "hello world\n").unwrap();
+    let c2 = nikyu(root.path())
+        .args(["compact", raw_file.to_str().unwrap(), "--format", "raw"])
+        .output()
+        .unwrap();
+    assert!(c2.status.success());
+
+    // Default table output lists both records
+    let table = nikyu(root.path()).args(["list"]).output().unwrap();
+    assert!(table.status.success());
+    let table_out = String::from_utf8(table.stdout).unwrap();
+    assert!(table_out.contains("HANDLE"), "{table_out}");
+    assert!(table_out.contains(&h1), "{table_out}");
+
+    // --limit 1 truncates and reports total
+    let limited = nikyu(root.path())
+        .args(["list", "--limit", "1"])
+        .output()
+        .unwrap();
+    assert!(limited.status.success());
+    let limited_out = String::from_utf8(limited.stdout).unwrap();
+    assert!(
+        limited_out.contains("Showing 1 of 2 active records"),
+        "{limited_out}"
+    );
+
+    // --json --limit 0 returns all entries with expected fields
+    let all_json = nikyu(root.path())
+        .args(["list", "--json", "--limit", "0"])
+        .output()
+        .unwrap();
+    assert!(all_json.status.success());
+    let entries: Vec<serde_json::Value> = serde_json::from_slice(&all_json.stdout).unwrap();
+    assert_eq!(entries.len(), 2);
+    let log_entry = entries.iter().find(|e| e["handle"] == h1).unwrap();
+    assert_eq!(log_entry["format"], "logs");
+    assert_eq!(log_entry["archived"], true);
+    assert!(log_entry["omitted_lines"].as_u64().unwrap() > 0);
 }

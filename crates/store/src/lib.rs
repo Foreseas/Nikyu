@@ -88,6 +88,23 @@ pub struct Record {
     pub report: Report,
 }
 
+/// Summary of an active record in the session store, returned by [`Store::list`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredEntry {
+    pub handle: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub archived: bool,
+    pub format: nikyu_core::Format,
+    pub changed: bool,
+    pub original_bytes: usize,
+    pub emitted_bytes: usize,
+    pub original_tokens: usize,
+    pub emitted_tokens: usize,
+    pub saved_tokens: usize,
+    pub omitted_lines: usize,
+}
+
 #[derive(Debug, Default, Serialize)]
 pub struct Stats {
     pub records: usize,
@@ -649,6 +666,44 @@ impl Store {
         Ok(original)
     }
 
+    /// List active (unexpired) records in this session, newest first.
+    ///
+    /// Corrupt metadata is quarantined and skipped; foreign files and records
+    /// from an unknown schema are ignored without failing the call.
+    pub fn list(&self) -> Result<Vec<StoredEntry>> {
+        let _lock = self.lock()?;
+        let current = now();
+        let mut entries = Vec::new();
+        for path in self.paths()? {
+            let Some(record) = self.load_locked(&path, false)? else {
+                continue;
+            };
+            if record.expires_at <= current {
+                continue;
+            }
+            entries.push(StoredEntry {
+                handle: record.handle,
+                created_at: record.created_at,
+                expires_at: record.expires_at,
+                archived: record.archived,
+                format: record.report.format,
+                changed: record.report.changed,
+                original_bytes: record.report.original_bytes,
+                emitted_bytes: record.report.emitted_bytes,
+                original_tokens: record.report.original_tokens,
+                emitted_tokens: record.report.emitted_tokens,
+                saved_tokens: record.report.saved_tokens(),
+                omitted_lines: record.report.omitted_lines,
+            });
+        }
+        entries.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.handle.cmp(&b.handle))
+        });
+        Ok(entries)
+    }
+
     pub fn stats(&self) -> Result<Stats> {
         let _lock = self.lock()?;
         let mut stats = Stats::default();
@@ -998,5 +1053,70 @@ mod tests {
             Ok(())
         });
         assert_eq!((removed, left), (vec!["d.txt".to_owned()], 0));
+    }
+
+    #[test]
+    fn list_orders_newest_first_and_ignores_expired_corrupt_and_foreign() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "list-test").unwrap();
+        assert!(store.list().unwrap().is_empty());
+
+        let input = format!("{}\nERROR: boom\n", "INFO ok\n".repeat(40));
+        let h1 = handle();
+        let c1 = nikyu_core::compact(
+            &input,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h1,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h1, &input, &c1).unwrap();
+
+        let h2 = handle();
+        let c2 = nikyu_core::compact(
+            "plain text\n",
+            nikyu_core::Format::Raw,
+            nikyu_core::Tokenizer::Estimate,
+            &h2,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h2, "plain text\n", &c2).unwrap();
+
+        // Adjust h1 created_at to be older than h2 to test deterministic newest-first ordering.
+        let p1 = store.dir.join(format!("{h1}.json"));
+        let mut r1: Record = serde_json::from_slice(&fs::read(&p1).unwrap()).unwrap();
+        r1.created_at = r1.created_at.saturating_sub(100);
+        fs::write(&p1, serde_json::to_vec(&r1).unwrap()).unwrap();
+
+        // Add an expired record.
+        let h_exp = handle();
+        let c_exp = nikyu_core::compact(
+            "old\n",
+            nikyu_core::Format::Raw,
+            nikyu_core::Tokenizer::Estimate,
+            &h_exp,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h_exp, "old\n", &c_exp).unwrap();
+        let p_exp = store.dir.join(format!("{h_exp}.json"));
+        let mut r_exp: Record = serde_json::from_slice(&fs::read(&p_exp).unwrap()).unwrap();
+        r_exp.expires_at = 1;
+        fs::write(&p_exp, serde_json::to_vec(&r_exp).unwrap()).unwrap();
+
+        // Add a corrupt handle record and a foreign file.
+        let h_bad = handle();
+        fs::write(store.dir.join(format!("{h_bad}.json")), b"{not valid json").unwrap();
+        fs::write(store.dir.join("notes.json"), b"foreign").unwrap();
+
+        let entries = store.list().unwrap();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].handle, h2);
+        assert!(!entries[0].archived);
+        assert_eq!(entries[0].format, nikyu_core::Format::Raw);
+        assert_eq!(entries[1].handle, h1);
+        assert!(entries[1].archived);
+        assert_eq!(entries[1].format, nikyu_core::Format::Logs);
+        assert_eq!(entries[1].original_bytes, input.len());
+        assert!(entries[1].omitted_lines > 0);
     }
 }
