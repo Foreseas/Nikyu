@@ -1,0 +1,87 @@
+▶ checkout service
+  ✔ validates item 1 (1.670012ms)
+  ✔ validates item 2 (0.117727ms)
+  ✔ validates item 3 (0.093589ms)
+  ✔ validates item 4 (0.084777ms)
+  ✔ validates item 5 (0.095801ms)
+  ✔ validates item 6 (0.103217ms)
+  ✔ validates item 7 (0.092093ms)
+  ✔ validates item 8 (0.078406ms)
+  ✔ validates item 9 (0.130951ms)
+  ✔ validates item 10 (0.211092ms)
+  ✔ validates item 11 (0.097872ms)
+  ✔ validates item 12 (0.074144ms)
+  ✔ validates item 13 (0.037296ms)
+  ✔ validates item 14 (0.040406ms)
+  ✔ validates item 15 (0.057077ms)
+  ✔ validates item 16 (0.03216ms)
+  ✔ validates item 17 (0.048339ms)
+  ✔ validates item 18 (0.040947ms)
+  ✖ applies discount code (1.719223ms)
+  ﹣ handles expired coupon (0.057068ms) # pending v2 rules
+  ⚠ supports multi-currency (3.338108ms) # TODO
+  ✖ rejects negative quantity (0.071744ms)
+✖ checkout service (9.941016ms)
+ℹ tests 22
+ℹ suites 1
+ℹ pass 18
+ℹ fail 2
+ℹ cancelled 0
+ℹ skipped 1
+ℹ todo 1
+ℹ duration_ms 72.075754
+
+✖ failing tests:
+
+test at test/fail.test.mjs:11:3
+✖ applies discount code (1.719223ms)
+  AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:
+  
+  95 !== 90
+  
+      at TestContext.<anonymous> (file:///work/test/fail.test.mjs:12:12)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: 95,
+    expected: 90,
+    operator: 'strictEqual',
+    diff: 'simple'
+  }
+
+test at test/fail.test.mjs:19:3
+⚠ supports multi-currency (3.338108ms) # TODO
+  AssertionError [ERR_ASSERTION]: The expression evaluated to a falsy value:
+  
+    assert.ok(false)
+  
+      at TestContext.<anonymous> (file:///work/test/fail.test.mjs:20:12)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:974:7) {
+    generatedMessage: true,
+    code: 'ERR_ASSERTION',
+    actual: false,
+    expected: true,
+    operator: '==',
+    diff: 'simple'
+  }
+
+test at test/fail.test.mjs:23:3
+✖ rejects negative quantity (0.071744ms)
+  RangeError [Error]: quantity must be positive
+      at TestContext.<anonymous> (file:///work/test/fail.test.mjs:24:11)
+      at Test.runInAsyncScope (node:async_hooks:227:14)
+      at Test.run (node:internal/test_runner/test:1402:25)
+      at Suite.processPendingSubtests (node:internal/test_runner/test:974:18)
+      at Test.postRun (node:internal/test_runner/test:1542:19)
+      at Test.run (node:internal/test_runner/test:1467:12)
+      at async Suite.processPendingSubtests (node:internal/test_runner/test:974:7)

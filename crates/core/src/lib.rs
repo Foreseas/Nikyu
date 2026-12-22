@@ -40,6 +40,7 @@ pub enum Format {
     Eslint,
     Mypy,
     GoTest,
+    NodeTest,
 }
 
 impl Format {
@@ -66,6 +67,7 @@ impl Format {
         Self::Eslint,
         Self::Mypy,
         Self::GoTest,
+        Self::NodeTest,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -92,6 +94,7 @@ impl Format {
             Self::Eslint => "eslint",
             Self::Mypy => "mypy",
             Self::GoTest => "go-test",
+            Self::NodeTest => "node-test",
         }
     }
 

@@ -1,0 +1,42 @@
+▶ math utilities
+  ✔ adds pair 1 (1.439398ms)
+  ✔ adds pair 2 (0.124309ms)
+  ✔ adds pair 3 (0.080515ms)
+  ✔ adds pair 4 (0.076002ms)
+  ✔ adds pair 5 (0.15497ms)
+  ✔ adds pair 6 (0.594238ms)
+  ✔ adds pair 7 (0.305532ms)
+  ✔ adds pair 8 (0.512247ms)
+  ✔ adds pair 9 (0.592289ms)
+  ✔ adds pair 10 (0.649735ms)
+  ✔ adds pair 11 (0.382267ms)
+  ✔ adds pair 12 (0.286705ms)
+  ✔ adds pair 13 (0.293565ms)
+  ✔ adds pair 14 (0.207067ms)
+  ✔ adds pair 15 (0.077101ms)
+  ✔ adds pair 16 (0.074234ms)
+  ✔ adds pair 17 (1.045169ms)
+  ✔ adds pair 18 (0.057398ms)
+✔ math utilities (9.742065ms)
+▶ string helpers
+  ✔ normalizes token 1 (0.111465ms)
+  ✔ normalizes token 2 (0.027286ms)
+  ✔ normalizes token 3 (0.021825ms)
+  ✔ normalizes token 4 (0.021624ms)
+  ✔ normalizes token 5 (0.019722ms)
+  ✔ normalizes token 6 (0.020396ms)
+  ✔ normalizes token 7 (0.020555ms)
+  ✔ normalizes token 8 (0.020184ms)
+  ✔ normalizes token 9 (0.020959ms)
+  ✔ normalizes token 10 (0.037756ms)
+  ✔ normalizes token 11 (0.020772ms)
+  ✔ normalizes token 12 (0.020146ms)
+✔ string helpers (0.583296ms)
+ℹ tests 30
+ℹ suites 2
+ℹ pass 30
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 93.929107

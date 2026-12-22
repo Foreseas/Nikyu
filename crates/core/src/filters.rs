@@ -199,6 +199,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String
             return diagnostics_view(input, format, policy);
         }
         Format::GoTest => return go_test_view(input, policy),
+        Format::NodeTest => return node_test_view(input, policy),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -1614,4 +1615,101 @@ fn compact_go_test_chunk(
         out.push_str(raw);
     }
     removed
+}
+
+fn is_node_test_summary(line: &str) -> bool {
+    for prefix in ["ℹ tests ", "ℹ pass ", "ℹ duration_ms "] {
+        if let Some(rest) = line.strip_prefix(prefix) {
+            return rest.bytes().next().is_some_and(|b| b.is_ascii_digit());
+        }
+    }
+    false
+}
+
+fn parse_node_test_suite_header(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    let name = trimmed.strip_prefix("▶ ")?;
+    (!name.is_empty()).then_some((indent, name))
+}
+
+fn parse_node_test_pass(line: &str) -> Option<(usize, &str)> {
+    let trimmed = line.trim_start_matches(' ');
+    let indent = line.len() - trimmed.len();
+    let rest = trimmed.strip_prefix("✔ ")?;
+    let before_ms = rest.strip_suffix("ms)")?;
+    let (name, dur) = before_ms.rsplit_once(" (")?;
+    if name.is_empty()
+        || dur.is_empty()
+        || !dur.bytes().any(|b| b.is_ascii_digit())
+        || !dur.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return None;
+    }
+    Some((indent, name))
+}
+
+/// Omits passing test lines (`✔ <name> (<ms>ms)`) and fully passing suite headers
+/// (`▶ <suite>` paired with `✔ <suite> (<ms>ms)`) from Node.js `node --test` spec output.
+///
+/// Single linear pass with O(nesting depth) auxiliary state. Failing, skipped and todo
+/// tests, `ℹ` summary lines, the `✖ failing tests:` section with assertion diffs and
+/// stack traces, protected lines and unrecognized output stay byte-exact.
+fn node_test_view(input: &str, policy: &Policy) -> (String, usize) {
+    if !input
+        .split_inclusive('\n')
+        .any(|raw| is_node_test_summary(strip(raw)))
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0usize;
+    let mut pending_headers: Vec<(usize, &str, &str)> = Vec::new();
+    let mut in_failures = false;
+
+    for (line_no, raw) in (1usize..).zip(input.split_inclusive('\n')) {
+        if in_failures {
+            out.push_str(raw);
+            continue;
+        }
+        let line = strip(raw);
+        if policy.protects(line_no, raw) {
+            for (_, _, header) in pending_headers.drain(..) {
+                out.push_str(header);
+            }
+            out.push_str(raw);
+            if line == "✖ failing tests:" {
+                in_failures = true;
+            }
+            continue;
+        }
+        if let Some((indent, name)) = parse_node_test_suite_header(line) {
+            pending_headers.push((indent, name, raw));
+            continue;
+        }
+        if let Some((indent, name)) = parse_node_test_pass(line) {
+            if pending_headers
+                .last()
+                .is_some_and(|&(h_indent, h_name, _)| h_indent == indent && h_name == name)
+            {
+                pending_headers.pop();
+                removed += 2;
+            } else {
+                removed += 1;
+            }
+            continue;
+        }
+        for (_, _, header) in pending_headers.drain(..) {
+            out.push_str(header);
+        }
+        out.push_str(raw);
+        if line == "✖ failing tests:" {
+            in_failures = true;
+        }
+    }
+    for (_, _, header) in pending_headers.drain(..) {
+        out.push_str(header);
+    }
+    (out, removed)
 }

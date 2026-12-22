@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- New `node-test` format and `run` auto-detection for `node --test` (keeping non-`spec` `--test-reporter` formats and `--watch` raw): omits passing test lines and fully passing suite headers while preserving failures, skips, todos, `ℹ` summaries and full `✖ failing tests:` details.
 - `nikyu read` supports `--grep PATTERN` (with `-C`/`--context` and `-i`/`--ignore-case`, combinable with `--lines`) and MCP `nikyu_read` supports optional `grep`, `context` and `ignore_case` parameters for memory-bounded regex search over stored originals.
 - `run` detects `go test` after Go's leading `-C dir` (or `-C=dir`) flag, such as `go -C api test ./...`.
 - `run` unwraps POSIX shell `-c` wrappers when separate short flags, long login/profile options or `-o opt` appear before `-c` (with an optional `--` before the command string); interactive, trace and noexec shell options still pass through.

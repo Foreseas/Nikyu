@@ -588,6 +588,11 @@ fn detect_command(args: &[OsString]) -> Format {
             Format::Ruff
         }
         "go" if go_test_args(&rest).is_some_and(go_test_prints_text) => Format::GoTest,
+        "node" | "nodejs"
+            if rest.iter().any(|s| s.as_ref() == "--test") && node_test_prints_spec(&rest) =>
+        {
+            Format::NodeTest
+        }
         "dotnet"
             if rest
                 .iter()
@@ -692,6 +697,12 @@ fn go_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
                     .or_else(|| s.strip_prefix("--json="))
                     .is_none_or(|v| matches!(v, "false" | "0"))
         })
+}
+
+/// Whether `node --test` prints its default spec report: no `--test-reporter`,
+/// or `--test-reporter spec`.
+fn node_test_prints_spec(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    every_option_value(rest, "--test-reporter", |reporter| reporter == "spec")
 }
 
 /// Whether `vitest run` prints a standard text report: no `--reporter`, or one
@@ -2523,6 +2534,34 @@ mod tests {
             (&["command", "-v", "cargo"], Format::Raw),
             (&["exec"], Format::Raw),
             (&["exec", "-a"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_node_test_and_leaves_non_spec_reporters_and_watch_raw() {
+        for (command, expected) in [
+            (&["node", "--test"][..], Format::NodeTest),
+            (&["node", "--test", "test/math.test.mjs"], Format::NodeTest),
+            (
+                &["node", "--test", "--test-reporter", "spec"],
+                Format::NodeTest,
+            ),
+            (
+                &["node", "--test", "--test-reporter=spec", "test/"],
+                Format::NodeTest,
+            ),
+            (&["nodejs", "--test", "test/"], Format::NodeTest),
+            (&["sh", "-c", "node --test test/"], Format::NodeTest),
+            (&["env", "CI=1", "node", "--test"], Format::NodeTest),
+            (&["node", "--test", "--test-reporter", "tap"], Format::Raw),
+            (&["node", "--test", "--test-reporter=junit"], Format::Raw),
+            (&["node", "--test", "--test-reporter=dot"], Format::Raw),
+            (&["node", "--test", "--test-reporter=lcov"], Format::Raw),
+            (&["node", "--test", "--test-reporter"], Format::Raw),
+            (&["node", "--test", "--watch"], Format::Raw),
+            (&["node", "index.js"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

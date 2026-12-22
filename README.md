@@ -30,12 +30,12 @@ Nikyu wraps a command (or compacts a file or stdin) and drops only what a model 
 | --- | --- |
 | `nikyu run -- CMD...` | Run a command once, compact its output, keep the exit status (`--timeout-seconds`, exit 124 on timeout) |
 | `nikyu compact [FILE\|-]` | Compact a UTF-8 file or stdin (`--json` adds content and metrics) |
-| `nikyu read HANDLE` | Recover the exact original, optionally `--lines A:B` |
+| `nikyu read HANDLE` | Recover the exact original, optionally `--lines A:B` or `--grep PATTERN` |
 | `nikyu count` / `stats` / `prune` / `doctor` | Count tokens, show local savings, delete expired records, check the setup |
 | `nikyu mcp --root DIR` | Stdio MCP server confined to DIR: `nikyu_file`, `nikyu_read`, `nikyu_stats` ([MCP](docs/MCP.md)) |
 | `nikyu completions SHELL` | Completion script for bash, zsh, fish, PowerShell or elvish |
 
-`run` picks the format from the command, also through `bash -c`, `pwsh -Command`, `cmd /c` or `npx`: cargo, pytest, vitest, ruff, git, npm, pnpm, yarn, bun, tsc, eslint, mypy, pip, dotnet, go test, the `package.json` script behind `npm test` or `npm run <script>`, and stack traces. Options and environment variables: [docs/USAGE.md](docs/USAGE.md). Formats: [docs/FORMATS.md](docs/FORMATS.md).
+`run` picks the format from the command, also through `bash -c`, `pwsh -Command`, `cmd /c` or `npx`: cargo, pytest, vitest, ruff, git, npm, pnpm, yarn, bun, tsc, eslint, mypy, pip, dotnet, go test, node --test, the `package.json` script behind `npm test` or `npm run <script>`, and stack traces. Options and environment variables: [docs/USAGE.md](docs/USAGE.md). Formats: [docs/FORMATS.md](docs/FORMATS.md).
 
 ## Development
 
