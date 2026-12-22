@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `run` unwraps `poetry run`, `pipenv run`, `pdm run`, `hatch run`, GNU `timeout`, and `python -m ruff check` for format detection.
 - New `node-test` format and `run` auto-detection for `node --test` (keeping non-`spec` `--test-reporter` formats and `--watch` raw): omits passing test lines and fully passing suite headers while preserving failures, skips, todos, `ℹ` summaries and full `✖ failing tests:` details.
 - `nikyu read` supports `--grep PATTERN` (with `-C`/`--context` and `-i`/`--ignore-case`, combinable with `--lines`) and MCP `nikyu_read` supports optional `grep`, `context` and `ignore_case` parameters for memory-bounded regex search over stored originals.
 - `run` detects `go test` after Go's leading `-C dir` (or `-C=dir`) flag, such as `go -C api test ./...`.
@@ -32,6 +33,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- `run` keeps machine-readable output raw for `git status --porcelain`, `git ... -z`, `cargo test -- --format json|terse`, and `vitest run -r json`.
 - `nikyu_store::lines` avoids integer overflow on extreme line ranges (such as `1:usize::MAX`), and `Store::stats` uses saturating arithmetic.
 - MCP stdio server ignores blank lines on stdin and treats `"arguments": null` in `tools/call` the same as an omitted object.
 - `run` retries launching a program a few times when Linux reports `ETXTBSY` for a freshly written executable, instead of failing with exit code 126.

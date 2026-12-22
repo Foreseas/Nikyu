@@ -115,6 +115,10 @@ fn inner_command(args: &[OsString], dir: Option<&Path>) -> Option<Vec<OsString>>
         "env" => env_words(&rest)?,
         "command" => command_builtin_words(&rest)?,
         "exec" => exec_builtin_words(&rest)?,
+        "poetry" => poetry_run_words(&rest)?,
+        "pipenv" | "pdm" => subcommand_run_words(&rest)?,
+        "hatch" => hatch_run_words(&rest)?,
+        "timeout" => timeout_words(&rest)?,
         _ => return None,
     };
     Some(words.into_iter().map(OsString::from).collect())
@@ -462,6 +466,84 @@ fn exec_builtin_words(rest: &[String]) -> Option<Vec<String>> {
     (i < rest.len()).then(|| rest[i..].to_vec())
 }
 
+/// The command that `poetry [global options] run [--] CMD...` runs.
+fn poetry_run_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "run" => {
+                i += 1;
+                if rest.get(i).is_some_and(|s| s == "--") {
+                    i += 1;
+                }
+                return (i < rest.len()).then(|| rest[i..].to_vec());
+            }
+            "-q" | "--quiet" | "-n" | "--no-interaction" | "--no-ansi" | "--ansi" | "-v"
+            | "-vv" | "-vvv" | "--verbose" => i += 1,
+            "-C" | "--directory" | "-P" | "--project" => {
+                i += 2;
+                if i > rest.len() {
+                    return None;
+                }
+            }
+            arg if arg.starts_with("--directory=") || arg.starts_with("--project=") => i += 1,
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The command that `<tool> run [--] CMD...` (`pipenv run`, `pdm run`) runs.
+fn subcommand_run_words(rest: &[String]) -> Option<Vec<String>> {
+    if rest.first().map(String::as_str) != Some("run") {
+        return None;
+    }
+    let mut i = 1;
+    if rest.get(i).is_some_and(|s| s == "--") {
+        i += 1;
+    }
+    (i < rest.len()).then(|| rest[i..].to_vec())
+}
+
+/// The command that `hatch run [--] CMD...` runs (leaving `env:script` specs raw).
+fn hatch_run_words(rest: &[String]) -> Option<Vec<String>> {
+    let words = subcommand_run_words(rest)?;
+    if words.first().is_some_and(|w| w.contains(':')) {
+        return None;
+    }
+    Some(words)
+}
+
+/// The command that GNU `timeout [options] DURATION CMD...` runs.
+fn timeout_words(rest: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--preserve-status" | "--foreground" | "-v" | "--verbose" => i += 1,
+            "-k" | "--kill-after" | "-s" | "--signal" => {
+                i += 2;
+                if i > rest.len() {
+                    return None;
+                }
+            }
+            arg if arg.starts_with("--kill-after=") || arg.starts_with("--signal=") => i += 1,
+            "--" => {
+                i += 1;
+                break;
+            }
+            arg if arg.starts_with('-') => return None,
+            _ => break,
+        }
+    }
+    // Expect a non-empty duration token followed by at least the command name.
+    let duration = rest.get(i)?;
+    if duration.is_empty() || duration.starts_with('-') {
+        return None;
+    }
+    let cmd_start = i + 1;
+    (cmd_start < rest.len()).then(|| rest[cmd_start..].to_vec())
+}
+
 fn simple_words(script: &str, single_quotes: bool) -> Option<Vec<String>> {
     let script = script.trim();
     let script = script.strip_suffix("2>&1").map_or(script, str::trim_end);
@@ -538,6 +620,17 @@ fn detect_command(args: &[OsString]) -> Format {
     if runs_python_module(&name, &rest, "mypy") {
         return if mypy_prints_text(&rest) {
             Format::Mypy
+        } else {
+            Format::Raw
+        };
+    }
+    if runs_python_module(&name, &rest, "ruff") {
+        let after_ruff = rest
+            .iter()
+            .skip_while(|s| s.as_ref() != "ruff" && s.as_ref() != "-mruff")
+            .nth(1);
+        return if after_ruff.is_some_and(|s| s.as_ref() == "check") && ruff_prints_text(&rest) {
+            Format::Ruff
         } else {
             Format::Raw
         };
@@ -663,7 +756,7 @@ fn ruff_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--message-format", |format| {
         !format.is_empty() && format.split(',').all(|token| !token.starts_with("json"))
-    })
+    }) && every_option_value(rest, "--format", |format| format == "pretty")
 }
 
 /// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
@@ -708,9 +801,8 @@ fn node_test_prints_spec(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// Whether `vitest run` prints a standard text report: no `--reporter`, or one
 /// that names `default`, `verbose` or `basic`.
 fn vitest_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    every_option_value(rest, "--reporter", |reporter| {
-        matches!(reporter, "default" | "verbose" | "basic")
-    })
+    let ok = |reporter: &str| matches!(reporter, "default" | "verbose" | "basic");
+    every_option_value(rest, "--reporter", ok) && every_option_value(rest, "-r", ok)
 }
 
 /// Whether the command runs a program of the user's own whose uncaught error ends
@@ -846,9 +938,15 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
             break;
         }
     }
-    if rest
-        .iter()
-        .any(|s| s.starts_with("--word-diff") || s.starts_with("--color-words"))
+    if rest.iter().any(|s| {
+        s.as_ref() == "-z" || s.starts_with("--word-diff") || s.starts_with("--color-words")
+    }) {
+        return Format::Raw;
+    }
+    if subcommand == Some("status")
+        && rest
+            .iter()
+            .any(|s| s.as_ref() == "--porcelain" || s.starts_with("--porcelain="))
     {
         return Format::Raw;
     }
@@ -2562,6 +2660,104 @@ mod tests {
             (&["node", "--test", "--test-reporter"], Format::Raw),
             (&["node", "--test", "--watch"], Format::Raw),
             (&["node", "index.js"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn structured_output_guards_keep_porcelain_nul_cargo_json_and_vitest_short_r_raw() {
+        for (command, expected) in [
+            (&["git", "status", "--porcelain"][..], Format::Raw),
+            (&["git", "status", "--porcelain=v2"], Format::Raw),
+            (&["git", "status", "-z"], Format::Raw),
+            (&["git", "diff", "-z"], Format::Raw),
+            (&["git", "log", "-z"], Format::Raw),
+            (&["cargo", "test", "--", "--format", "json"], Format::Raw),
+            (
+                &[
+                    "cargo",
+                    "test",
+                    "--",
+                    "-Z",
+                    "unstable-options",
+                    "--format=json",
+                ],
+                Format::Raw,
+            ),
+            (&["cargo", "test", "--", "--format=terse"], Format::Raw),
+            (&["cargo", "test", "--", "--format=pretty"], Format::Cargo),
+            (&["vitest", "run", "-r", "json"], Format::Raw),
+            (&["vitest", "run", "-r=junit"], Format::Raw),
+            (&["vitest", "run", "-r", "verbose"], Format::Vitest),
+            (&["python", "-m", "ruff", "check", "."], Format::Ruff),
+            (
+                &[
+                    "python3",
+                    "-m",
+                    "ruff",
+                    "check",
+                    "--output-format=json",
+                    ".",
+                ],
+                Format::Raw,
+            ),
+            (
+                &["python", "-m", "ruff", "format", "--check", "."],
+                Format::Raw,
+            ),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unwraps_poetry_pipenv_pdm_hatch_and_timeout_wrappers() {
+        for (command, expected) in [
+            (&["poetry", "run", "pytest", "-q"][..], Format::Pytest),
+            (
+                &["poetry", "-C", "backend", "run", "ruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &["poetry", "--directory=api", "run", "mypy", "src"],
+                Format::Mypy,
+            ),
+            (&["pipenv", "run", "pytest"], Format::Pytest),
+            (&["pdm", "run", "pytest", "-v"], Format::Pytest),
+            (&["hatch", "run", "pytest"], Format::Pytest),
+            (&["hatch", "run", "lint:check"], Format::Raw),
+            (&["timeout", "60", "cargo", "test"], Format::Cargo),
+            (
+                &["timeout", "-k", "5s", "-s", "TERM", "30s", "pytest", "-q"],
+                Format::Pytest,
+            ),
+            (
+                &[
+                    "timeout",
+                    "--preserve-status",
+                    "--foreground",
+                    "120",
+                    "go",
+                    "test",
+                    "./...",
+                ],
+                Format::GoTest,
+            ),
+            (
+                &["timeout", "--signal=KILL", "30", "node", "--test"],
+                Format::NodeTest,
+            ),
+            (
+                &["env", "CI=1", "timeout", "60", "poetry", "run", "pytest"],
+                Format::Pytest,
+            ),
+            (&["timeout", "60"], Format::Raw),
+            (
+                &["timeout", "--unknown", "60", "cargo", "test"],
+                Format::Raw,
+            ),
+            (&["poetry", "run"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
