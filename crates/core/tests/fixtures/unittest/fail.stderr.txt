@@ -1,0 +1,46 @@
+test_a01_ok (test_app.TestService.test_a01_ok) ... ok
+test_a02_ok (test_app.TestService.test_a02_ok) ... ok
+test_a03_ok (test_app.TestService.test_a03_ok) ... ok
+test_a04_ok (test_app.TestService.test_a04_ok) ... ok
+test_a05_ok (test_app.TestService.test_a05_ok) ... ok
+test_a06_ok (test_app.TestService.test_a06_ok) ... ok
+test_a07_ok (test_app.TestService.test_a07_ok) ... ok
+test_a08_ok (test_app.TestService.test_a08_ok) ... ok
+test_a09_ok (test_app.TestService.test_a09_ok) ... ok
+test_a10_ok (test_app.TestService.test_a10_ok) ... ok
+test_a11_ok (test_app.TestService.test_a11_ok) ... ok
+test_a12_ok (test_app.TestService.test_a12_ok) ... ok
+test_a13_ok (test_app.TestService.test_a13_ok) ... ok
+test_a14_ok (test_app.TestService.test_a14_ok) ... ok
+test_a15_ok (test_app.TestService.test_a15_ok) ... ok
+test_b01_fail_assertion (test_app.TestService.test_b01_fail_assertion) ... FAIL
+test_b02_skipped (test_app.TestService.test_b02_skipped) ... skipped 'requires optional backend'
+test_b03_error_runtime (test_app.TestService.test_b03_error_runtime) ... ERROR
+test_b04_expected_failure (test_app.TestService.test_b04_expected_failure) ... expected failure
+test_c01_ok (test_app.TestService.test_c01_ok) ... ok
+test_c02_ok (test_app.TestService.test_c02_ok) ... ok
+test_c03_ok (test_app.TestService.test_c03_ok) ... ok
+test_c04_ok (test_app.TestService.test_c04_ok) ... ok
+test_c05_ok (test_app.TestService.test_c05_ok) ... ok
+
+======================================================================
+ERROR: test_b03_error_runtime (test_app.TestService.test_b03_error_runtime)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/nikyu-unittest-cuXKw9/fail_suite/test_app.py", line 28, in test_b03_error_runtime
+    raise ValueError("invalid payload format")
+ValueError: invalid payload format
+
+======================================================================
+FAIL: test_b01_fail_assertion (test_app.TestService.test_b01_fail_assertion)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/nikyu-unittest-cuXKw9/fail_suite/test_app.py", line 21, in test_b01_fail_assertion
+    self.assertEqual(10 * 2, 21, "mismatch in total")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 20 != 21 : mismatch in total
+
+----------------------------------------------------------------------
+Ran 24 tests in 0.001s
+
+FAILED (failures=1, errors=1, skipped=1, expected failures=1)

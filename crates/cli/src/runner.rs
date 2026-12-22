@@ -614,6 +614,9 @@ fn detect_command(args: &[OsString]) -> Format {
     if is_pytest(&name, &rest) {
         return Format::Pytest;
     }
+    if runs_python_module(&name, &rest, "unittest") {
+        return Format::Unittest;
+    }
     if is_pip_install(&name, &rest) {
         return Format::Pip;
     }
@@ -2758,6 +2761,49 @@ mod tests {
                 Format::Raw,
             ),
             (&["poetry", "run"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_python_unittest_across_interpreters_flags_and_wrappers() {
+        for (command, expected) in [
+            (&["python", "-m", "unittest"][..], Format::Unittest),
+            (&["python3", "-m", "unittest", "-v"], Format::Unittest),
+            (
+                &[
+                    "python3.13",
+                    "-u",
+                    "-B",
+                    "-W",
+                    "ignore",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "-v",
+                ],
+                Format::Unittest,
+            ),
+            (&["python", "-munittest", "--locals"], Format::Unittest),
+            (&["py", "-3", "-m", "unittest", "-v"], Format::Unittest),
+            (
+                &["uv", "run", "python", "-m", "unittest", "-v"],
+                Format::Unittest,
+            ),
+            (
+                &["poetry", "run", "python", "-m", "unittest", "-v"],
+                Format::Unittest,
+            ),
+            (
+                &["env", "CI=1", "python3", "-m", "unittest", "-v"],
+                Format::Unittest,
+            ),
+            (
+                &["sh", "-c", "python3 -m unittest discover -v"],
+                Format::Unittest,
+            ),
+            (&["python3", "test_app.py"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

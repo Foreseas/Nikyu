@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- New `unittest` format and `run` auto-detection for `python -m unittest` (`python`, `python3`, `py`, including leading interpreter flags and wrappers): omits verbose passing test lines (`... ok`) while preserving failures, errors, skips, expected failures, full tracebacks and summaries.
+
 - `nikyu list [--limit N] [--json]` (backed by `Store::list`) and MCP `nikyu_list` list active session handles newest first with size, format and archive metadata while safely ignoring corrupt or foreign files.
 - MCP `nikyu_file` supports optional `grep`, `context` and `ignore_case` parameters (combinable with `start_line`/`end_line`, bounded to 128 KiB), matching `nikyu_read`.
 

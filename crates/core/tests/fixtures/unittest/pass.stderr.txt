@@ -1,0 +1,33 @@
+test_add_negative (test_math.TestArithmetic.test_add_negative) ... ok
+test_add_positive (test_math.TestArithmetic.test_add_positive) ... ok
+test_add_zero (test_math.TestArithmetic.test_add_zero) ... ok
+test_div_exact (test_math.TestArithmetic.test_div_exact) ... ok
+test_mod_basic (test_math.TestArithmetic.test_mod_basic) ... ok
+test_mul_positive (test_math.TestArithmetic.test_mul_positive) ... ok
+test_mul_zero (test_math.TestArithmetic.test_mul_zero) ... ok
+test_pow_basic (test_math.TestArithmetic.test_pow_basic) ... ok
+test_sub_positive (test_math.TestArithmetic.test_sub_positive) ... ok
+test_sub_zero (test_math.TestArithmetic.test_sub_zero) ... ok
+test_dict_get (test_math.TestCollections.test_dict_get) ... ok
+test_dict_keys (test_math.TestCollections.test_dict_keys) ... ok
+test_in_operator (test_math.TestCollections.test_in_operator) ... ok
+test_list_append (test_math.TestCollections.test_list_append) ... ok
+test_list_sort (test_math.TestCollections.test_list_sort) ... ok
+test_set_intersect (test_math.TestCollections.test_set_intersect) ... ok
+test_set_union (test_math.TestCollections.test_set_union) ... ok
+test_tuple_index (test_math.TestCollections.test_tuple_index) ... ok
+test_endswith (test_math.TestStrings.test_endswith) ... ok
+test_find (test_math.TestStrings.test_find) ... ok
+test_join (test_math.TestStrings.test_join) ... ok
+test_len (test_math.TestStrings.test_len) ... ok
+test_lower (test_math.TestStrings.test_lower) ... ok
+test_replace (test_math.TestStrings.test_replace) ... ok
+test_split (test_math.TestStrings.test_split) ... ok
+test_startswith (test_math.TestStrings.test_startswith) ... ok
+test_strip (test_math.TestStrings.test_strip) ... ok
+test_upper (test_math.TestStrings.test_upper) ... ok
+
+----------------------------------------------------------------------
+Ran 28 tests in 0.001s
+
+OK

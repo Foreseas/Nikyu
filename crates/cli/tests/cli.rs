@@ -1110,6 +1110,8 @@ fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
         ("go-test", "go-test/fail-verbose.stdout.txt"),
         ("node-test", "node-test/pass.stdout.txt"),
         ("node-test", "node-test/fail.stdout.txt"),
+        ("unittest", "unittest/pass.stderr.txt"),
+        ("unittest", "unittest/fail.stderr.txt"),
     ] {
         let path = format!("{fixtures}/{name}");
         let original = std::fs::read(&path).unwrap();

@@ -200,6 +200,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String
         }
         Format::GoTest => return go_test_view(input, policy),
         Format::NodeTest => return node_test_view(input, policy),
+        Format::Unittest => return unittest_view(input, policy),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -1712,4 +1713,98 @@ fn node_test_view(input: &str, policy: &Policy) -> (String, usize) {
         out.push_str(header);
     }
     (out, removed)
+}
+
+const UNITTEST_EQ_BAR: &str =
+    "======================================================================";
+const UNITTEST_DASH_BAR: &str =
+    "----------------------------------------------------------------------";
+
+fn is_unittest_ran_line(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let Some(rest) = trimmed.strip_prefix("Ran ") else {
+        return false;
+    };
+    let digit_end = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_end == 0 {
+        return false;
+    }
+    let after = &rest[digit_end..];
+    (after.starts_with(" test in ") || after.starts_with(" tests in ")) && after.ends_with('s')
+}
+
+/// True for a verbose `python -m unittest -v` passing test line, e.g.:
+/// `test_add (test_math.TestArithmetic.test_add) ... ok`.
+fn is_unittest_pass_line(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let Some(head) = trimmed.strip_suffix(" ... ok") else {
+        return false;
+    };
+    !head.is_empty() && !head.starts_with([' ', '\t']) && head.contains('(') && head.ends_with(')')
+}
+
+/// True for the first line of a verbose `unittest` test that has a docstring:
+/// `test_add (test_math.TestArithmetic.test_add)` (followed by `<doc> ... ok`).
+fn is_unittest_docstring_header(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty() || trimmed.starts_with([' ', '\t']) || trimmed.contains(" ... ") {
+        return false;
+    }
+    let Some((name, rest)) = trimmed.split_once(" (") else {
+        return false;
+    };
+    !name.is_empty() && !name.contains(' ') && rest.ends_with(')') && rest.len() > 1
+}
+
+fn is_unittest_docstring_ok(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    trimmed
+        .strip_suffix(" ... ok")
+        .is_some_and(|head| !head.is_empty() && !head.starts_with([' ', '\t']))
+}
+
+/// `python -m unittest -v`: omit passing test lines (including two-line docstring
+/// passes) before the failure/summary separator bars, while preserving failures,
+/// errors, skips, expected failures, tracebacks, and the `Ran N tests` summary
+/// byte-exact. Non-verbose or unrecognized output passes through unchanged.
+fn unittest_view(input: &str, policy: &Policy) -> (String, usize) {
+    if !input.split_inclusive('\n').any(is_unittest_ran_line) {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut in_details = false;
+    let mut iter = input.split_inclusive('\n').enumerate().peekable();
+
+    while let Some((idx, line)) = iter.next() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if !in_details && (trimmed == UNITTEST_EQ_BAR || trimmed == UNITTEST_DASH_BAR) {
+            in_details = true;
+        }
+        if !in_details {
+            let line_no = idx + 1;
+            if is_unittest_pass_line(line) && !policy.protects(line_no, line) {
+                omitted += 1;
+                continue;
+            }
+            if is_unittest_docstring_header(line)
+                && !policy.protects(line_no, line)
+                && let Some(&(next_idx, next_line)) = iter.peek()
+                && is_unittest_docstring_ok(next_line)
+                && !policy.protects(next_idx + 1, next_line)
+            {
+                iter.next();
+                omitted += 2;
+                continue;
+            }
+        }
+        out.push_str(line);
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
 }
