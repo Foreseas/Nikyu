@@ -31,6 +31,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Optimized `nikyu-core` hot paths with byte-identical output: `compact` avoids redundant full-input copies and comparisons on passthrough/unchanged inputs, `pytest` uses a single-pass pre-scan and zero-regex passing-line parser, `cargo` replaces per-line regex checks with slice fast paths, and `logs`/`ruff` skip repeat lookahead when the next line differs.
+
 - `run` unwraps `uv run` as a general command wrapper (including `-m` / `--module`), so formats apply to the inner command the same way as for `npx` or a shell `-c` string.
 - Shorter README with a quickstart; install, MCP host setup, configuration and shell completions moved to [docs/INSTALL.md](docs/INSTALL.md), [docs/MCP.md](docs/MCP.md) and [docs/USAGE.md](docs/USAGE.md).
 - Install instructions lead with global installs and no longer need a GitHub CLI login; the broken PowerShell line is fixed.

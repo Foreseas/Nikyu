@@ -3,8 +3,6 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
-static PYTEST_PASS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([^\r\n]+::[^\r\n]+) PASSED(?: +\[ *\d+%\])?$").unwrap());
 /// pytest-rerunfailures' classic verbose rerun line: `tests/a.py::test_x RERUN [ 50%]`.
 static PYTEST_RERUN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([^\r\n]+::[^\r\n]+) RERUN(?: +\[ *\d+%\])?$").unwrap());
@@ -23,9 +21,6 @@ static XDIST_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([^\s\[][^\r\n]*::[^\r\n]*[^\s]) $").unwrap());
 static VITEST_PASS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^\s*[✓✔] .+ \(\d+ tests?\) \d+(?:\.\d+)?m?s$").unwrap());
-/// libtest's pretty format for one passing test, doctests included.
-static CARGO_TEST_OK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^test [^\r\n]+ \.\.\. ok$").unwrap());
 /// Cargo's right-aligned progress status for one package.
 static CARGO_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^ *(Compiling|Checking) [^\s]+ v[0-9][^\s]*(?: \([^\r\n]+\))?$").unwrap()
@@ -186,21 +181,21 @@ const RUST_LIBRARY: [&str; 17] = [
     "RtlUserThreadStart",
 ];
 
-pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<(String, usize)> {
     if format == Format::Raw {
-        return (input.to_owned(), 0);
+        return None;
     }
     match format {
-        Format::Json => return json_whitespace(input, policy),
-        Format::GitDiff => return git_view(input, policy, false),
-        Format::GitLog => return git_view(input, policy, true),
-        Format::Trace => return trace_view(input, policy),
+        Format::Json => return Some(json_whitespace(input, policy)),
+        Format::GitDiff => return Some(git_view(input, policy, false)),
+        Format::GitLog => return Some(git_view(input, policy, true)),
+        Format::Trace => return Some(trace_view(input, policy)),
         Format::Tsc | Format::Eslint | Format::Mypy => {
-            return diagnostics_view(input, format, policy);
+            return Some(diagnostics_view(input, format, policy));
         }
-        Format::GoTest => return go_test_view(input, policy),
-        Format::NodeTest => return node_test_view(input, policy),
-        Format::Unittest => return unittest_view(input, policy),
+        Format::GoTest => return Some(go_test_view(input, policy)),
+        Format::NodeTest => return Some(node_test_view(input, policy)),
+        Format::Unittest => return Some(unittest_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -209,9 +204,13 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> (String
         && let Some(summary) = cargo_test_success(input, policy)
         && marked_len(&summary) < marked_len(&view)
     {
-        return summary;
+        return Some(summary);
     }
-    view
+    if view.1 == 0 && view.0.len() == input.len() && view.0 == input {
+        None
+    } else {
+        Some(view)
+    }
 }
 
 /// Length of a view once `compact` has prepended its recovery marker (handles are
@@ -232,8 +231,60 @@ fn marked_len(view: &(String, usize)) -> usize {
 
 /// libtest's line of a passing test. A line that is an ignored test whose reason
 /// happens to end in `... ok` is not one.
+///
+/// Equivalent to `CARGO_TEST_OK.is_match(line) && !CARGO_TEST_IGNORED.is_match(line)`
+/// without invoking the regex engine on every passing test line.
+#[inline]
 fn is_test_ok(line: &str) -> bool {
-    CARGO_TEST_OK.is_match(line) && !CARGO_TEST_IGNORED.is_match(line)
+    let Some(mid) = line
+        .strip_prefix("test ")
+        .and_then(|s| s.strip_suffix(" ... ok"))
+    else {
+        return false;
+    };
+    if mid.is_empty() || mid.contains('\r') {
+        return false;
+    }
+    // Only check the ignored regex if the line even contains " ... ignored".
+    !mid.contains(" ... ignored") || !CARGO_TEST_IGNORED.is_match(line)
+}
+
+#[inline]
+fn looks_like_cargo_progress(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    trimmed.starts_with("Compiling ") || trimmed.starts_with("Checking ")
+}
+
+/// Pure-slice equivalent of `PYTEST_PASS` (`^([^\r\n]+::[^\r\n]+) PASSED(?: +\[ *\d+%\])?$`).
+#[inline]
+fn parse_pytest_pass(line: &str) -> Option<&str> {
+    if line.contains('\r') {
+        return None;
+    }
+    let before_pct = if let Some(without_close) = line.strip_suffix(']') {
+        if let Some(open) = without_close.rfind('[') {
+            let inside = &without_close[open + 1..];
+            let digits = inside.strip_suffix('%')?.trim_start_matches(' ');
+            if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()) {
+                let prefix = &without_close[..open];
+                let trimmed = prefix.trim_end_matches(' ');
+                if trimmed.len() < prefix.len() {
+                    trimmed
+                } else {
+                    line
+                }
+            } else {
+                line
+            }
+        } else {
+            line
+        }
+    } else {
+        line
+    };
+    let node_id = before_pct.strip_suffix(" PASSED")?;
+    let (left, right) = node_id.split_once("::")?;
+    (!left.is_empty() && !right.is_empty()).then_some(node_id)
 }
 
 /// The line at the start of `rest`, including its line break.
@@ -305,20 +356,28 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     // without a rerun are omitted as before.
     let (rerun, mut xdist_passed): (HashSet<&str>, HashMap<&str, usize>) =
         if format == Format::Pytest {
-            let node_ids = |re: &'static LazyLock<Regex>| {
-                lines()
-                    .filter_map(|raw| re.captures(strip(raw)))
-                    .filter_map(|c| c.get(1).map(|m| m.as_str()))
-            };
-            let rerun: HashSet<&str> = node_ids(&PYTEST_RERUN)
-                .chain(node_ids(&XDIST_RERUN))
-                .collect();
-            // An xdist start line is only omitted when the same node id also has a
-            // PASSED result line, and each result line pays for one start line only; a
-            // test that never reported (a crashed worker) keeps its start line.
+            let mut rerun: HashSet<&str> = HashSet::new();
             let mut passed: HashMap<&str, usize> = HashMap::new();
-            for id in node_ids(&XDIST_PASS).filter(|id| !rerun.contains(id)) {
-                *passed.entry(id).or_default() += 1;
+            // Single pass with cheap substring pre-filters avoids 3 full-file regex scans.
+            for raw in lines() {
+                let line = strip(raw);
+                if line.contains(" RERUN") {
+                    if let Some(id) = PYTEST_RERUN
+                        .captures(line)
+                        .or_else(|| XDIST_RERUN.captures(line))
+                        .and_then(|c| c.get(1))
+                    {
+                        rerun.insert(id.as_str());
+                    }
+                } else if line.starts_with("[gw")
+                    && line.contains("] PASSED ")
+                    && let Some(id) = XDIST_PASS.captures(line).and_then(|c| c.get(1))
+                {
+                    *passed.entry(id.as_str()).or_default() += 1;
+                }
+            }
+            if !rerun.is_empty() {
+                passed.retain(|id, _| !rerun.contains(id));
             }
             (rerun, passed)
         } else {
@@ -384,13 +443,16 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         let drop_line = eligible
             && match format {
                 Format::Pytest => {
-                    let passed_once = |re: &LazyLock<Regex>| {
-                        re.captures(line).is_some_and(|c| !rerun.contains(&c[1]))
-                    };
-                    passed_once(&PYTEST_PASS)
-                        || PYTEST_DOTS.is_match(line)
-                        || passed_once(&XDIST_PASS)
-                        || XDIST_START.captures(line).is_some_and(|c| {
+                    if let Some(id) = parse_pytest_pass(line) {
+                        !rerun.contains(id)
+                    } else if line.starts_with("[gw") && line.contains("] PASSED ") {
+                        XDIST_PASS
+                            .captures(line)
+                            .is_some_and(|c| !rerun.contains(&c[1]))
+                    } else if !xdist_passed.is_empty()
+                        && line.ends_with(' ')
+                        && line.contains("::")
+                        && XDIST_START.captures(line).is_some_and(|c| {
                             match xdist_passed.get_mut(&c[1]) {
                                 Some(left) if *left > 0 => {
                                     *left -= 1;
@@ -399,6 +461,11 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                                 _ => false,
                             }
                         })
+                    {
+                        true
+                    } else {
+                        line.contains("...") && PYTEST_DOTS.is_match(line)
+                    }
                 }
                 Format::Vitest => VITEST_PASS.is_match(line),
                 Format::Dotnet => {
@@ -433,7 +500,11 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             continue;
         }
         // A run of Cargo progress lines becomes one counted marker line.
-        if eligible && format == Format::Cargo && CARGO_PROGRESS.is_match(line) {
+        if eligible
+            && format == Format::Cargo
+            && looks_like_cargo_progress(line)
+            && CARGO_PROGRESS.is_match(line)
+        {
             let mut counts = [0usize; 2];
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
                 match CARGO_PROGRESS.captures(strip(next)) {
@@ -528,7 +599,11 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         }
         // Ruff's concise format and explicit log mode support consecutive exact
         // repeats. Never deduplicate across intervening events or protected lines.
-        if eligible && matches!(format, Format::Logs | Format::Ruff) && !line.trim().is_empty() {
+        if eligible
+            && matches!(format, Format::Logs | Format::Ruff)
+            && !line.trim().is_empty()
+            && input[pos + raw.len()..].starts_with(raw)
+        {
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
             if run >= 3 {
                 push_repeat(&mut out, raw, run);
@@ -836,18 +911,30 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
             return None;
         }
         let line = raw.trim_end_matches(['\r', '\n']);
-        if line.trim().is_empty() || CARGO_PROGRESS.is_match(line) {
+        if line.trim().is_empty() {
             continue;
         }
-        if CARGO_FINISHED.is_match(line) {
+        if is_test_ok(line) {
+            block.as_mut()?.passed += 1;
+        } else if looks_like_cargo_progress(line) && CARGO_PROGRESS.is_match(line) {
+            continue;
+        } else if line.trim_start_matches(' ').starts_with("Finished ")
+            && CARGO_FINISHED.is_match(line)
+        {
             kept.push_str(raw);
             kept_lines += 1;
-        } else if CARGO_TEST_TARGET.is_match(line) {
+        } else if {
+            let t = line.trim_start_matches(' ');
+            t.starts_with("Running ") || t.starts_with("Doc-tests ")
+        } && CARGO_TEST_TARGET.is_match(line)
+        {
             if block.is_some() || pending {
                 return None;
             }
             pending = true;
-        } else if let Some(c) = CARGO_RUNNING_TESTS.captures(line) {
+        } else if line.starts_with("running ")
+            && let Some(c) = CARGO_RUNNING_TESTS.captures(line)
+        {
             if block.is_some() {
                 return None;
             }
@@ -858,9 +945,10 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
                 ignored: 0,
                 ignored_lines: String::new(),
             });
-        } else if is_test_ok(line) {
-            block.as_mut()?.passed += 1;
-        } else if CARGO_TEST_IGNORED.is_match(line) {
+        } else if line.starts_with("test ")
+            && line.contains(" ... ignored")
+            && CARGO_TEST_IGNORED.is_match(line)
+        {
             let open = block.as_mut()?;
             open.ignored += 1;
             open.ignored_lines.push_str(raw);
@@ -1394,7 +1482,7 @@ mod tests {
     fn marked_len_is_the_length_compact_emits() {
         let input = "test a ... ok\n".repeat(30) + "done\n";
         let policy = Policy::default();
-        let view = transform(&input, Format::Cargo, &policy);
+        let view = transform(&input, Format::Cargo, &policy).unwrap();
         let result = crate::compact(&input, Format::Cargo, Tokenizer::Estimate, HANDLE, &policy);
         assert!(result.report.changed);
         assert_eq!(marked_len(&view), result.content.len());
@@ -1418,7 +1506,7 @@ mod tests {
                 let Some(summary) = cargo_test_success(&input, &policy) else {
                     continue;
                 };
-                let chosen = transform(&input, Format::Cargo, &policy);
+                let chosen = transform(&input, Format::Cargo, &policy).unwrap();
                 let best = marked_len(&view).min(marked_len(&summary));
                 assert_eq!(
                     marked_len(&chosen),
@@ -1806,5 +1894,57 @@ fn unittest_view(input: &str, policy: &Policy) -> (String, usize) {
         (input.to_owned(), 0)
     } else {
         (out, omitted)
+    }
+}
+
+#[cfg(test)]
+mod fast_path_tests {
+    use super::*;
+
+    #[test]
+    fn parse_pytest_pass_matches_reference_regex_on_edge_cases() {
+        let re = Regex::new(r"^([^\r\n]+::[^\r\n]+) PASSED(?: +\[ *\d+%\])?$").unwrap();
+        let cases = [
+            "tests/a.py::test_x PASSED",
+            "tests/a.py::test_x PASSED [ 50%]",
+            "tests/a.py::test_x PASSED   [100%]",
+            "tests/a.py::TestA::test_b[1-2] PASSED [  5%]",
+            "tests/a.py::test_x PASSED [50%]",
+            "tests/a.py::test_x PASSED[50%]",
+            "tests/a.py::test_x PASSED []",
+            "tests/a.py::test_x PASSED [abc%]",
+            "tests/a.py::test_x FAILED [ 50%]",
+            "::test_x PASSED",
+            "tests/a.py:: PASSED",
+            "no_colons PASSED",
+            "tests/a.py::test_x PASSED  PASSED [ 10%]",
+            "tests/a.py::test_x\r PASSED",
+            "",
+        ];
+        for case in cases {
+            let expected = re.captures(case).and_then(|c| c.get(1)).map(|m| m.as_str());
+            assert_eq!(parse_pytest_pass(case), expected, "case={case:?}");
+        }
+    }
+
+    #[test]
+    fn is_test_ok_matches_reference_regex_on_edge_cases() {
+        let ok_re = Regex::new(r"^test [^\r\n]+ \.\.\. ok$").unwrap();
+        let cases = [
+            "test foo::bar ... ok",
+            "test a ... ok",
+            "test  ... ok",
+            "test ... ok",
+            "test foo ... ignored, ends in ... ok",
+            "test foo ... ignored",
+            "test foo ... FAILED",
+            "test foo\rbar ... ok",
+            "  test foo ... ok",
+            "",
+        ];
+        for case in cases {
+            let expected = ok_re.is_match(case) && !CARGO_TEST_IGNORED.is_match(case);
+            assert_eq!(is_test_ok(case), expected, "case={case:?}");
+        }
     }
 }

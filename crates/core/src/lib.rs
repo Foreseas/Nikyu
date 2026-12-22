@@ -193,28 +193,52 @@ pub fn compact(
         && handle
             .bytes()
             .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c));
-    let (candidate, removed) = if policy.instructions || !valid_handle {
-        (input.to_owned(), 0)
+    let transformed = if policy.instructions || !valid_handle || format == Format::Raw {
+        None
     } else {
         filters::transform(input, format, policy)
     };
-    let eligible = candidate != input;
-    let candidate = if eligible && format == Format::Json {
-        format!(
-            "[nikyu: JSON whitespace compacted; original={handle}; use nikyu read]\n{candidate}"
-        )
-    } else if removed > 0 {
-        format!("[nikyu: {removed} lines omitted; original={handle}; use nikyu read]\n{candidate}")
-    } else {
-        candidate
+    let (candidate, removed, eligible) = match transformed {
+        Some((body, removed)) if body != input => {
+            let marker = if format == Format::Json {
+                Some(format!(
+                    "[nikyu: JSON whitespace compacted; original={handle}; use nikyu read]\n"
+                ))
+            } else if removed > 0 {
+                Some(format!(
+                    "[nikyu: {removed} lines omitted; original={handle}; use nikyu read]\n"
+                ))
+            } else {
+                None
+            };
+            // Check byte guard before allocating a combined marker + body buffer.
+            let total_len = marker.as_ref().map_or(0, String::len) + body.len();
+            if total_len < input.len() {
+                let marked = match marker {
+                    Some(mut m) => {
+                        m.reserve(body.len());
+                        m.push_str(&body);
+                        m
+                    }
+                    None => body,
+                };
+                (Some(marked), removed, true)
+            } else {
+                (None, removed, true)
+            }
+        }
+        _ => (None, 0, false),
     };
     // Byte guard supplements the tokenizer guard. An estimate alone cannot promise
     // non-inflation for the eventual model, so the report always labels that case.
     // It runs first: an unchanged or byte-larger candidate is never emitted, so counting
     // it would only repeat the full tokenizer pass over large passthrough input.
-    let after = (eligible && candidate.len() < input.len()).then(|| tokenizer.count(&candidate));
+    let after = candidate.as_deref().map(|c| tokenizer.count(c));
     let changed = after.is_some_and(|after| after < before);
-    let content = if changed { candidate } else { input.to_owned() };
+    let content = match candidate {
+        Some(c) if changed => c,
+        _ => input.to_owned(),
+    };
     let tokens = match after {
         Some(after) if changed => after,
         _ => before,
