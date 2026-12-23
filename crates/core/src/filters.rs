@@ -594,14 +594,28 @@ fn strip_pip_unit(s: &str) -> Option<&str> {
 
 /// Zero-regex parser for `^ +[━╸╺\-]+ [\d.]+/[\d.]+ [kMGT]?i?B [\d.]+ [kMGT]?i?B/s(?: +(?:eta +)?[\d:]+)?$`.
 fn is_pip_progress(line: &str) -> bool {
-    if !line.starts_with(' ') {
+    if line.as_bytes().first() != Some(&b' ') {
         return false;
     }
     let s = line.trim_start_matches(' ');
-    let bar_end = s
-        .char_indices()
-        .find(|&(_, c)| !matches!(c, '━' | '╸' | '╺' | '-'))
-        .map_or(s.len(), |(i, _)| i);
+    let sb = s.as_bytes();
+    let mut bar_end = 0usize;
+    while bar_end < sb.len() {
+        let b0 = sb[bar_end];
+        if b0 == b'-' {
+            bar_end += 1;
+        } else if b0 == 0xE2 && bar_end + 2 < sb.len() {
+            let b1 = sb[bar_end + 1];
+            let b2 = sb[bar_end + 2];
+            if (b1 == 0x94 && b2 == 0x81) || (b1 == 0x95 && (b2 == 0xB8 || b2 == 0xBA)) {
+                bar_end += 3;
+            } else {
+                break;
+            }
+        } else {
+            break;
+        }
+    }
     if bar_end == 0 {
         return false;
     }
@@ -640,6 +654,10 @@ fn is_pip_progress(line: &str) -> bool {
 
 /// Zero-regex parser for `^  (?:Downloading|Using cached) ([^\s]+)\.metadata(?: \([^()]*\))?$`.
 fn parse_pip_metadata(line: &str) -> Option<&str> {
+    let b = line.as_bytes();
+    if b.len() < 15 || b[0] != b' ' || b[1] != b' ' || !matches!(b[2], b'D' | b'U') {
+        return None;
+    }
     let rest = line
         .strip_prefix("  Downloading ")
         .or_else(|| line.strip_prefix("  Using cached "))?;
@@ -954,7 +972,13 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         if provably_shorter {
             return Some(summary);
         }
-        let view = line_view(input, format, policy);
+        let Some(view) = line_view(input, format, policy) else {
+            return if marked_len(&summary) < input.len() {
+                Some(summary)
+            } else {
+                None
+            };
+        };
         if marked_len(&summary) < marked_len(&view) {
             return Some(summary);
         }
@@ -964,7 +988,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
             Some(view)
         };
     }
-    let view = line_view(input, format, policy);
+    let view = line_view(input, format, policy)?;
     if view.1 == 0 && view.0.len() == input.len() && view.0 == input {
         None
     } else {
@@ -1176,15 +1200,16 @@ fn enters_test_protected_section(line: &str) -> bool {
     false
 }
 
-fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+fn line_view(input: &str, format: Format, policy: &Policy) -> Option<(String, usize)> {
     use std::fmt::Write as _;
     let lines = || input.split_inclusive('\n');
-    let mut out = String::with_capacity(input.len().min(65536));
+    let mut out = String::new();
     let mut removed = 0;
     let mut protected_section = false;
     let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
     let has_cr = input.contains('\r');
     let has_cargo_ignored = format == Format::Cargo && input.contains(" ... ignored");
+    let dep_style = deprecation_style(format);
     let (has_xdist, rerun, mut xdist_passed): (bool, HashSet<&str>, HashMap<&str, usize>) =
         if format == Format::Pytest {
             let has_rerun = input.contains(" RERUN");
@@ -1303,7 +1328,9 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 Format::Bun => is_bun_pass(line),
                 Format::Pip => {
                     is_pip_progress(line)
-                        || parse_pip_file(line).is_some_and(|file| pip_metadata.contains(file))
+                        || (!pip_metadata.is_empty()
+                            && matches!(line.as_bytes().first(), Some(b'D' | b'U'))
+                            && parse_pip_file(line).is_some_and(|file| pip_metadata.contains(file)))
                 }
                 _ => false,
             };
@@ -1384,7 +1411,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             }
         }
         if eligible
-            && let Some((parse, prefix)) = deprecation_style(format)
+            && let Some((parse, prefix)) = dep_style
             && line.starts_with(prefix)
             && parse(line).is_some()
         {
@@ -1472,8 +1499,11 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         pos += raw.len();
         i += 1;
     }
+    if removed == 0 && out.is_empty() {
+        return None;
+    }
     flush_copy(&mut out, input, &mut copy_start, copy_end);
-    (out, removed)
+    Some((out, removed))
 }
 /// One compiler or linter diagnostic split into the part that differs (where it is) and
 /// the part that repeats (what it says).
@@ -3151,7 +3181,8 @@ mod tests {
                     "test t ... ok\n".repeat(6),
                     "\n".repeat(blanks)
                 );
-                let view = line_view(&input, Format::Cargo, &policy);
+                let view =
+                    line_view(&input, Format::Cargo, &policy).unwrap_or_else(|| (input.clone(), 0));
                 let Some((summary, _)) = cargo_test_success(&input, &policy) else {
                     continue;
                 };
