@@ -901,6 +901,32 @@ impl Store {
         Ok(original)
     }
 
+    /// Stream the full archived original directly into `writer` in O(1) memory while
+    /// verifying the full-file SHA-256 digest and size bound.
+    ///
+    /// Returns the exact number of bytes written. Callers writing to a final destination
+    /// should write to a temporary file and rename only after this returns `Ok`, because
+    /// SHA-256 verification completes only after the final chunk is read.
+    pub fn export_to_writer<W: Write>(&self, id: &str, writer: &mut W) -> Result<u64> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
+        let mut hashing = HashingReader::new(file, MAX_SOURCE_BYTES);
+        let mut buf = [0u8; 64 * 1024];
+        let mut written: u64 = 0;
+        loop {
+            let n = hashing.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            writer.write_all(&buf[..n])?;
+            written = written.saturating_add(n as u64);
+        }
+        writer.flush()?;
+        hashing.verify(&record.sha256)?;
+        Ok(written)
+    }
+
     /// Stream up to `max_bytes` UTF-8 bytes of an archived original without loading
     /// the whole file into memory, while still verifying the full-file SHA-256 digest
     /// and size bound.
@@ -2847,6 +2873,48 @@ mod tests {
         assert!(
             err.to_string().contains("SHA-256"),
             "expected SHA-256 error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn export_to_writer_streams_large_payload_and_rejects_sha256_corruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "s").unwrap();
+        // > 1 MiB payload to exercise multi-chunk 64 KiB streaming.
+        let mut payload = String::with_capacity(1_800_000);
+        for _ in 0..40_000 {
+            payload.push_str("2026-01-01 00:00:00 INFO worker heartbeat ok\n");
+        }
+        payload.push_str("2026-01-01 00:00:01 ERROR final sentinel line\n");
+        assert!(payload.len() > 1024 * 1024);
+        let handle = "abcdef0123456789abcdef0123456789";
+        let compacted = nikyu_core::compact(
+            &payload,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            handle,
+            &nikyu_core::Policy::default(),
+        );
+        assert!(compacted.report.changed);
+        store.record(handle, &payload, &compacted).unwrap();
+
+        let mut out = Vec::new();
+        let written = store.export_to_writer(handle, &mut out).unwrap();
+        assert_eq!(written, payload.len() as u64);
+        assert_eq!(out, payload.as_bytes());
+
+        // Corrupt a single byte near the end and confirm export_to_writer fails integrity check.
+        let txt_path = store.dir.join(format!("{handle}.txt"));
+        let mut corrupted = fs::read(&txt_path).unwrap();
+        let last = corrupted.len() - 2;
+        corrupted[last] ^= 0x01;
+        fs::write(&txt_path, corrupted).unwrap();
+
+        let mut bad_out = Vec::new();
+        let err = store.export_to_writer(handle, &mut bad_out).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "unexpected error: {err}"
         );
     }
 

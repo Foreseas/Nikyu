@@ -52,6 +52,9 @@ nikyu read HANDLE --grep "Error[E0308]" -F --max-matches 20
 nikyu read HANDLE --grep "WARN" -c
 nikyu read HANDLE --grep "DEBUG" -v
 nikyu read HANDLE --grep "ERROR" -B 1 -A 3
+# Stream the full original (even > 1 MiB) or a filtered slice atomically to a file.
+nikyu read HANDLE -o recovered.log
+nikyu read HANDLE --grep "ERROR" -o errors.log --force
 
 # Inspect handle metadata, list active handles, and check local metrics.
 nikyu info HANDLE --json

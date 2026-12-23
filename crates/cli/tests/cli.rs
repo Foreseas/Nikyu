@@ -2607,3 +2607,144 @@ fn verify_and_prune_dry_run_cli_behavior() {
     assert_eq!(prune_report["removed_records"], 1);
     assert_eq!(prune_report["removed_files"], 2);
 }
+
+#[test]
+fn read_output_streams_large_payload_and_guards_existing_files_symlinks_and_corruption() {
+    let root = tempfile::tempdir().unwrap();
+    // Build a > 1 MiB repeatable log payload so compaction archives it and default stdout read would hit --max-bytes.
+    let mut payload = String::with_capacity(1_900_000);
+    payload.push_str("2026-01-01 00:00:00 INFO worker startup ok\n");
+    for _ in 0..42_000 {
+        payload.push_str("2026-01-01 00:00:00 INFO worker heartbeat ok\n");
+    }
+    payload.push_str("2026-01-01 00:00:01 ERROR final sentinel 42002\n");
+    assert!(payload.len() > 1024 * 1024);
+
+    let input_path = root.path().join("big.log");
+    std::fs::write(&input_path, &payload).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args(["compact", "--format", "logs"])
+        .arg(&input_path)
+        .output()
+        .unwrap();
+    assert!(compacted.status.success(), "{:?}", compacted.stderr);
+    let view = String::from_utf8(compacted.stdout).unwrap();
+    let hs = handles(&view);
+    assert_eq!(hs.len(), 1);
+    let handle = &hs[0];
+
+    // 1. Streaming full export (> 1 MiB) bypasses 1 MiB stdout limit, leaves stdout empty, writes byte-exact file.
+    let out_file = root.path().join("exported.log");
+    let exported = nikyu(root.path())
+        .args(["read", handle, "-o"])
+        .arg(&out_file)
+        .output()
+        .unwrap();
+    assert!(
+        exported.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exported.stderr)
+    );
+    assert!(exported.stdout.is_empty());
+    let stderr = String::from_utf8(exported.stderr).unwrap();
+    assert!(stderr.contains("wrote "), "{stderr}");
+    assert_eq!(std::fs::read(&out_file).unwrap(), payload.as_bytes());
+
+    // 2. Existing file without --force fails and preserves existing contents.
+    std::fs::write(&out_file, b"keep-me").unwrap();
+    let refused = nikyu(root.path())
+        .args(["read", handle, "--output"])
+        .arg(&out_file)
+        .output()
+        .unwrap();
+    assert!(!refused.status.success());
+    assert_eq!(std::fs::read(&out_file).unwrap(), b"keep-me");
+
+    // 3. Existing file with --force overwrites atomically.
+    let forced = nikyu(root.path())
+        .args(["read", handle, "--output"])
+        .arg(&out_file)
+        .arg("--force")
+        .output()
+        .unwrap();
+    assert!(forced.status.success());
+    assert_eq!(std::fs::read(&out_file).unwrap(), payload.as_bytes());
+
+    // 4. Filtered exports (--head and --grep) work with -o.
+    let head_file = root.path().join("head.log");
+    let head_out = nikyu(root.path())
+        .args(["read", handle, "--head", "3", "-o"])
+        .arg(&head_file)
+        .output()
+        .unwrap();
+    assert!(head_out.status.success());
+    assert!(head_out.stdout.is_empty());
+    let head_text = std::fs::read_to_string(&head_file).unwrap();
+    assert_eq!(head_text.lines().count(), 3);
+    assert!(head_text.contains("worker startup ok"));
+
+    let grep_file = root.path().join("grep.log");
+    let grep_out = nikyu(root.path())
+        .args(["read", handle, "--grep", "final sentinel 42002", "-o"])
+        .arg(&grep_file)
+        .output()
+        .unwrap();
+    assert!(grep_out.status.success());
+    assert!(grep_out.stdout.is_empty());
+    let grep_text = std::fs::read_to_string(&grep_file).unwrap();
+    assert!(grep_text.contains("42002:2026-01-01 00:00:01 ERROR final sentinel 42002"));
+
+    // 5. Symlink destination is refused even with --force (target untouched).
+    #[cfg(unix)]
+    {
+        let target = root.path().join("target.txt");
+        std::fs::write(&target, b"untouched").unwrap();
+        let link = root.path().join("link.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sym_out = nikyu(root.path())
+            .args(["read", handle, "-o"])
+            .arg(&link)
+            .arg("--force")
+            .output()
+            .unwrap();
+        assert!(!sym_out.status.success());
+        let sym_err = String::from_utf8_lossy(&sym_out.stderr);
+        assert!(sym_err.contains("symlink"), "{sym_err}");
+        assert_eq!(std::fs::read(&target).unwrap(), b"untouched");
+    }
+
+    // 6. SHA-256 corruption leaves NO destination file behind and cleans up temp files.
+    let txt_path = root
+        .path()
+        .join(format!(".nikyu/sessions/default/{handle}.txt"));
+    let mut bytes = std::fs::read(&txt_path).unwrap();
+    let idx = bytes.len() - 3;
+    bytes[idx] ^= 0x01;
+    std::fs::write(&txt_path, bytes).unwrap();
+
+    let corrupt_dest = root.path().join("must-not-exist.log");
+    let corrupt_out = nikyu(root.path())
+        .args(["read", handle, "-o"])
+        .arg(&corrupt_dest)
+        .output()
+        .unwrap();
+    assert!(!corrupt_out.status.success());
+    assert!(
+        !corrupt_dest.exists(),
+        "corrupt export must not leave destination file"
+    );
+    let leftovers: Vec<_> = std::fs::read_dir(root.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".nikyu-export-")
+        })
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files left behind: {leftovers:?}"
+    );
+}

@@ -1,7 +1,7 @@
 mod mcp;
 mod runner;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use nikyu_core::{Compacted, Format, Policy, Tokenizer};
 use nikyu_store::Store;
@@ -118,6 +118,12 @@ enum Commands {
         max_matches: Option<usize>,
         #[arg(long, default_value_t = 1048576)]
         max_bytes: usize,
+        /// Write recovered output atomically to a file instead of stdout.
+        #[arg(short = 'o', long)]
+        output: Option<PathBuf>,
+        /// Overwrite an existing regular destination file when using --output.
+        #[arg(long, requires = "output")]
+        force: bool,
     },
     /// Count UTF-8 text using the selected encoding.
     Count {
@@ -322,6 +328,132 @@ fn input_text(path: &Path) -> Result<String> {
 
 const LINES_HINT: &str = "use --lines START:END with one-based inclusive line numbers, e.g. 80:130";
 
+struct TempOutputGuard {
+    path: PathBuf,
+    keep: bool,
+}
+
+impl Drop for TempOutputGuard {
+    fn drop(&mut self) {
+        if !self.keep {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn check_output_destination(dest: &Path, force: bool) -> Result<()> {
+    match std::fs::symlink_metadata(dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!(
+                    "refusing to write to symlink destination: {}",
+                    dest.display()
+                );
+            }
+            if meta.is_dir() {
+                bail!("destination is a directory: {}", dest.display());
+            }
+            if !force {
+                bail!(
+                    "destination file already exists (pass --force to overwrite): {}",
+                    dest.display()
+                );
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("inspecting destination {}", dest.display())),
+    }
+}
+
+fn write_output_atomically<F>(dest: &Path, force: bool, write_fn: F) -> Result<u64>
+where
+    F: FnOnce(&mut std::fs::File) -> Result<u64>,
+{
+    ensure!(
+        !dest.as_os_str().is_empty(),
+        "output path must not be empty"
+    );
+    check_output_destination(dest, force)?;
+
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+    for attempt in 0u32..64 {
+        let candidate = parent.join(format!(".nikyu-export-{pid}-{nanos}-{attempt}.tmp"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!("creating temporary output file in {}", parent.display())
+                });
+            }
+        }
+    }
+    let tmp_path = tmp_path.ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to allocate temporary output file in {}",
+            parent.display()
+        )
+    })?;
+    let mut file = tmp_file.expect("file opened alongside tmp_path");
+    let mut guard = TempOutputGuard {
+        path: tmp_path.clone(),
+        keep: false,
+    };
+
+    let written = write_fn(&mut file)?;
+    file.flush()
+        .with_context(|| format!("flushing temporary output file {}", tmp_path.display()))?;
+    drop(file);
+
+    // Re-check destination immediately before committing so a symlink cannot be replaced or followed.
+    check_output_destination(dest, force)?;
+    if force {
+        std::fs::rename(&tmp_path, dest)
+            .with_context(|| format!("replacing destination {}", dest.display()))?;
+        guard.keep = true;
+    } else {
+        match std::fs::hard_link(&tmp_path, dest) {
+            Ok(()) => {
+                // Hard link succeeded atomically; let guard remove the temporary name.
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                bail!(
+                    "destination file already exists (pass --force to overwrite): {}",
+                    dest.display()
+                );
+            }
+            Err(_) => {
+                // Fallback for filesystems that disallow hard links.
+                check_output_destination(dest, false)?;
+                std::fs::rename(&tmp_path, dest)
+                    .with_context(|| format!("writing destination {}", dest.display()))?;
+                guard.keep = true;
+            }
+        }
+    }
+    Ok(written)
+}
+
 /// Parse `--lines START:END` before touching the store, so a typo is reported first.
 fn parse_lines(spec: &str) -> Result<(usize, usize)> {
     let invalid = || format!("invalid --lines {spec:?}; {LINES_HINT}");
@@ -408,11 +540,28 @@ fn execute(cli: Cli) -> Result<i32> {
             count,
             max_matches,
             max_bytes,
+            output: output_path,
+            force,
         } => {
             ensure!(head != Some(0), "--head must be at least 1");
             ensure!(tail != Some(0), "--tail must be at least 1");
             ensure!(max_matches != Some(0), "--max-matches must be at least 1");
             let range = lines.as_deref().map(parse_lines).transpose()?;
+            if let Some(dest) = output_path.as_deref()
+                && range.is_none()
+                && head.is_none()
+                && tail.is_none()
+                && grep.is_none()
+            {
+                let store = ctx.open_store()?;
+                let written = write_output_atomically(dest, force, |file| {
+                    store
+                        .export_to_writer(&handle, file)
+                        .map_err(|e| explain_busy(e, "original not read; retry"))
+                })?;
+                nikyu_store::warn!("wrote {written} bytes to {}", dest.display());
+                return Ok(0);
+            }
             let map_grep_err = |err: anyhow::Error| {
                 if matches!(
                     err.downcast_ref::<nikyu_core::GrepError>(),
@@ -550,7 +699,16 @@ fn execute(cli: Cli) -> Result<i32> {
                     content
                 }
             };
-            io::stdout().lock().write_all(output.as_bytes())?;
+            if let Some(dest) = output_path.as_deref() {
+                let bytes = output.as_bytes();
+                let written = write_output_atomically(dest, force, |file| {
+                    file.write_all(bytes)?;
+                    Ok(bytes.len() as u64)
+                })?;
+                nikyu_store::warn!("wrote {written} bytes to {}", dest.display());
+            } else {
+                io::stdout().lock().write_all(output.as_bytes())?;
+            }
         }
         Commands::Count { input, json } => {
             let text = input_text(&input)?;
