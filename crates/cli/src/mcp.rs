@@ -59,6 +59,16 @@ struct StatsArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct VerifyArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PruneArgs {
+    dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ReadArgs {
     handle: String,
     start_line: Option<usize>,
@@ -132,7 +142,11 @@ fn tools() -> Value {
         {"name":"nikyu_list","description":"List Nikyu handles in this session, newest first, with size and format metadata. Optionally filter by format, set include_expired=true to include unpruned expired handles, and use limit=0 for all entries (default 20).",
          "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":20},"format":{"type":"string","enum":Format::all_names()},"include_expired":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_stats","description":"Local recorded output token counts. Set by_format=true to include per-format totals. Excludes API framing, caching, recovery calls, and unrecorded passthrough; these are not billing savings.",
-         "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false}},"additionalProperties":false}}
+         "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false}},"additionalProperties":false}},
+        {"name":"nikyu_verify","description":"Verify integrity of stored records and archived originals in this session without modifying, quarantining, or deleting any store files.",
+         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"nikyu_prune","description":"Delete expired records and expired orphans in this session, returning a structured breakdown of removed files and reclaimed bytes. Set dry_run=true to preview what would be removed without modifying the store.",
+         "inputSchema":{"type":"object","properties":{"dry_run":{"type":"boolean","default":false}},"additionalProperties":false}}
     ]})
 }
 
@@ -444,6 +458,28 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                 serde_json::to_string(&detailed.stats)?
             }
         }
+        "nikyu_verify" => {
+            let _args: VerifyArgs = serde_json::from_value(args)?;
+            let report = ctx.open_store()?.verify().map_err(|e| {
+                explain_busy(e, "store verification unavailable; retry the tool call")
+            })?;
+            serde_json::to_string(&report)?
+        }
+        "nikyu_prune" => {
+            let args: PruneArgs = serde_json::from_value(args)?;
+            let dry_run = args.dry_run.unwrap_or(false);
+            let store = ctx.open_store()?;
+            let report = if dry_run {
+                store.prune_dry_run().map_err(|e| {
+                    explain_busy(e, "prune preview unavailable; retry the tool call")
+                })?
+            } else {
+                store
+                    .prune_report()
+                    .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
+            };
+            serde_json::to_string(&report)?
+        }
         _ => bail!("unknown tool"),
     };
     ensure!(
@@ -512,7 +548,13 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
             };
             if !matches!(
                 name,
-                "nikyu_file" | "nikyu_read" | "nikyu_info" | "nikyu_list" | "nikyu_stats"
+                "nikyu_file"
+                    | "nikyu_read"
+                    | "nikyu_info"
+                    | "nikyu_list"
+                    | "nikyu_stats"
+                    | "nikyu_verify"
+                    | "nikyu_prune"
             ) {
                 return Some(error(id, -32602, "unknown tool"));
             }
@@ -1697,5 +1739,238 @@ line7
                 .unwrap()
                 .contains("result exceeds 128 KiB")
         );
+    }
+
+    #[test]
+    fn mcp_verify_and_prune_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let mut log_body = String::new();
+        for _ in 0..35 {
+            log_body.push_str("2026-01-01T00:00:00Z INFO steady heartbeat\n");
+        }
+        log_body.push_str("2026-01-01T00:00:01Z ERROR disk full\n");
+        fs::write(root.path().join("app.log"), &log_body).unwrap();
+
+        let ctx = Context {
+            store: store_dir.path().to_path_buf(),
+            session: "verify-prune".into(),
+            tokenizer: nikyu_core::Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let root_path = root.path().canonicalize().unwrap();
+        let mut init = true;
+
+        // tools/list advertises all 7 tools including nikyu_verify and nikyu_prune
+        let listed = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 7);
+        let verify_tool = tools
+            .iter()
+            .find(|t| t["name"] == "nikyu_verify")
+            .expect("nikyu_verify listed");
+        assert_eq!(verify_tool["inputSchema"]["additionalProperties"], false);
+        let prune_tool = tools
+            .iter()
+            .find(|t| t["name"] == "nikyu_prune")
+            .expect("nikyu_prune listed");
+        assert_eq!(
+            prune_tool["inputSchema"]["properties"]["dry_run"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            prune_tool["inputSchema"]["properties"]["dry_run"]["default"],
+            false
+        );
+
+        // Compact a file through nikyu_file to create one active stored record
+        let compacted = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":100,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"app.log","format":"logs"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(compacted["result"]["isError"], false);
+        let list_res = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"nikyu_list","arguments":{}}}),
+            &mut init,
+        )
+        .unwrap();
+        let list_json: Value =
+            serde_json::from_str(list_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        let handle = list_json[0]["handle"].as_str().unwrap().to_string();
+
+        // Verify clean store
+        let v_clean = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_verify","arguments":{}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(v_clean["result"]["isError"], false);
+        let report: Value =
+            serde_json::from_str(v_clean["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(report["checked_records"], 1);
+        assert_eq!(report["valid_active"], 1);
+        assert_eq!(report["corrupt_records"], 0);
+        assert_eq!(report["orphan_files"], 0);
+        assert_eq!(report["issues"].as_array().unwrap().len(), 0);
+
+        // Tamper with the archived original and add an orphan file; nikyu_verify reports both read-only
+        let session_dir = store_dir.path().join("sessions").join("verify-prune");
+        let original_path = session_dir.join(format!("{handle}.txt"));
+        fs::write(&original_path, "tampered\n").unwrap();
+        let orphan_path = session_dir.join("00000000000000000000000000000000.txt");
+        fs::write(&orphan_path, "orphan\n").unwrap();
+
+        let v_corrupt = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_verify","arguments":null}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(v_corrupt["result"]["isError"], false);
+        let corrupt_report: Value =
+            serde_json::from_str(v_corrupt["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(corrupt_report["checked_records"], 1);
+        assert_eq!(corrupt_report["corrupt_records"], 1);
+        assert_eq!(corrupt_report["orphan_files"], 1);
+        assert!(!corrupt_report["issues"].as_array().unwrap().is_empty());
+        // Read-only guarantee: files were not deleted or quarantined
+        assert!(original_path.exists());
+        assert!(orphan_path.exists());
+
+        // Separate session with an expired record to test nikyu_prune dry_run=true vs false
+        let expired_ctx = Context {
+            store: store_dir.path().to_path_buf(),
+            session: "prune-session".into(),
+            tokenizer: nikyu_core::Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let compacted2 = dispatch(
+            &expired_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"app.log","format":"logs"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(compacted2["result"]["isError"], false);
+        let list2 = dispatch(
+            &expired_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"nikyu_list","arguments":{}}}),
+            &mut init,
+        )
+        .unwrap();
+        let list2_json: Value =
+            serde_json::from_str(list2["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let expired_handle = list2_json[0]["handle"].as_str().unwrap().to_string();
+
+        // Force expires_at into the past so it is deterministically expired
+        let expired_meta = store_dir
+            .path()
+            .join("sessions")
+            .join("prune-session")
+            .join(format!("{expired_handle}.json"));
+        let mut meta_val: Value =
+            serde_json::from_str(&fs::read_to_string(&expired_meta).unwrap()).unwrap();
+        meta_val["expires_at"] = json!(1);
+        fs::write(&expired_meta, serde_json::to_vec(&meta_val).unwrap()).unwrap();
+
+        // dry_run=true previews without deleting
+        let p_dry = dispatch(
+            &expired_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_prune","arguments":{"dry_run":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(p_dry["result"]["isError"], false);
+        let dry_report: Value =
+            serde_json::from_str(p_dry["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dry_report["dry_run"], true);
+        assert_eq!(dry_report["removed_records"], 1);
+        assert!(dry_report["reclaimed_bytes"].as_u64().unwrap() > 0);
+        assert!(expired_meta.exists());
+
+        // dry_run=false (default when omitted) deletes the expired record
+        let p_real = dispatch(
+            &expired_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_prune","arguments":{}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(p_real["result"]["isError"], false);
+        let real_report: Value =
+            serde_json::from_str(p_real["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(real_report["dry_run"], false);
+        assert_eq!(real_report["removed_records"], 1);
+        assert!(real_report["reclaimed_bytes"].as_u64().unwrap() > 0);
+        assert!(!expired_meta.exists());
+
+        // Subsequent prune sees nothing left to remove
+        let p_again = dispatch(
+            &expired_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_prune","arguments":{"dry_run":false}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(p_again["result"]["isError"], false);
+        let again_report: Value =
+            serde_json::from_str(p_again["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(again_report["removed_records"], 0);
+        assert_eq!(again_report["reclaimed_bytes"], 0);
+
+        // Invalid parameters: non-object arguments -> JSON-RPC -32602
+        for (id, name, bad_args) in [
+            (7, "nikyu_verify", json!("not-an-object")),
+            (8, "nikyu_prune", json!([true])),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root_path,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":bad_args}}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["error"]["code"], -32602);
+        }
+
+        // Unknown fields / wrong types -> tool error (isError: true)
+        for (id, name, bad_args) in [
+            (9, "nikyu_verify", json!({"extra": 1})),
+            (10, "nikyu_prune", json!({"dry_run": "yes"})),
+            (11, "nikyu_prune", json!({"unknown": true})),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root_path,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":bad_args}}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
     }
 }
