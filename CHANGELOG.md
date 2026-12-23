@@ -45,6 +45,7 @@ All notable changes to this project are documented in this file. The format is b
 - New [docs/INSTALL.md](docs/INSTALL.md) with global install, checksum verification, update and build requirements.
 
 ### Changed
+- Converted `diagnostics_view` (`tsc`, `mypy`, `eslint`) from two-pass scanning with intermediate `join`/`format!` allocations to a single-pass indexed scan writing directly into the output buffer, and replaced 12 per-line regexes across `pnpm`, `dotnet`, and `trace` with zero-regex slice parsers (100% byte-identical output; 4 MiB release CLI medians: `pnpm` 31.54 -> 17.76 ms, `eslint` 40.35 -> 28.93 ms, `trace` 46.39 -> 35.59 ms, `tsc` 32.74 -> 25.32 ms).
 
 - Replaced eight per-line regular expressions in `nikyu-core` (`tsc`, `mypy`, `eslint`, `vitest`, `git-diff`, `git-log`, and `npm` HTTP log filters) with byte-identical zero-regex slice parsers backed by regex-equivalence tests, speeding up 4 MiB release-mode compaction by 3.9x for `tsc`, 3.7x for `mypy`, 1.8x for `eslint`, 1.4x for `git-log`, and 1.2x for `git-diff`.
 

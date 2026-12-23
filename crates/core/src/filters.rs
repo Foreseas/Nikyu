@@ -1,6 +1,7 @@
 use crate::{Format, Policy};
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::LazyLock;
 
 /// pytest-rerunfailures' classic verbose rerun line: `tests/a.py::test_x RERUN [ 50%]`.
@@ -69,36 +70,145 @@ const NPM_AUDIT_ADVICE: [&str; 8] = [
 /// the message. `warning "x" has unmet peer dependency` lines never match.
 static YARN_DEPRECATED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^warning ((?:\S+ > )*\S+@[^\s:]+): (\S[^\r\n]*)$").unwrap());
-/// pnpm's progress line, which a terminal overwrites in place.
-static PNPM_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^Progress: resolved \d+, reused \d+, downloaded \d+, added \d+(?:, done)?$")
-        .unwrap()
-});
-/// The bar below `Packages: +N`: one character per added (`+`) or removed (`-`)
-/// package, or `↓` and `↑` for downloads and uploads.
-static PNPM_BAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+\-↓↑]{10,}$").unwrap());
+/// Zero-regex parser for `^Progress: resolved \d+, reused \d+, downloaded \d+, added \d+(?:, done)?$`.
+fn is_pnpm_progress(line: &str) -> bool {
+    let Some(s) = line.strip_prefix("Progress: resolved ") else {
+        return false;
+    };
+    fn take_digits(input: &str) -> Option<&str> {
+        let n = input.bytes().take_while(u8::is_ascii_digit).count();
+        (n > 0).then(|| &input[n..])
+    }
+    let Some(s) = take_digits(s).and_then(|r| r.strip_prefix(", reused ")) else {
+        return false;
+    };
+    let Some(s) = take_digits(s).and_then(|r| r.strip_prefix(", downloaded ")) else {
+        return false;
+    };
+    let Some(s) = take_digits(s).and_then(|r| r.strip_prefix(", added ")) else {
+        return false;
+    };
+    let Some(s) = take_digits(s) else {
+        return false;
+    };
+    s.is_empty() || s == ", done"
+}
+
+/// Zero-regex parser for `^[+\-↓↑]{10,}$`.
+fn is_pnpm_bar(line: &str) -> bool {
+    let mut count = 0usize;
+    for ch in line.chars() {
+        if !matches!(ch, '+' | '-' | '↓' | '↑') {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 10
+}
 /// Bun's console line of one passing test, `(pass) suite > name [0.05ms]`.
 fn is_bun_pass(line: &str) -> bool {
     line.strip_prefix("(pass) ")
         .and_then(|rest| rest.chars().next())
         .is_some_and(|c| !c.is_whitespace())
 }
-/// A stack frame line of Node.js, the JVM or .NET (the code after `at` varies).
-/// `dotnet` restore chatter that carries no result: the start line, the up-to-date
-/// notice and the per-project `Restored` lines.
-static DOTNET_RESTORE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^\s+(?:Determining projects to restore\.\.\.|All projects are up-to-date for restore\.|Restored [^\r\n]+ \(in [^)\r\n]+\)\.)$",
-    )
-    .unwrap()
-});
-/// VSTest's console line of one passing test, `  Passed Ns.Class.Method [4 ms]`.
-static DOTNET_PASSED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s+Passed \S[^\r\n]* \[[<\d][^\]\r\n]*\]$").unwrap());
-/// An MSBuild diagnostic line such as `File.cs(11,25): warning CS8602: ... [App.csproj]`.
-static DOTNET_DIAGNOSTIC: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r": (?:warning|error) [A-Za-z]+\d+: ").unwrap());
-static TRACE_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s+at \S[^\r\n]*$").unwrap());
+/// Strip at least one leading Unicode whitespace character (`^\s+`).
+fn strip_leading_ws(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    (trimmed.len() < line.len()).then_some(trimmed)
+}
+
+/// Zero-regex parser for `dotnet` restore chatter:
+/// `^\s+(?:Determining projects to restore\.\.\.|All projects are up-to-date for restore\.|Restored [^\r\n]+ \(in [^)\r\n]+\)\.)$`.
+fn is_dotnet_restore(line: &str) -> bool {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return false;
+    }
+    let Some(rest) = strip_leading_ws(line) else {
+        return false;
+    };
+    if rest == "Determining projects to restore..."
+        || rest == "All projects are up-to-date for restore."
+    {
+        return true;
+    }
+    let Some(body) = rest
+        .strip_prefix("Restored ")
+        .and_then(|s| s.strip_suffix(")."))
+    else {
+        return false;
+    };
+    let Some((project, duration)) = body.rsplit_once(" (in ") else {
+        return false;
+    };
+    !project.is_empty() && !duration.is_empty() && !duration.contains(')')
+}
+
+/// Zero-regex parser for VSTest passing test line:
+/// `^\s+Passed \S[^\r\n]* \[[<\d][^\]\r\n]*\]$`.
+fn is_dotnet_passed(line: &str) -> bool {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return false;
+    }
+    let Some(rest) = strip_leading_ws(line).and_then(|s| s.strip_prefix("Passed ")) else {
+        return false;
+    };
+    let Some(first) = rest.chars().next() else {
+        return false;
+    };
+    if first.is_whitespace() {
+        return false;
+    }
+    let Some(body) = rest.strip_suffix(']') else {
+        return false;
+    };
+    let Some((name, dur)) = body.rsplit_once(" [") else {
+        return false;
+    };
+    !name.is_empty()
+        && dur
+            .as_bytes()
+            .first()
+            .is_some_and(|&b| b == b'<' || b.is_ascii_digit())
+        && !dur.contains(']')
+}
+
+/// Zero-regex parser for MSBuild diagnostic marker:
+/// `: (?:warning|error) [A-Za-z]+\d+: `.
+fn is_dotnet_diagnostic(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = line[i..].find(": ") {
+        let after_colon = &line[i + rel + 2..];
+        let rest = after_colon
+            .strip_prefix("warning ")
+            .or_else(|| after_colon.strip_prefix("error "));
+        if let Some(code) = rest {
+            let alpha = code.bytes().take_while(u8::is_ascii_alphabetic).count();
+            if alpha > 0 {
+                let digits = code[alpha..].bytes().take_while(u8::is_ascii_digit).count();
+                if digits > 0 && code[alpha + digits..].starts_with(": ") {
+                    return true;
+                }
+            }
+        }
+        i += rel + 2;
+        if i >= bytes.len() {
+            break;
+        }
+    }
+    false
+}
+
+/// Zero-regex parser for `^\s+at \S[^\r\n]*$`.
+fn is_trace_at(line: &str) -> bool {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return false;
+    }
+    strip_leading_ws(line)
+        .and_then(|s| s.strip_prefix("at "))
+        .and_then(|s| s.chars().next())
+        .is_some_and(|c| !c.is_whitespace())
+}
 /// pip's progress bar of one download (Unicode or ASCII).
 static PIP_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^ +[━╸╺\-]+ [\d.]+/[\d.]+ [kMGT]?i?B [\d.]+ [kMGT]?i?B/s(?: +(?:eta +)?[\d:]+)?$")
@@ -111,27 +221,120 @@ static PIP_METADATA: LazyLock<Regex> = LazyLock::new(|| {
 /// pip's download (or cache use) of a whole file with its size.
 static PIP_FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^(?:Downloading|Using cached) ([^\s]+) \([^()]*\)$").unwrap());
-static PY_FRAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"^  File "([^"]+)", line \d+, in [^\r\n]+$"#).unwrap());
+/// Zero-regex parser for `^  File "([^"]+)", line \d+, in [^\r\n]+$`.
+fn parse_py_frame(line: &str) -> Option<&str> {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let rest = line.strip_prefix("  File \"")?;
+    let quote = rest.find('"')?;
+    if quote == 0 {
+        return None;
+    }
+    let path = &rest[..quote];
+    let after = rest[quote + 1..].strip_prefix(", line ")?;
+    let digits = after.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let func = after[digits..].strip_prefix(", in ")?;
+    (!func.is_empty()).then_some(path)
+}
+
 /// Third-party packages, the frozen import machinery and the standard library.
 static PY_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"(?i)[/\\](?:site|dist)-packages[/\\]|^<frozen |[/\\]lib[/\\]python3[\d.]*[/\\]|[/\\]python3\d*[/\\]lib[/\\]|[/\\]pythoncore-[^/\\]+[/\\]lib[/\\]")
         .unwrap()
 });
-static NODE_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+at (?:[^\r\n]* \()?(?:node:[^\r\n]*|[^\r\n]*[/\\]node_modules[/\\][^\r\n]*)$")
-        .unwrap()
-});
-static JVM_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\s+at (?:java|javax|jdk|sun|com\.sun|kotlin|kotlinx|scala)\.[^\s(]+\([^\r\n]*\)$")
-        .unwrap()
-});
-static DOTNET_LIBRARY: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s+at (?:System|Microsoft)\.[^\r\n]+$").unwrap());
-/// A numbered frame of a Rust backtrace, optionally with its address.
-static RUST_FRAME: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ *\d+: (?:0x[0-9a-f]+ - )?([^\s][^\r\n]*)$").unwrap());
-static RUST_AT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^ +at [^\r\n]+$").unwrap());
+
+/// True if `s` contains `[/\\]node_modules[/\\]`.
+fn has_node_modules_segment(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while let Some(rel) = s[i..].find("node_modules") {
+        let start = i + rel;
+        let end = start + "node_modules".len();
+        let left_ok = start > 0 && matches!(bytes[start - 1], b'/' | b'\\');
+        let right_ok = end < bytes.len() && matches!(bytes[end], b'/' | b'\\');
+        if left_ok && right_ok {
+            return true;
+        }
+        i = start + 1;
+    }
+    false
+}
+
+/// Zero-regex parser for `NODE_LIBRARY` given the slice after `^\s+at `.
+fn is_node_library_after_at(after_at: &str) -> bool {
+    after_at.starts_with("node:")
+        || after_at.contains(" (node:")
+        || has_node_modules_segment(after_at)
+}
+
+/// Zero-regex parser for `^\s+at (?:java|javax|jdk|sun|com\.sun|kotlin|kotlinx|scala)\.[^\s(]+\([^\r\n]*\)$`
+/// given the slice after `^\s+at `.
+fn is_jvm_library_after_at(after_at: &str) -> bool {
+    let Some(rest) = [
+        "java.", "javax.", "jdk.", "sun.", "com.sun.", "kotlin.", "kotlinx.", "scala.",
+    ]
+    .iter()
+    .find_map(|p| after_at.strip_prefix(p)) else {
+        return false;
+    };
+    let Some(open) = rest.find('(') else {
+        return false;
+    };
+    if open == 0 || rest[..open].chars().any(char::is_whitespace) {
+        return false;
+    }
+    rest.ends_with(')')
+}
+
+/// Zero-regex parser for `^\s+at (?:System|Microsoft)\.[^\r\n]+$`
+/// given the slice after `^\s+at `.
+fn is_dotnet_library_after_at(after_at: &str) -> bool {
+    after_at
+        .strip_prefix("System.")
+        .or_else(|| after_at.strip_prefix("Microsoft."))
+        .is_some_and(|rest| !rest.is_empty())
+}
+
+/// Zero-regex parser for `^ *\d+: (?:0x[0-9a-f]+ - )?([^\s][^\r\n]*)$`.
+fn parse_rust_frame(line: &str) -> Option<&str> {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    let s = line.trim_start_matches(' ');
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return None;
+    }
+    let mut rest = s[digits..].strip_prefix(": ")?;
+    if let Some(hex_after) = rest.strip_prefix("0x") {
+        let hex = hex_after
+            .bytes()
+            .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+            .count();
+        if hex > 0
+            && let Some(after_dash) = hex_after[hex..].strip_prefix(" - ")
+        {
+            rest = after_dash;
+        }
+    }
+    rest.chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace())
+        .then_some(rest)
+}
+
+/// Zero-regex parser for `^ +at [^\r\n]+$`.
+fn is_rust_at(line: &str) -> bool {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return false;
+    }
+    let trimmed = line.trim_start_matches(' ');
+    trimmed.len() < line.len() && trimmed.strip_prefix("at ").is_some_and(|r| !r.is_empty())
+}
 /// Sources of the Rust toolchain (`/rustc/<hash>/library`) or of a crate from a registry.
 static RUST_LIBRARY_PATH: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"[/\\]rustc[/\\][0-9a-f]{40}[/\\]|[/\\]\.cargo[/\\]registry[/\\]").unwrap()
@@ -374,7 +577,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         let mut offset = 0;
         let mut last = None;
         for raw in lines() {
-            if PNPM_PROGRESS.is_match(strip(raw)) {
+            if is_pnpm_progress(strip(raw)) {
                 last = Some(offset);
             }
             offset += raw.len();
@@ -410,7 +613,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         if format == Format::Dotnet {
             if matches!(line, "Build succeeded." | "Build FAILED.") {
                 dotnet_summary = true;
-            } else if !dotnet_summary && DOTNET_DIAGNOSTIC.is_match(line) {
+            } else if !dotnet_summary && is_dotnet_diagnostic(line) {
                 dotnet_seen.insert(line);
             }
         }
@@ -448,14 +651,13 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 }
                 Format::Vitest => is_vitest_pass(line),
                 Format::Dotnet => {
-                    DOTNET_RESTORE.is_match(line)
-                        || DOTNET_PASSED.is_match(line)
+                    is_dotnet_restore(line)
+                        || is_dotnet_passed(line)
                         || dotnet_summary && dotnet_seen.contains(line)
                 }
                 Format::Cargo => is_test_ok(line),
                 Format::Pnpm => {
-                    PNPM_PROGRESS.is_match(line) && last_progress != Some(pos)
-                        || PNPM_BAR.is_match(line)
+                    is_pnpm_progress(line) && last_progress != Some(pos) || is_pnpm_bar(line)
                 }
                 Format::Bun => is_bun_pass(line),
                 Format::GitStatus => {
@@ -686,11 +888,21 @@ fn scan_diagnostics<'a>(
     }
 }
 
-/// The locations of one message, and whether its grouped line was written yet.
-#[derive(Default)]
-struct Occurrences<'a> {
+/// One deduplication group of identical diagnostic messages within a scope.
+struct DiagGroup<'a> {
+    message: &'a str,
+    indent: &'a str,
     locs: Vec<&'a str>,
-    written: bool,
+}
+
+/// Byte span of a parsed diagnostic line in `input`. Non-diagnostic lines are not
+/// stored at all so memory stays proportional to actual diagnostics (0 extra bytes
+/// on plain/non-diagnostic input).
+struct DiagSpan {
+    start: usize,
+    end: usize,
+    group: usize,
+    is_first: bool,
 }
 
 /// `tsc`, `mypy` and ESLint repeat the same message for many places (ESLint per file).
@@ -704,55 +916,102 @@ struct Occurrences<'a> {
 /// - mypy: `error: message  [code] [3x: a.py:1; b.py:1; c.py:1]`
 /// - ESLint: `  5:3, 9:3, 12:3  warning  message  rule [3x]`
 fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
-    let mut groups: HashMap<(usize, &str), Occurrences> = HashMap::new();
-    scan_diagnostics(input, format, policy, |_, found| {
-        if let Some((scope, d)) = found {
-            groups
-                .entry((scope, d.message))
-                .or_default()
-                .locs
-                .push(d.loc);
-        }
-    });
-    groups.retain(|_, g| g.locs.len() >= 3);
-    if groups.is_empty() {
-        return (input.to_owned(), 0);
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut removed = 0;
+    let mut index: HashMap<(usize, &str), usize> = HashMap::new();
+    let mut groups: Vec<DiagGroup<'_>> = Vec::new();
+    let mut spans: Vec<DiagSpan> = Vec::new();
+    let mut any_grouped = false;
+    let base = input.as_ptr() as usize;
+
     scan_diagnostics(input, format, policy, |raw, found| {
         let Some((scope, d)) = found else {
-            out.push_str(raw);
             return;
         };
-        let Some(group) = groups.get_mut(&(scope, d.message)) else {
-            out.push_str(raw);
-            return;
-        };
-        if group.written {
-            removed += 1;
-            return;
+        let start = raw.as_ptr() as usize - base;
+        let end = start + raw.len();
+        if let Some(&group_idx) = index.get(&(scope, d.message)) {
+            let locs = &mut groups[group_idx].locs;
+            locs.push(d.loc);
+            if locs.len() == 3 {
+                any_grouped = true;
+            }
+            spans.push(DiagSpan {
+                start,
+                end,
+                group: group_idx,
+                is_first: false,
+            });
+        } else {
+            let group_idx = groups.len();
+            index.insert((scope, d.message), group_idx);
+            groups.push(DiagGroup {
+                message: d.message,
+                indent: d.indent,
+                locs: vec![d.loc],
+            });
+            spans.push(DiagSpan {
+                start,
+                end,
+                group: group_idx,
+                is_first: true,
+            });
         }
-        group.written = true;
-        let count = group.locs.len();
+    });
+
+    if !any_grouped {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0;
+    let mut cursor = 0;
+    for span in spans {
+        let g = &groups[span.group];
+        if g.locs.len() < 3 {
+            continue;
+        }
+        if cursor < span.start {
+            out.push_str(&input[cursor..span.start]);
+        }
+        let raw = &input[span.start..span.end];
+        cursor = span.end;
+        if !span.is_first {
+            removed += 1;
+            continue;
+        }
+        let count = g.locs.len();
         match format {
-            Format::Eslint => out.push_str(&format!(
-                "{}{}  {} [{count}x]",
-                d.indent,
-                group.locs.join(", "),
-                d.message
-            )),
-            _ => out.push_str(&format!(
-                "{} [{count}x: {}]",
-                d.message,
-                group.locs.join("; ")
-            )),
+            Format::Eslint => {
+                out.push_str(g.indent);
+                for (k, loc) in g.locs.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(loc);
+                }
+                out.push_str("  ");
+                out.push_str(g.message);
+                let _ = write!(out, " [{count}x]");
+            }
+            _ => {
+                out.push_str(g.message);
+                let _ = write!(out, " [{count}x: ");
+                for (k, loc) in g.locs.iter().enumerate() {
+                    if k > 0 {
+                        out.push_str("; ");
+                    }
+                    out.push_str(loc);
+                }
+                out.push(']');
+            }
         }
         out.push_str(&raw[strip(raw).len()..]);
         if !raw.ends_with('\n') {
             out.push('\n');
         }
-    });
+    }
+    if cursor < input.len() {
+        out.push_str(&input[cursor..]);
+    }
     (out, removed)
 }
 
@@ -1228,23 +1487,22 @@ enum Family {
 fn library_frame(rest: &str) -> Option<Family> {
     let mut lines = rest.split_inclusive('\n').map(strip);
     let line = lines.next()?;
-    if let Some(frame) = PY_FRAME.captures(line) {
-        return PY_LIBRARY.is_match(&frame[1]).then_some(Family::Python);
+    if let Some(path) = parse_py_frame(line) {
+        return PY_LIBRARY.is_match(path).then_some(Family::Python);
     }
-    if let Some(frame) = RUST_FRAME.captures(line) {
-        let runtime = RUST_LIBRARY
-            .iter()
-            .any(|prefix| frame[1].starts_with(prefix))
+    if let Some(symbol) = parse_rust_frame(line) {
+        let runtime = RUST_LIBRARY.iter().any(|prefix| symbol.starts_with(prefix))
             || lines
                 .next()
-                .is_some_and(|at| RUST_AT.is_match(at) && RUST_LIBRARY_PATH.is_match(at));
+                .is_some_and(|at| is_rust_at(at) && RUST_LIBRARY_PATH.is_match(at));
         return runtime.then_some(Family::Rust);
     }
-    if NODE_LIBRARY.is_match(line) {
+    let after_at = strip_leading_ws(line)?.strip_prefix("at ")?;
+    if is_node_library_after_at(after_at) {
         Some(Family::Node)
-    } else if JVM_LIBRARY.is_match(line) {
+    } else if is_jvm_library_after_at(after_at) {
         Some(Family::Jvm)
-    } else if DOTNET_LIBRARY.is_match(line) {
+    } else if is_dotnet_library_after_at(after_at) {
         Some(Family::DotNet)
     } else {
         None
@@ -1256,7 +1514,7 @@ fn library_frame(rest: &str) -> Option<Family> {
 fn continues_frame(family: Family, line: &str) -> bool {
     match family {
         Family::Python => line.starts_with("    ") && !line.trim().is_empty(),
-        Family::Rust => RUST_AT.is_match(line),
+        Family::Rust => is_rust_at(line),
         _ => false,
     }
 }
@@ -1316,7 +1574,7 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
             i += 1;
             continue;
         }
-        in_py_frame = PY_FRAME.is_match(line) || (in_py_frame && line.starts_with("    "));
+        in_py_frame = parse_py_frame(line).is_some() || (in_py_frame && line.starts_with("    "));
         if !protected && let Some(family) = library_frame(&input[pos..]) {
             // (start, lines, bytes) of the first and the last frame of the run.
             let mut frames = 0;
@@ -1376,7 +1634,9 @@ pub(crate) fn looks_like_trace(input: &str) -> bool {
     let mut lines = input.split_inclusive('\n').map(strip).peekable();
     while let Some(line) = lines.next() {
         if line == "Traceback (most recent call last):"
-            && lines.peek().is_some_and(|next| PY_FRAME.is_match(next))
+            && lines
+                .peek()
+                .is_some_and(|next| parse_py_frame(next).is_some())
         {
             return true;
         }
@@ -1385,7 +1645,7 @@ pub(crate) fn looks_like_trace(input: &str) -> bool {
         {
             return true;
         }
-        if line.trim_start().starts_with("at ") && TRACE_AT.is_match(line) {
+        if is_trace_at(line) {
             frames += 1;
             if frames == 3 {
                 return true;
@@ -2592,6 +2852,172 @@ mod fast_path_tests {
                 is_npm_http_ok(case),
                 npm_re.is_match(case),
                 "npm case={case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_regex_pnpm_dotnet_and_trace_parsers_match_reference_regexes() {
+        let pnpm_prog = Regex::new(
+            r"^Progress: resolved \d+, reused \d+, downloaded \d+, added \d+(?:, done)?$",
+        )
+        .unwrap();
+        for case in [
+            "Progress: resolved 12, reused 10, downloaded 2, added 12",
+            "Progress: resolved 12, reused 10, downloaded 2, added 12, done",
+            "Progress: resolved 12, reused 10, downloaded 2, added 12, extra",
+            "Progress: resolved , reused 10, downloaded 2, added 12",
+            "",
+        ] {
+            assert_eq!(is_pnpm_progress(case), pnpm_prog.is_match(case), "{case:?}");
+        }
+
+        let pnpm_bar = Regex::new(r"^[+\-↓↑]{10,}$").unwrap();
+        for case in ["++++++++++", "++++---↓↑+", "+++++++++", "+++++x++++", ""] {
+            assert_eq!(is_pnpm_bar(case), pnpm_bar.is_match(case), "{case:?}");
+        }
+
+        let dotnet_restore = Regex::new(
+            r"^\s+(?:Determining projects to restore\.\.\.|All projects are up-to-date for restore\.|Restored [^\r\n]+ \(in [^)\r\n]+\)\.)$",
+        )
+        .unwrap();
+        for case in [
+            "  Determining projects to restore...",
+            "  All projects are up-to-date for restore.",
+            "  Restored /app/App.csproj (in 142 ms).",
+            "Restored /app/App.csproj (in 142 ms).",
+            "  Restored  (in 1 ms).",
+            "  Restored /app/App.csproj (in ).",
+            "  Restored /app/App.csproj (in 1)2 ms).",
+            "",
+        ] {
+            assert_eq!(
+                is_dotnet_restore(case),
+                dotnet_restore.is_match(case),
+                "{case:?}"
+            );
+        }
+
+        let dotnet_passed = Regex::new(r"^\s+Passed \S[^\r\n]* \[[<\d][^\]\r\n]*\]$").unwrap();
+        for case in [
+            "  Passed App.Tests.Foo [4 ms]",
+            "  Passed App.Tests.Bar [< 1 ms]",
+            "  Passed App.Tests.Baz [ms]",
+            "Passed App.Tests.Foo [4 ms]",
+            "  Passed  App.Tests.Foo [4 ms]",
+            "",
+        ] {
+            assert_eq!(
+                is_dotnet_passed(case),
+                dotnet_passed.is_match(case),
+                "{case:?}"
+            );
+        }
+
+        let dotnet_diag = Regex::new(r": (?:warning|error) [A-Za-z]+\d+: ").unwrap();
+        for case in [
+            "File.cs(11,25): warning CS8602: Dereference of null. [App.csproj]",
+            "File.cs(11,25): error MSB3021: Unable to copy file.",
+            "File.cs(11,25): warning 1234: numeric code",
+            "File.cs(11,25): info CS8602: note",
+            "plain text: no diagnostic",
+            "",
+        ] {
+            assert_eq!(
+                is_dotnet_diagnostic(case),
+                dotnet_diag.is_match(case),
+                "{case:?}"
+            );
+        }
+
+        let trace_at = Regex::new(r"^\s+at \S[^\r\n]*$").unwrap();
+        for case in [
+            "    at foo (bar.js:1:1)",
+            "\tat java.lang.Thread.run(Thread.java:833)",
+            "at foo (bar.js:1:1)",
+            "    at  ",
+            "",
+        ] {
+            assert_eq!(is_trace_at(case), trace_at.is_match(case), "{case:?}");
+        }
+
+        let py_frame = Regex::new(r#"^  File "([^"]+)", line \d+, in [^\r\n]+$"#).unwrap();
+        for case in [
+            r#"  File "/usr/lib/python3.12/json/__init__.py", line 293, in loads"#,
+            r#"  File "", line 1, in <module>"#,
+            r#"  File "a.py", line abc, in f"#,
+            r#"  File "a.py", line 1, in "#,
+            "",
+        ] {
+            let expected = py_frame.captures(case).map(|c| c.get(1).unwrap().as_str());
+            assert_eq!(parse_py_frame(case), expected, "{case:?}");
+        }
+
+        let rust_frame = Regex::new(r"^ *\d+: (?:0x[0-9a-f]+ - )?([^\s][^\r\n]*)$").unwrap();
+        for case in [
+            "   0: std::panicking::begin_panic_handler",
+            "   1: 0x55f8a2b1c0 - core::panicking::panic_fmt",
+            "  12: 0xABCDEF - UpperHex",
+            "   2:  leading_space",
+            "x: not_a_frame",
+            "",
+        ] {
+            let expected = rust_frame
+                .captures(case)
+                .map(|c| c.get(1).unwrap().as_str());
+            assert_eq!(parse_rust_frame(case), expected, "{case:?}");
+        }
+
+        let rust_at = Regex::new(r"^ +at [^\r\n]+$").unwrap();
+        for case in [
+            "             at /rustc/0123456789abcdef0123456789abcdef01234567/library/std/src/panicking.rs:645:5",
+            "\tat /foo.rs:1",
+            "at /foo.rs:1",
+            "   at ",
+            "",
+        ] {
+            assert_eq!(is_rust_at(case), rust_at.is_match(case), "{case:?}");
+        }
+
+        let node_lib = Regex::new(
+            r"^\s+at (?:[^\r\n]* \()?(?:node:[^\r\n]*|[^\r\n]*[/\\]node_modules[/\\][^\r\n]*)$",
+        )
+        .unwrap();
+        let jvm_lib = Regex::new(
+            r"^\s+at (?:java|javax|jdk|sun|com\.sun|kotlin|kotlinx|scala)\.[^\s(]+\([^\r\n]*\)$",
+        )
+        .unwrap();
+        let dotnet_lib = Regex::new(r"^\s+at (?:System|Microsoft)\.[^\r\n]+$").unwrap();
+        for case in [
+            "    at internal (node:internal/process/task_queues:95:5)",
+            "    at node:internal/modules/cjs/loader:1100:10",
+            "    at Layer.handle (/app/node_modules/express/lib/router/layer.js:95:5)",
+            "    at Layer.handle (C:\\app\\node_modules\\express\\index.js:1:1)",
+            "    at processRequest (/app/src/handler.js:42:15)",
+            "    at java.base/java.lang.Thread.run(Thread.java:833)",
+            "    at java.lang.Thread.run(Thread.java:833)",
+            "    at com.sun.proxy.$Proxy0.invoke(Unknown Source)",
+            "    at java.lang.Foo (Bar.java:1)",
+            "    at System.Threading.Tasks.Task.Execute()",
+            "    at Microsoft.AspNetCore.Hosting.Startup.Run()",
+            "    at System.",
+            "",
+        ] {
+            let after_at = strip_leading_ws(case).and_then(|s| s.strip_prefix("at "));
+            assert_eq!(
+                after_at.is_some_and(is_node_library_after_at),
+                node_lib.is_match(case),
+                "node {case:?}"
+            );
+            assert_eq!(
+                after_at.is_some_and(is_jvm_library_after_at),
+                jvm_lib.is_match(case),
+                "jvm {case:?}"
+            );
+            assert_eq!(
+                after_at.is_some_and(is_dotnet_library_after_at),
+                dotnet_lib.is_match(case),
+                "dotnet {case:?}"
             );
         }
     }
