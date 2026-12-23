@@ -4331,51 +4331,95 @@ fn is_npm_http_ok(line: &str) -> bool {
     true
 }
 
-fn is_git_ls_files_diagnostic(trimmed: &str) -> bool {
-    let lower_prefix = trimmed.as_bytes();
-    let starts_ci = |pat: &[u8]| {
-        lower_prefix.len() >= pat.len() && lower_prefix[..pat.len()].eq_ignore_ascii_case(pat)
-    };
-    starts_ci(b"fatal:")
-        || starts_ci(b"error:")
-        || starts_ci(b"warning:")
-        || starts_ci(b"usage:")
-        || starts_ci(b"hint:")
+#[inline]
+fn strip_crlf_bytes(mut b: &[u8]) -> &[u8] {
+    if let Some(rest) = b.strip_suffix(b"\n") {
+        b = rest;
+    }
+    if let Some(rest) = b.strip_suffix(b"\r") {
+        b = rest;
+    }
+    b
 }
 
-fn is_clean_git_ls_files_path(line: &str) -> bool {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    if body.is_empty() {
-        return false;
+#[inline]
+fn is_git_ls_files_diagnostic_bytes(b: &[u8]) -> bool {
+    match b.first().copied() {
+        Some(b'f' | b'F') => b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"fatal:"),
+        Some(b'e' | b'E') => b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"error:"),
+        Some(b'w' | b'W') => b.len() >= 8 && b[..8].eq_ignore_ascii_case(b"warning:"),
+        Some(b'u' | b'U') => b.len() >= 6 && b[..6].eq_ignore_ascii_case(b"usage:"),
+        Some(b'h' | b'H') => b.len() >= 5 && b[..5].eq_ignore_ascii_case(b"hint:"),
+        _ => false,
     }
-    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
-        return false;
-    }
-    if body.chars().next().is_none_or(char::is_whitespace) {
-        return false;
-    }
-    if is_git_ls_files_diagnostic(body) {
-        return false;
-    }
-    true
 }
 
-fn git_ls_files_view(input: &str, policy: &Policy) -> (String, usize) {
+#[inline]
+fn has_nul_tab_cr(b: &[u8]) -> bool {
+    b.iter().any(|&c| c == 0 || c == b'\t' || c == b'\r')
+}
+
+#[inline]
+fn has_ctrl_or_del(b: &[u8]) -> bool {
+    b.iter().any(|&c| c < 0x20 || c == 0x7f)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitLsFilesScan {
+    Raw,
+    NonClean,
+    Clean { has_marker: bool },
+}
+
+#[inline]
+fn scan_git_ls_files_line(line: &str) -> GitLsFilesScan {
+    let raw = line.as_bytes();
+    let body = strip_crlf_bytes(raw);
+    let mut has_cr = false;
+    let mut has_marker = false;
+    for &b in body {
+        if b == 0 || b == b'\t' {
+            return GitLsFilesScan::Raw;
+        }
+        if b == b'\r' {
+            has_cr = true;
+        } else if b == b'/' || b == b'.' {
+            has_marker = true;
+        }
+    }
+    if body.is_empty() || has_cr {
+        return GitLsFilesScan::NonClean;
+    }
+    let first = body[0];
+    if first.is_ascii_whitespace() {
+        return GitLsFilesScan::NonClean;
+    }
+    if first >= 0x80 && line.chars().next().is_none_or(char::is_whitespace) {
+        return GitLsFilesScan::NonClean;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitLsFilesScan::NonClean;
+    }
+    GitLsFilesScan::Clean { has_marker }
+}
+
+fn git_ls_files_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
     let mut total_clean = 0usize;
     let mut has_path_marker = false;
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        // Defense in depth: NUL-delimited (-z) or tab-delimited (--stage/-t/--eol) output stays raw.
-        if line.bytes().any(|b| b == 0 || b == b'\t') {
-            return (input.to_owned(), 0);
-        }
-        if is_clean_git_ls_files_path(line) && !policy.protects(idx + 1, line) {
-            total_clean += 1;
-            if !has_path_marker && (line.contains('/') || line.contains('.')) {
-                has_path_marker = true;
+        match scan_git_ls_files_line(line) {
+            GitLsFilesScan::Raw => return (input.to_owned(), 0),
+            GitLsFilesScan::NonClean => {}
+            GitLsFilesScan::Clean { has_marker } => {
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    total_clean += 1;
+                    if has_marker {
+                        has_path_marker = true;
+                    }
+                }
             }
         }
     }
@@ -4384,12 +4428,14 @@ fn git_ls_files_view(input: &str, policy: &Policy) -> (String, usize) {
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut seen_clean = 0usize;
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_clean_git_ls_files_path(line) && !policy.protects(idx + 1, line) {
+        if matches!(scan_git_ls_files_line(line), GitLsFilesScan::Clean { .. })
+            && (!has_policy || !policy.protects(idx + 1, line))
+        {
             seen_clean += 1;
             if seen_clean <= HEAD_ROWS || seen_clean > total_clean - TAIL_ROWS {
                 out.push_str(line);
@@ -4408,6 +4454,54 @@ fn git_ls_files_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+fn git_ls_files_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut has_path_marker = false;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match scan_git_ls_files_line(line) {
+            GitLsFilesScan::Raw => return (input.to_owned(), 0),
+            GitLsFilesScan::Clean { has_marker }
+                if !has_policy || !policy.protects(idx + 1, line) =>
+            {
+                if flushed_after_tail {
+                    return git_ls_files_view_two_pass(input, policy, has_policy);
+                }
+                if has_marker {
+                    has_path_marker = true;
+                }
+                if head_kept < HEAD_ROWS {
+                    head_kept += 1;
+                    out.push_str(line);
+                } else if tail.push(line) {
+                    omitted += 1;
+                }
+            }
+            _ => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if !has_path_marker || omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum GitBranchLine {
     Empty,
@@ -4417,67 +4511,82 @@ enum GitBranchLine {
     Invalid,
 }
 
-fn is_standard_git_branch(name: &str) -> bool {
+#[inline]
+fn is_standard_git_branch_bytes(name: &[u8]) -> bool {
     matches!(
         name,
-        "main"
-            | "master"
-            | "dev"
-            | "develop"
-            | "remotes/origin/main"
-            | "remotes/origin/master"
-            | "remotes/origin/dev"
-            | "remotes/origin/develop"
-            | "origin/main"
-            | "origin/master"
-            | "origin/dev"
-            | "origin/develop"
-    ) || name.starts_with("remotes/origin/HEAD -> ")
-        || name.starts_with("origin/HEAD -> ")
+        b"main"
+            | b"master"
+            | b"dev"
+            | b"develop"
+            | b"remotes/origin/main"
+            | b"remotes/origin/master"
+            | b"remotes/origin/dev"
+            | b"remotes/origin/develop"
+            | b"origin/main"
+            | b"origin/master"
+            | b"origin/dev"
+            | b"origin/develop"
+    ) || name.starts_with(b"remotes/origin/HEAD -> ")
+        || name.starts_with(b"origin/HEAD -> ")
 }
 
+#[inline]
 fn classify_git_branch_line(line: &str) -> GitBranchLine {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
-        return GitBranchLine::Invalid;
-    }
-    if body.is_empty() {
+    let body = strip_crlf_bytes(line.as_bytes());
+    let len = body.len();
+    if len == 0 {
         return GitBranchLine::Empty;
     }
-    if is_git_ls_files_diagnostic(body) {
-        return GitBranchLine::Diagnostic;
-    }
-    if (body.starts_with("* ") || body.starts_with("+ ")) && body.len() > 2 {
-        return GitBranchLine::KeptBranch;
-    }
-    if let Some(rest) = body.strip_prefix("  ") {
-        if rest.is_empty()
-            || rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
-            || rest.bytes().last().is_some_and(|b| b.is_ascii_whitespace())
-        {
-            return GitBranchLine::Invalid;
+    match body[0] {
+        b' ' if len > 2 && body[1] == b' ' => {
+            let rest = &body[2..];
+            if rest[0].is_ascii_whitespace() || rest[rest.len() - 1].is_ascii_whitespace() {
+                return GitBranchLine::Invalid;
+            }
+            let mut arrow_seen = false;
+            let mut i = 0usize;
+            while i < rest.len() {
+                let b = rest[i];
+                if b == 0 || b == b'\t' || b == b'\r' {
+                    return GitBranchLine::Invalid;
+                }
+                if b.is_ascii_whitespace() {
+                    if !arrow_seen && i > 0 && i + 4 < rest.len() && &rest[i..i + 4] == b" -> " {
+                        arrow_seen = true;
+                        i += 4;
+                        continue;
+                    }
+                    return GitBranchLine::Invalid;
+                }
+                i += 1;
+            }
+            if is_standard_git_branch_bytes(rest) {
+                GitBranchLine::KeptBranch
+            } else {
+                GitBranchLine::OmittableBranch
+            }
         }
-        let valid_plain = if let Some((lhs, rhs)) = rest.split_once(" -> ") {
-            !lhs.is_empty()
-                && !rhs.is_empty()
-                && !lhs.bytes().any(|b| b.is_ascii_whitespace())
-                && !rhs.bytes().any(|b| b.is_ascii_whitespace())
-        } else {
-            !rest.bytes().any(|b| b.is_ascii_whitespace())
-        };
-        if !valid_plain {
-            return GitBranchLine::Invalid;
+        b'*' | b'+' if len > 2 && body[1] == b' ' => {
+            if has_nul_tab_cr(body) {
+                GitBranchLine::Invalid
+            } else {
+                GitBranchLine::KeptBranch
+            }
         }
-        if is_standard_git_branch(rest) {
-            return GitBranchLine::KeptBranch;
+        _ => {
+            if has_nul_tab_cr(body) {
+                GitBranchLine::Invalid
+            } else if is_git_ls_files_diagnostic_bytes(body) {
+                GitBranchLine::Diagnostic
+            } else {
+                GitBranchLine::Invalid
+            }
         }
-        return GitBranchLine::OmittableBranch;
     }
-    GitBranchLine::Invalid
 }
 
-fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
+fn git_branch_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -4495,7 +4604,7 @@ fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
             }
             GitBranchLine::OmittableBranch => {
                 total_branches += 1;
-                if !policy.protects(idx + 1, line) {
+                if !has_policy || !policy.protects(idx + 1, line) {
                     total_omittable += 1;
                 }
             }
@@ -4509,13 +4618,13 @@ fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut seen_omittable = 0usize;
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_branch_line(line) == GitBranchLine::OmittableBranch
-            && !policy.protects(idx + 1, line)
+            && (!has_policy || !policy.protects(idx + 1, line))
         {
             seen_omittable += 1;
             if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
@@ -4535,36 +4644,78 @@ fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_branch_line(line) {
+            GitBranchLine::Invalid => return (input.to_owned(), 0),
+            GitBranchLine::OmittableBranch if !has_policy || !policy.protects(idx + 1, line) => {
+                if flushed_after_tail {
+                    return git_branch_view_two_pass(input, policy, has_policy);
+                }
+                if head_kept < HEAD_ROWS {
+                    head_kept += 1;
+                    out.push_str(line);
+                } else if tail.push(line) {
+                    omitted += 1;
+                }
+            }
+            _ => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum GitTagLine {
     Empty,
     Diagnostic,
-    OmittableTag,
+    OmittableTag { multi_char: bool },
     Invalid,
 }
 
+#[inline]
 fn classify_git_tag_line(line: &str) -> GitTagLine {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
-        return GitTagLine::Invalid;
-    }
+    let body = strip_crlf_bytes(line.as_bytes());
     if body.is_empty() {
         return GitTagLine::Empty;
     }
-    if is_git_ls_files_diagnostic(body) {
-        return GitTagLine::Diagnostic;
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return if has_nul_tab_cr(body) {
+            GitTagLine::Invalid
+        } else {
+            GitTagLine::Diagnostic
+        };
     }
-    if body
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
-    {
+    if body.iter().any(|&b| b <= 0x20 || b == 0x7f) {
         return GitTagLine::Invalid;
     }
-    GitTagLine::OmittableTag
+    GitTagLine::OmittableTag {
+        multi_char: body.len() >= 2,
+    }
 }
 
-fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
+fn git_tag_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -4578,16 +4729,12 @@ fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
         match classify_git_tag_line(line) {
             GitTagLine::Invalid => return (input.to_owned(), 0),
             GitTagLine::Empty | GitTagLine::Diagnostic => {}
-            GitTagLine::OmittableTag => {
+            GitTagLine::OmittableTag { multi_char } => {
                 total_tags += 1;
-                if !has_multi_char_tag {
-                    let body = line.strip_suffix('\n').unwrap_or(line);
-                    let body = body.strip_suffix('\r').unwrap_or(body);
-                    if body.len() >= 2 {
-                        has_multi_char_tag = true;
-                    }
+                if multi_char {
+                    has_multi_char_tag = true;
                 }
-                if !policy.protects(idx + 1, line) {
+                if !has_policy || !policy.protects(idx + 1, line) {
                     total_omittable += 1;
                 }
             }
@@ -4602,13 +4749,13 @@ fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut seen_omittable = 0usize;
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if classify_git_tag_line(line) == GitTagLine::OmittableTag
-            && !policy.protects(idx + 1, line)
+        if matches!(classify_git_tag_line(line), GitTagLine::OmittableTag { .. })
+            && (!has_policy || !policy.protects(idx + 1, line))
         {
             seen_omittable += 1;
             if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
@@ -4628,6 +4775,60 @@ fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut has_multi_char_tag = false;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_tag_line(line) {
+            GitTagLine::Invalid => return (input.to_owned(), 0),
+            GitTagLine::OmittableTag { multi_char } => {
+                if multi_char {
+                    has_multi_char_tag = true;
+                }
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    if flushed_after_tail {
+                        return git_tag_view_two_pass(input, policy, has_policy);
+                    }
+                    if head_kept < HEAD_ROWS {
+                        head_kept += 1;
+                        out.push_str(line);
+                    } else if tail.push(line) {
+                        omitted += 1;
+                    }
+                } else {
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                }
+            }
+            GitTagLine::Empty | GitTagLine::Diagnostic => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if !has_multi_char_tag || omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum GitStashListLine {
     Empty,
@@ -4636,34 +4837,47 @@ enum GitStashListLine {
     Invalid,
 }
 
+#[inline]
 fn classify_git_stash_list_line(line: &str) -> GitStashListLine {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
-        return GitStashListLine::Invalid;
-    }
+    let body = strip_crlf_bytes(line.as_bytes());
     if body.is_empty() {
         return GitStashListLine::Empty;
     }
-    if is_git_ls_files_diagnostic(body) {
-        return GitStashListLine::Diagnostic;
+    if let Some(rest) = body.strip_prefix(b"stash@{") {
+        let mut i = 0usize;
+        let len = rest.len();
+        let mut found = false;
+        while i < len {
+            let b = rest[i];
+            if b < 0x20 || b == 0x7f {
+                return GitStashListLine::Invalid;
+            }
+            if b == b'}' && i + 1 < len && rest[i + 1] == b':' {
+                if i == 0 || i + 2 >= len {
+                    return GitStashListLine::Invalid;
+                }
+                found = true;
+                i += 2;
+                break;
+            }
+            i += 1;
+        }
+        if !found || has_ctrl_or_del(&rest[i..]) {
+            return GitStashListLine::Invalid;
+        }
+        return GitStashListLine::OmittableEntry;
     }
-    if body.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return GitStashListLine::Invalid;
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return if has_nul_tab_cr(body) {
+            GitStashListLine::Invalid
+        } else {
+            GitStashListLine::Diagnostic
+        };
     }
-    let Some(rest) = body.strip_prefix("stash@{") else {
-        return GitStashListLine::Invalid;
-    };
-    let Some((selector, after)) = rest.split_once("}:") else {
-        return GitStashListLine::Invalid;
-    };
-    if selector.is_empty() || after.is_empty() {
-        return GitStashListLine::Invalid;
-    }
-    GitStashListLine::OmittableEntry
+    GitStashListLine::Invalid
 }
 
-fn git_stash_list_view(input: &str, policy: &Policy) -> (String, usize) {
+fn git_stash_list_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -4678,7 +4892,7 @@ fn git_stash_list_view(input: &str, policy: &Policy) -> (String, usize) {
             GitStashListLine::Empty | GitStashListLine::Diagnostic => {}
             GitStashListLine::OmittableEntry => {
                 total_entries += 1;
-                if !policy.protects(idx + 1, line) {
+                if !has_policy || !policy.protects(idx + 1, line) {
                     total_omittable += 1;
                 }
             }
@@ -4692,13 +4906,13 @@ fn git_stash_list_view(input: &str, policy: &Policy) -> (String, usize) {
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut seen_omittable = 0usize;
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_stash_list_line(line) == GitStashListLine::OmittableEntry
-            && !policy.protects(idx + 1, line)
+            && (!has_policy || !policy.protects(idx + 1, line))
         {
             seen_omittable += 1;
             if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
@@ -4718,6 +4932,48 @@ fn git_stash_list_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+fn git_stash_list_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_stash_list_line(line) {
+            GitStashListLine::Invalid => return (input.to_owned(), 0),
+            GitStashListLine::OmittableEntry if !has_policy || !policy.protects(idx + 1, line) => {
+                if flushed_after_tail {
+                    return git_stash_list_view_two_pass(input, policy, has_policy);
+                }
+                if head_kept < HEAD_ROWS {
+                    head_kept += 1;
+                    out.push_str(line);
+                } else if tail.push(line) {
+                    omitted += 1;
+                }
+            }
+            _ => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum GitReflogLine {
     Empty,
@@ -4726,43 +4982,80 @@ enum GitReflogLine {
     Invalid,
 }
 
+#[inline]
 fn classify_git_reflog_line(line: &str) -> GitReflogLine {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
-        return GitReflogLine::Invalid;
-    }
-    if body.is_empty() {
+    let body = strip_crlf_bytes(line.as_bytes());
+    let len = body.len();
+    if len == 0 {
         return GitReflogLine::Empty;
     }
-    if is_git_ls_files_diagnostic(body) {
-        return GitReflogLine::Diagnostic;
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return if has_nul_tab_cr(body) {
+            GitReflogLine::Invalid
+        } else {
+            GitReflogLine::Diagnostic
+        };
     }
-    if body.bytes().any(|b| b < 0x20 || b == 0x7f) {
+    // 1. Hex SHA (4..=64 ASCII hex digits) followed by ' '
+    let mut i = 0usize;
+    while i < len && body[i] != b' ' {
+        if !body[i].is_ascii_hexdigit() || i >= 64 {
+            return GitReflogLine::Invalid;
+        }
+        i += 1;
+    }
+    if i < 4 || i >= len {
         return GitReflogLine::Invalid;
     }
-    let Some((sha, rest)) = body.split_once(' ') else {
-        return GitReflogLine::Invalid;
-    };
-    if sha.len() < 4 || sha.len() > 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+    i += 1; // skip ' '
+
+    // 2. Non-empty ref name (no whitespace or control chars) followed by "@{"
+    let ref_start = i;
+    let mut found_at = false;
+    while i < len {
+        let b = body[i];
+        if b == b'@' && i + 1 < len && body[i + 1] == b'{' {
+            if i == ref_start {
+                return GitReflogLine::Invalid;
+            }
+            found_at = true;
+            i += 2;
+            break;
+        }
+        if b <= 0x20 || b == 0x7f {
+            return GitReflogLine::Invalid;
+        }
+        i += 1;
+    }
+    if !found_at {
         return GitReflogLine::Invalid;
     }
-    let Some((ref_name, after_at)) = rest.split_once("@{") else {
-        return GitReflogLine::Invalid;
-    };
-    if ref_name.is_empty() || ref_name.bytes().any(|b| b.is_ascii_whitespace()) {
-        return GitReflogLine::Invalid;
+
+    // 3. Non-empty selector followed by "}:" and non-empty message
+    let sel_start = i;
+    let mut found_close = false;
+    while i < len {
+        let b = body[i];
+        if b < 0x20 || b == 0x7f {
+            return GitReflogLine::Invalid;
+        }
+        if b == b'}' && i + 1 < len && body[i + 1] == b':' {
+            if i == sel_start || i + 2 >= len {
+                return GitReflogLine::Invalid;
+            }
+            found_close = true;
+            i += 2;
+            break;
+        }
+        i += 1;
     }
-    let Some((selector, after)) = after_at.split_once("}:") else {
-        return GitReflogLine::Invalid;
-    };
-    if selector.is_empty() || after.is_empty() {
+    if !found_close || has_ctrl_or_del(&body[i..]) {
         return GitReflogLine::Invalid;
     }
     GitReflogLine::OmittableEntry
 }
 
-fn git_reflog_view(input: &str, policy: &Policy) -> (String, usize) {
+fn git_reflog_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -4777,7 +5070,7 @@ fn git_reflog_view(input: &str, policy: &Policy) -> (String, usize) {
             GitReflogLine::Empty | GitReflogLine::Diagnostic => {}
             GitReflogLine::OmittableEntry => {
                 total_entries += 1;
-                if !policy.protects(idx + 1, line) {
+                if !has_policy || !policy.protects(idx + 1, line) {
                     total_omittable += 1;
                 }
             }
@@ -4791,13 +5084,13 @@ fn git_reflog_view(input: &str, policy: &Policy) -> (String, usize) {
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut seen_omittable = 0usize;
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_reflog_line(line) == GitReflogLine::OmittableEntry
-            && !policy.protects(idx + 1, line)
+            && (!has_policy || !policy.protects(idx + 1, line))
         {
             seen_omittable += 1;
             if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
@@ -4817,6 +5110,48 @@ fn git_reflog_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+fn git_reflog_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_reflog_line(line) {
+            GitReflogLine::Invalid => return (input.to_owned(), 0),
+            GitReflogLine::OmittableEntry if !has_policy || !policy.protects(idx + 1, line) => {
+                if flushed_after_tail {
+                    return git_reflog_view_two_pass(input, policy, has_policy);
+                }
+                if head_kept < HEAD_ROWS {
+                    head_kept += 1;
+                    out.push_str(line);
+                } else if tail.push(line) {
+                    omitted += 1;
+                }
+            }
+            _ => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum GitSubmoduleStatusLine {
     Empty,
@@ -4826,43 +5161,57 @@ enum GitSubmoduleStatusLine {
     Invalid,
 }
 
+#[inline]
 fn classify_git_submodule_status_line(line: &str) -> GitSubmoduleStatusLine {
-    let body = line.strip_suffix('\n').unwrap_or(line);
-    let body = body.strip_suffix('\r').unwrap_or(body);
-    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
-        return GitSubmoduleStatusLine::Invalid;
-    }
-    if body.is_empty() {
+    let body = strip_crlf_bytes(line.as_bytes());
+    let len = body.len();
+    if len == 0 {
         return GitSubmoduleStatusLine::Empty;
     }
-    if is_git_ls_files_diagnostic(body) {
-        return GitSubmoduleStatusLine::Diagnostic;
+    let prefix = body[0];
+    if matches!(prefix, b' ' | b'-' | b'+' | b'U') {
+        if prefix == b'U' && is_git_ls_files_diagnostic_bytes(body) {
+            return if has_nul_tab_cr(body) {
+                GitSubmoduleStatusLine::Invalid
+            } else {
+                GitSubmoduleStatusLine::Diagnostic
+            };
+        }
+        let sha_end = if len > 42 && body[41] == b' ' {
+            41
+        } else if len > 66 && body[65] == b' ' {
+            65
+        } else {
+            return GitSubmoduleStatusLine::Invalid;
+        };
+        if !body[1..sha_end].iter().all(|b| b.is_ascii_hexdigit()) {
+            return GitSubmoduleStatusLine::Invalid;
+        }
+        let path = &body[sha_end + 1..];
+        if path.is_empty() || path[0] == b' ' || has_ctrl_or_del(path) {
+            return GitSubmoduleStatusLine::Invalid;
+        }
+        return if prefix == b' ' {
+            GitSubmoduleStatusLine::CleanEntry
+        } else {
+            GitSubmoduleStatusLine::DirtyEntry
+        };
     }
-    if body.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return GitSubmoduleStatusLine::Invalid;
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return if has_nul_tab_cr(body) {
+            GitSubmoduleStatusLine::Invalid
+        } else {
+            GitSubmoduleStatusLine::Diagnostic
+        };
     }
-    let prefix = body.as_bytes()[0];
-    if !matches!(prefix, b' ' | b'-' | b'+' | b'U') {
-        return GitSubmoduleStatusLine::Invalid;
-    }
-    let rest = &body[1..];
-    let Some((sha, path)) = rest.split_once(' ') else {
-        return GitSubmoduleStatusLine::Invalid;
-    };
-    if !(sha.len() == 40 || sha.len() == 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return GitSubmoduleStatusLine::Invalid;
-    }
-    if path.is_empty() || path.starts_with(' ') {
-        return GitSubmoduleStatusLine::Invalid;
-    }
-    if prefix == b' ' {
-        GitSubmoduleStatusLine::CleanEntry
-    } else {
-        GitSubmoduleStatusLine::DirtyEntry
-    }
+    GitSubmoduleStatusLine::Invalid
 }
 
-fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {
+fn git_submodule_status_view_two_pass(
+    input: &str,
+    policy: &Policy,
+    has_policy: bool,
+) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -4880,7 +5229,7 @@ fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {
             }
             GitSubmoduleStatusLine::CleanEntry => {
                 total_entries += 1;
-                if !policy.protects(idx + 1, line) {
+                if !has_policy || !policy.protects(idx + 1, line) {
                     total_omittable += 1;
                 }
             }
@@ -4900,7 +5249,7 @@ fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_submodule_status_line(line) == GitSubmoduleStatusLine::CleanEntry
-            && !policy.protects(idx + 1, line)
+            && (!has_policy || !policy.protects(idx + 1, line))
         {
             seen_omittable += 1;
             if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
@@ -4918,6 +5267,50 @@ fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {
     } else {
         (out, omitted)
     }
+}
+
+fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_submodule_status_line(line) {
+            GitSubmoduleStatusLine::Invalid => return (input.to_owned(), 0),
+            GitSubmoduleStatusLine::CleanEntry
+                if !has_policy || !policy.protects(idx + 1, line) =>
+            {
+                if flushed_after_tail {
+                    return git_submodule_status_view_two_pass(input, policy, has_policy);
+                }
+                if head_kept < HEAD_ROWS {
+                    head_kept += 1;
+                    out.push_str(line);
+                } else if tail.push(line) {
+                    omitted += 1;
+                }
+            }
+            _ => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
 }
 
 #[cfg(test)]
