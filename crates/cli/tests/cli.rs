@@ -200,7 +200,7 @@ fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
     let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 13);
     let file = exchange(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
     );
@@ -413,7 +413,7 @@ fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
     assert_eq!(responses[3]["id"], 4);
     assert_eq!(
         responses[3]["result"]["tools"].as_array().unwrap().len(),
-        12
+        13
     );
 }
 
@@ -3022,4 +3022,154 @@ fn prune_all_sessions_cli_dry_run_and_live() {
             .join("main_s")
             .exists()
     );
+}
+
+#[test]
+fn cli_sessions_rm_and_mcp_delete_session() {
+    let root = tempfile::tempdir().unwrap();
+    let sample = "WARN repeated session entry line\n".repeat(40);
+    let sample_file = root.path().join("sample.log");
+    std::fs::write(&sample_file, &sample).unwrap();
+
+    // Populate three sessions: active ("current_s"), plus two inactive ("old_cli", "old_mcp").
+    for sess in ["current_s", "old_cli", "old_mcp"] {
+        let out = nikyu(root.path())
+            .args([
+                "--session",
+                sess,
+                "compact",
+                "--format",
+                "logs",
+                sample_file.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "compact for {sess} failed");
+    }
+
+    // Backward compatibility: `nikyu sessions --json` still lists all 3 sessions.
+    let list_before = nikyu(root.path())
+        .args(["--session", "current_s", "sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(list_before.status.success());
+    let before_arr: Vec<serde_json::Value> = serde_json::from_slice(&list_before.stdout).unwrap();
+    assert_eq!(before_arr.len(), 3);
+
+    // CLI refuses deleting the active session.
+    let rm_active = nikyu(root.path())
+        .args(["--session", "current_s", "sessions", "rm", "current_s"])
+        .output()
+        .unwrap();
+    assert!(!rm_active.status.success());
+    assert!(
+        String::from_utf8_lossy(&rm_active.stderr).contains("active session"),
+        "stderr: {}",
+        String::from_utf8_lossy(&rm_active.stderr)
+    );
+
+    // CLI refuses traversal and unknown sessions.
+    for bad in ["../escape", "missing_sess"] {
+        let bad_out = nikyu(root.path())
+            .args(["--session", "current_s", "sessions", "rm", bad])
+            .output()
+            .unwrap();
+        assert!(!bad_out.status.success(), "expected failure for {bad}");
+    }
+
+    // CLI `nikyu sessions rm old_cli --json` succeeds.
+    let rm_ok = nikyu(root.path())
+        .args([
+            "--session",
+            "current_s",
+            "sessions",
+            "rm",
+            "old_cli",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        rm_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rm_ok.stderr)
+    );
+    let rm_val: serde_json::Value = serde_json::from_slice(&rm_ok.stdout).unwrap();
+    assert_eq!(rm_val["session_id"], "old_cli");
+    assert_eq!(rm_val["deleted"], true);
+    assert_eq!(rm_val["removed_records"], 1);
+    assert_eq!(rm_val["removed_files"], 2);
+    assert!(rm_val["freed_bytes"].as_u64().unwrap() > 0);
+    assert!(!root.path().join(".nikyu/sessions/old_cli").exists());
+
+    // MCP JSON-RPC integration for nikyu_delete_session.
+    let mut child = nikyu(root.path())
+        .args(["--session", "current_s", "mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut exchange = |request: serde_json::Value| -> serde_json::Value {
+        writeln!(stdin, "{request}").unwrap();
+        stdin.flush().unwrap();
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    let _init = exchange(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+    );
+    let tools = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 13);
+
+    // Non-object arguments -> JSON-RPC -32602.
+    let bad_args = exchange(
+        json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":"old_mcp"}}),
+    );
+    assert_eq!(bad_args["error"]["code"], -32602);
+
+    // Unknown field -> isError: true.
+    let unknown_field = exchange(
+        json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"old_mcp","extra":true}}}),
+    );
+    assert_eq!(unknown_field["result"]["isError"], true);
+
+    // Active session -> isError: true.
+    let active_call = exchange(
+        json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"current_s"}}}),
+    );
+    assert_eq!(active_call["result"]["isError"], true);
+
+    // Traversal / unknown session -> isError: true.
+    let traversal_call = exchange(
+        json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"../foo"}}}),
+    );
+    assert_eq!(traversal_call["result"]["isError"], true);
+
+    let missing_call = exchange(
+        json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"nonexistent"}}}),
+    );
+    assert_eq!(missing_call["result"]["isError"], true);
+
+    // Valid inactive session deletion -> succeeds with DeleteSessionReport JSON.
+    let ok_call = exchange(
+        json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"old_mcp"}}}),
+    );
+    assert_eq!(ok_call["result"]["isError"], false);
+    let body = ok_call["result"]["content"][0]["text"].as_str().unwrap();
+    let report: serde_json::Value = serde_json::from_str(body).unwrap();
+    assert_eq!(report["session_id"], "old_mcp");
+    assert_eq!(report["deleted"], true);
+    assert_eq!(report["removed_records"], 1);
+    assert_eq!(report["removed_files"], 2);
+    assert!(report["freed_bytes"].as_u64().unwrap() > 0);
+    assert!(!root.path().join(".nikyu/sessions/old_mcp").exists());
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
 }

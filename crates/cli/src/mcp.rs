@@ -90,6 +90,12 @@ struct DeleteArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DeleteSessionArgs {
+    session_id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportArgs {
     handle: String,
     path: String,
@@ -186,7 +192,9 @@ fn tools() -> Value {
         {"name":"nikyu_delete","description":"Delete a single stored Nikyu handle (metadata and archived original) from this session.",
          "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1}},"required":["handle"],"additionalProperties":false}},
         {"name":"nikyu_sessions","description":"List all local Nikyu sessions in the configured store (read-only, newest first) with record counts, active/expired breakdown, stored payload bytes, last update timestamp, and current session marker.",
-         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
+         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"nikyu_delete_session","description":"Delete an inactive local Nikyu session and its stored records from the configured store. Refuses to delete the currently active session, symlinks, or invalid session IDs.",
+         "inputSchema":{"type":"object","properties":{"session_id":{"type":"string","minLength":1}},"required":["session_id"],"additionalProperties":false}}
     ]})
 }
 
@@ -574,6 +582,17 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
             let sessions = ctx.open_store()?.list_sessions()?;
             serde_json::to_string(&sessions)?
         }
+        "nikyu_delete_session" => {
+            let args: DeleteSessionArgs = serde_json::from_value(args)?;
+            ensure!(!args.session_id.is_empty(), "session_id must not be empty");
+            let report = ctx
+                .open_store()?
+                .delete_session(&args.session_id)
+                .map_err(|e| {
+                    explain_busy(e, "session deletion unavailable; retry the tool call")
+                })?;
+            serde_json::to_string(&report)?
+        }
         "nikyu_delete" => {
             let args: DeleteArgs = serde_json::from_value(args)?;
             ensure!(!args.handle.is_empty(), "handle must not be empty");
@@ -753,6 +772,7 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
                     | "nikyu_export"
                     | "nikyu_delete"
                     | "nikyu_sessions"
+                    | "nikyu_delete_session"
             ) {
                 return Some(error(id, -32602, "unknown tool"));
             }
@@ -1970,7 +1990,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let verify_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_verify")
@@ -2282,7 +2302,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let doctor_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_doctor")
@@ -2446,7 +2466,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         let export_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_export")
@@ -2708,7 +2728,7 @@ line7
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert!(tools.iter().any(|t| t["name"] == "nikyu_delete"));
 
         // Seed two handles
@@ -2911,7 +2931,7 @@ line7
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 12);
+        assert_eq!(tools.len(), 13);
         assert!(tools.iter().any(|t| t["name"] == "nikyu_sessions"));
 
         for (id, params) in [

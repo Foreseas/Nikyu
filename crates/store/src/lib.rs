@@ -304,6 +304,16 @@ pub struct DeleteReport {
     pub freed_bytes: u64,
 }
 
+/// Summary of an inactive local session removed by [`Store::delete_session`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteSessionReport {
+    pub session_id: String,
+    pub deleted: bool,
+    pub removed_records: usize,
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
@@ -328,6 +338,16 @@ pub fn hash(bytes: &[u8]) -> String {
 
 fn is_internal_session_file(name: &str) -> bool {
     name == ".lock" || name == PRUNE_MARKER
+}
+
+fn is_known_session_store_file(name: &str) -> bool {
+    is_internal_session_file(name)
+        || name.starts_with("staging-")
+        || is_quarantined(name)
+        || name
+            .strip_suffix(".json")
+            .or_else(|| name.strip_suffix(".txt"))
+            .is_some_and(valid_handle)
 }
 
 fn valid_session_name(session: &str) -> bool {
@@ -1340,6 +1360,113 @@ impl Store {
         Ok(DeleteReport {
             handle: id.to_owned(),
             deleted: true,
+            freed_bytes,
+        })
+    }
+
+    /// Delete an inactive local session directory and its stored records/files.
+    ///
+    /// Refuses invalid session IDs, the currently active session, symlinks,
+    /// subdirectories, and unknown non-store files inside the session directory.
+    pub fn delete_session(&self, session_id: &str) -> Result<DeleteSessionReport> {
+        ensure!(
+            valid_session_name(session_id),
+            "invalid session id: must contain 1-64 ASCII letters, digits, '-' or '_'"
+        );
+
+        let current_session = file_name(&self.dir);
+        ensure!(
+            session_id != current_session,
+            "refusing to delete the active session: {session_id}"
+        );
+
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+        let session_path = sessions_dir.join(session_id);
+
+        let dir_meta = match fs::symlink_metadata(&session_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                bail!("session not found: {session_id}");
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            dir_meta.is_dir() && !dir_meta.file_type().is_symlink(),
+            "refusing to delete non-directory or symlink session path: {session_id}"
+        );
+
+        let target = Store {
+            dir: session_path.clone(),
+            ttl: self.ttl,
+            quota: self.quota,
+            lock_timeout: self.lock_timeout,
+            prune_interval: self.prune_interval,
+        };
+        let lock = target.lock()?;
+
+        let mut data_files: Vec<(PathBuf, bool, u64)> = Vec::new();
+        let mut internal_files: Vec<PathBuf> = Vec::new();
+        for entry in fs::read_dir(&session_path)? {
+            let entry = entry?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)?;
+            let name = file_name(&path);
+            ensure!(
+                meta.is_file() && !meta.file_type().is_symlink(),
+                "refusing to delete session {session_id}: contains non-regular or symlink entry {name:?}"
+            );
+            ensure!(
+                is_known_session_store_file(name),
+                "refusing to delete session {session_id}: contains unexpected file {name:?}"
+            );
+            if is_internal_session_file(name) {
+                internal_files.push(path);
+            } else {
+                let is_record = name.strip_suffix(".json").is_some_and(valid_handle);
+                data_files.push((path, is_record, meta.len()));
+            }
+        }
+
+        let mut removed_records = 0usize;
+        let mut removed_files = 0usize;
+        let mut freed_bytes = 0u64;
+        for (path, is_record, len) in data_files {
+            fs::remove_file(&path)
+                .with_context(|| format!("removing store file in session {session_id}"))?;
+            if is_record {
+                removed_records += 1;
+            }
+            removed_files += 1;
+            freed_bytes = freed_bytes.saturating_add(len);
+        }
+
+        drop(lock);
+        for path in internal_files {
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+                    fs::remove_file(&path).with_context(|| {
+                        format!("removing internal file in session {session_id}")
+                    })?;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Ok(_) => {
+                    bail!("refusing to remove non-regular internal file in session {session_id}")
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+
+        fs::remove_dir(&session_path)
+            .with_context(|| format!("removing empty session directory {session_id}"))?;
+
+        Ok(DeleteSessionReport {
+            session_id: session_id.to_owned(),
+            deleted: true,
+            removed_records,
+            removed_files,
             freed_bytes,
         })
     }
@@ -3789,5 +3916,84 @@ INFO line 15
                 .unwrap()
                 .current
         );
+    }
+
+    #[test]
+    fn delete_session_removes_inactive_session_and_rejects_active_invalid_missing_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let active = Store::open(root.path(), "active_sess").unwrap();
+        let stale = Store::open(root.path(), "stale_sess").unwrap();
+
+        let id1 = handle();
+        let text1 = "WARN repeated stale line\n".repeat(40);
+        let res1 = nikyu_core::compact(
+            &text1,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &id1,
+            &nikyu_core::Policy::default(),
+        );
+        stale.record(&id1, &text1, &res1).unwrap();
+
+        let id2 = handle();
+        let text2 = "INFO active session line\n".repeat(30);
+        let res2 = nikyu_core::compact(
+            &text2,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &id2,
+            &nikyu_core::Policy::default(),
+        );
+        active.record(&id2, &text2, &res2).unwrap();
+
+        // Refuses deleting the active session.
+        let active_err = active.delete_session("active_sess").unwrap_err();
+        assert!(
+            active_err.to_string().contains("active session"),
+            "unexpected error: {active_err}"
+        );
+
+        // Refuses invalid session IDs (traversal, slashes, NUL, empty).
+        for bad in ["", "../outside", "a/b", "a\\b", "bad\0id", "..", "."] {
+            let err = active.delete_session(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid session id"),
+                "expected invalid session id for {bad:?}, got: {err}"
+            );
+        }
+
+        // Refuses unknown session with NotFound error.
+        let missing_err = active.delete_session("does_not_exist").unwrap_err();
+        assert!(
+            missing_err.to_string().contains("session not found"),
+            "unexpected error: {missing_err}"
+        );
+
+        // Refuses symlink session directory on Unix.
+        #[cfg(unix)]
+        {
+            let target_outside = tempfile::tempdir().unwrap();
+            let link_path = root.path().join("sessions").join("sym_sess");
+            std::os::unix::fs::symlink(target_outside.path(), &link_path).unwrap();
+            let sym_err = active.delete_session("sym_sess").unwrap_err();
+            assert!(
+                sym_err.to_string().contains("symlink"),
+                "unexpected error: {sym_err}"
+            );
+            assert!(target_outside.path().exists());
+            fs::remove_file(&link_path).unwrap();
+        }
+
+        // Happy path: deletes inactive session and leaves active session untouched.
+        let stale_dir = root.path().join("sessions").join("stale_sess");
+        assert!(stale_dir.exists());
+        let report = active.delete_session("stale_sess").unwrap();
+        assert_eq!(report.session_id, "stale_sess");
+        assert!(report.deleted);
+        assert_eq!(report.removed_records, 1);
+        assert_eq!(report.removed_files, 2);
+        assert!(report.freed_bytes > text1.len() as u64);
+        assert!(!stale_dir.exists());
+        assert_eq!(active.list().unwrap().len(), 1);
     }
 }

@@ -168,8 +168,11 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// List local sessions in the store (read-only, newest first).
+    /// List local sessions in the store (read-only, newest first) or delete an inactive session.
     Sessions {
+        /// Optional subcommand (omit to list sessions).
+        #[command(subcommand)]
+        action: Option<SessionAction>,
         /// Emit a JSON array instead of a table.
         #[arg(long)]
         json: bool,
@@ -209,6 +212,20 @@ enum Commands {
     Mcp {
         #[arg(long, default_value = ".")]
         root: PathBuf,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionAction {
+    /// Delete an inactive local session and all of its stored records.
+    #[command(visible_alias = "delete")]
+    Rm {
+        /// Session ID to delete (must not be the active session).
+        #[arg(value_name = "SESSION")]
+        session_id: String,
+        /// Emit delete summary as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -968,44 +985,66 @@ fn execute(cli: Cli) -> Result<i32> {
                 return Ok(1);
             }
         }
-        Commands::Sessions { json } => {
-            let sessions = ctx.open_store()?.list_sessions()?;
-            if json {
-                out!("{}", serde_json::to_string(&sessions)?)?;
-            } else if sessions.is_empty() {
-                out!("No sessions found in this store.")?;
-            } else {
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs();
-                out!(
-                    "{:<24}  {:<7}  {:>7}  {:>6}  {:>7}  {:>10}  UPDATED",
-                    "SESSION",
-                    "CURRENT",
-                    "RECORDS",
-                    "ACTIVE",
-                    "EXPIRED",
-                    "BYTES"
-                )?;
-                for s in &sessions {
-                    let updated = if s.last_updated_unix == 0 {
-                        "-".to_owned()
-                    } else {
-                        format_age(now.saturating_sub(s.last_updated_unix))
-                    };
+        Commands::Sessions { action, json } => match action {
+            Some(SessionAction::Rm {
+                session_id,
+                json: rm_json,
+            }) => {
+                let report = ctx
+                    .open_store()?
+                    .delete_session(&session_id)
+                    .map_err(|e| explain_busy(e, "session deletion unavailable; retry"))?;
+                if json || rm_json {
+                    out!("{}", serde_json::to_string(&report)?)?;
+                } else {
                     out!(
-                        "{:<24}  {:<7}  {:>7}  {:>6}  {:>7}  {:>10}  {updated}",
-                        s.session_id,
-                        if s.current { "*" } else { "-" },
-                        s.records,
-                        s.active_records,
-                        s.expired_records,
-                        s.total_bytes
+                        "Deleted session {} ({} records, {} files, {} bytes freed).",
+                        report.session_id,
+                        report.removed_records,
+                        report.removed_files,
+                        report.freed_bytes
                     )?;
                 }
             }
-        }
+            None => {
+                let sessions = ctx.open_store()?.list_sessions()?;
+                if json {
+                    out!("{}", serde_json::to_string(&sessions)?)?;
+                } else if sessions.is_empty() {
+                    out!("No sessions found in this store.")?;
+                } else {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    out!(
+                        "{:<24}  {:<7}  {:>7}  {:>6}  {:>7}  {:>10}  UPDATED",
+                        "SESSION",
+                        "CURRENT",
+                        "RECORDS",
+                        "ACTIVE",
+                        "EXPIRED",
+                        "BYTES"
+                    )?;
+                    for s in &sessions {
+                        let updated = if s.last_updated_unix == 0 {
+                            "-".to_owned()
+                        } else {
+                            format_age(now.saturating_sub(s.last_updated_unix))
+                        };
+                        out!(
+                            "{:<24}  {:<7}  {:>7}  {:>6}  {:>7}  {:>10}  {updated}",
+                            s.session_id,
+                            if s.current { "*" } else { "-" },
+                            s.records,
+                            s.active_records,
+                            s.expired_records,
+                            s.total_bytes
+                        )?;
+                    }
+                }
+            }
+        },
         Commands::Rm { handle, json } => {
             let report = ctx
                 .open_store()?

@@ -64,6 +64,7 @@ nikyu doctor --json
 nikyu verify --json
 nikyu rm HANDLE --json
 nikyu sessions --json
+nikyu sessions rm SESSION --json
 nikyu prune --dry-run --json
 nikyu prune --all-sessions --dry-run --json
 nikyu prune --all-sessions
