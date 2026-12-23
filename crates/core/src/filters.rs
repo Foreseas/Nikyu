@@ -464,7 +464,16 @@ fn strip_leading_ws(line: &str) -> Option<&str> {
 
 /// Zero-regex parser for `dotnet` restore chatter:
 /// `^\s+(?:Determining projects to restore\.\.\.|All projects are up-to-date for restore\.|Restored [^\r\n]+ \(in [^)\r\n]+\)\.)$`.
+#[cfg(test)]
 fn is_dotnet_restore(line: &str) -> bool {
+    is_dotnet_restore_fast(line, true)
+}
+
+#[inline]
+fn is_dotnet_restore_fast(line: &str, has_cr: bool) -> bool {
+    if line.as_bytes().last() != Some(&b'.') {
+        return false;
+    }
     let Some(rest) = strip_leading_ws(line) else {
         return false;
     };
@@ -474,7 +483,7 @@ fn is_dotnet_restore(line: &str) -> bool {
     if rest == "Determining projects to restore..."
         || rest == "All projects are up-to-date for restore."
     {
-        return no_crlf(line);
+        return !has_cr || no_crlf(line);
     }
     let Some(body) = rest
         .strip_prefix("Restored ")
@@ -485,12 +494,21 @@ fn is_dotnet_restore(line: &str) -> bool {
     let Some((project, duration)) = body.rsplit_once(" (in ") else {
         return false;
     };
-    !project.is_empty() && !duration.is_empty() && !duration.contains(')') && no_crlf(line)
+    !project.is_empty()
+        && !duration.is_empty()
+        && !duration.contains(')')
+        && (!has_cr || no_crlf(line))
 }
 
 /// Zero-regex parser for VSTest passing test line:
 /// `^\s+Passed \S[^\r\n]* \[[<\d][^\]\r\n]*\]$`.
+#[cfg(test)]
 fn is_dotnet_passed(line: &str) -> bool {
+    is_dotnet_passed_fast(line, true)
+}
+
+#[inline]
+fn is_dotnet_passed_fast(line: &str, has_cr: bool) -> bool {
     if line.as_bytes().last() != Some(&b']') {
         return false;
     }
@@ -515,7 +533,7 @@ fn is_dotnet_passed(line: &str) -> bool {
             .first()
             .is_some_and(|&b| b == b'<' || b.is_ascii_digit())
         && !dur.contains(']')
-        && no_crlf(line)
+        && (!has_cr || no_crlf(line))
 }
 
 /// Zero-regex parser for MSBuild diagnostic marker:
@@ -1274,8 +1292,8 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 }
                 Format::Vitest => is_vitest_pass_fast(line, has_cr),
                 Format::Dotnet => {
-                    is_dotnet_passed(line)
-                        || is_dotnet_restore(line)
+                    is_dotnet_passed_fast(line, has_cr)
+                        || is_dotnet_restore_fast(line, has_cr)
                         || (dotnet_summary && !dotnet_seen.is_empty() && dotnet_seen.contains(line))
                 }
                 Format::Cargo => is_test_ok_fast(line, has_cr, has_cargo_ignored),
