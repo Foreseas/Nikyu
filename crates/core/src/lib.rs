@@ -56,6 +56,7 @@ pub enum Format {
     GitReflog,
     GitSubmoduleStatus,
     GitWorktreeList,
+    GitRemote,
 }
 
 impl Format {
@@ -98,6 +99,7 @@ impl Format {
         Self::GitReflog,
         Self::GitSubmoduleStatus,
         Self::GitWorktreeList,
+        Self::GitRemote,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -140,6 +142,7 @@ impl Format {
             Self::GitReflog => "git-reflog",
             Self::GitSubmoduleStatus => "git-submodule-status",
             Self::GitWorktreeList => "git-worktree-list",
+            Self::GitRemote => "git-remote",
         }
     }
 

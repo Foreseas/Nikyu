@@ -1438,8 +1438,24 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
             Format::GitSubmoduleStatus
         }
         Some("worktree") if is_git_worktree_list_compactable(&mut args) => Format::GitWorktreeList,
+        Some("remote") if is_git_remote_verbose_compactable(&mut args) => Format::GitRemote,
         _ => Format::Raw,
     }
+}
+
+fn is_git_remote_verbose_compactable<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut verbose = false;
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-v" | "--verbose") {
+            verbose = true;
+        } else {
+            return false;
+        }
+    }
+    verbose
 }
 
 fn is_git_worktree_list_compactable<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
@@ -3896,6 +3912,71 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_remote_detection_and_option_guards() {
+        for command in [
+            &["git", "remote", "-v"][..],
+            &["git", "remote", "--verbose"][..],
+            &["git", "remote", "-v", "--"][..],
+            &["git", "remote", "-v", "--", "-h"][..],
+            &["git", "-C", "repo", "remote", "-v"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "remote",
+                "--verbose",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitRemote,
+                "expected GitRemote for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "remote"][..],
+            &["git", "remote", "--", "-v"][..],
+            &["git", "remote", "-h"][..],
+            &["git", "remote", "--help"][..],
+            &["git", "remote", "-vh"][..],
+            &[
+                "git",
+                "remote",
+                "add",
+                "origin",
+                "https://example.invalid/a.git",
+            ][..],
+            &["git", "remote", "remove", "origin"][..],
+            &["git", "remote", "rm", "origin"][..],
+            &["git", "remote", "rename", "origin", "upstream"][..],
+            &[
+                "git",
+                "remote",
+                "set-url",
+                "origin",
+                "https://example.invalid/b.git",
+            ][..],
+            &["git", "remote", "set-head", "origin", "-a"][..],
+            &["git", "remote", "set-branches", "origin", "main"][..],
+            &["git", "remote", "get-url", "origin"][..],
+            &["git", "remote", "prune", "origin"][..],
+            &["git", "remote", "show", "origin"][..],
+            &["git", "remote", "update"][..],
+            &["git", "remote", "-v", "show", "origin"][..],
+            &["git", "remote", "-v", "update"][..],
+            &["git", "remote", "-v", "prune", "origin"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 

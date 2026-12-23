@@ -918,6 +918,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitReflog => return Some(git_reflog_view(input, policy)),
         Format::GitSubmoduleStatus => return Some(git_submodule_status_view(input, policy)),
         Format::GitWorktreeList => return Some(git_worktree_list_view(input, policy)),
+        Format::GitRemote => return Some(git_remote_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -5568,6 +5569,163 @@ fn git_worktree_list_view(input: &str, policy: &Policy) -> (String, usize) {
                 out.push_str(line);
             }
             GitWorktreeListLine::Empty | GitWorktreeListLine::Diagnostic => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
+#[inline]
+fn has_ctrl_except_tab(b: &[u8]) -> bool {
+    b.iter().any(|&c| (c < 0x20 && c != b'\t') || c == 0x7f)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitRemoteLine {
+    Empty,
+    Diagnostic,
+    PriorityEntry,
+    NormalEntry,
+    Invalid,
+}
+
+#[inline]
+fn classify_git_remote_line(line: &str) -> GitRemoteLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitRemoteLine::Empty;
+    }
+    if has_ctrl_except_tab(body) {
+        return GitRemoteLine::Invalid;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitRemoteLine::Diagnostic;
+    }
+    let Some(tab_pos) = body.iter().position(|&b| b == b'\t') else {
+        return GitRemoteLine::Invalid;
+    };
+    let name = &body[..tab_pos];
+    if name.is_empty() || name.iter().any(|&b| b == b' ' || b == b'\t') {
+        return GitRemoteLine::Invalid;
+    }
+    let rest = &body[tab_pos + 1..];
+    let Some(url) = rest
+        .strip_suffix(b" (fetch)")
+        .or_else(|| rest.strip_suffix(b" (push)"))
+    else {
+        return GitRemoteLine::Invalid;
+    };
+    if url.is_empty() || url[0] == b' ' || url[url.len() - 1] == b' ' || url.contains(&b'\t') {
+        return GitRemoteLine::Invalid;
+    }
+    if name == b"origin" || name == b"upstream" {
+        GitRemoteLine::PriorityEntry
+    } else {
+        GitRemoteLine::NormalEntry
+    }
+}
+
+fn git_remote_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_remote_line(line) {
+            GitRemoteLine::Invalid => return (input.to_owned(), 0),
+            GitRemoteLine::Empty | GitRemoteLine::Diagnostic => {}
+            GitRemoteLine::PriorityEntry => {
+                total_entries += 1;
+            }
+            GitRemoteLine::NormalEntry => {
+                total_entries += 1;
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_remote_line(line) {
+            GitRemoteLine::NormalEntry if !has_policy || !policy.protects(idx + 1, line) => {
+                seen_omittable += 1;
+                if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                    out.push_str(line);
+                } else {
+                    omitted += 1;
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn git_remote_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_remote_line(line) {
+            GitRemoteLine::Invalid => return (input.to_owned(), 0),
+            GitRemoteLine::NormalEntry => {
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    if flushed_after_tail {
+                        return git_remote_view_two_pass(input, policy, has_policy);
+                    }
+                    if head_kept < HEAD_ROWS {
+                        head_kept += 1;
+                        out.push_str(line);
+                    } else if tail.push(line) {
+                        omitted += 1;
+                    }
+                } else {
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                }
+            }
+            GitRemoteLine::PriorityEntry | GitRemoteLine::Empty | GitRemoteLine::Diagnostic => {
                 if tail.len > 0 {
                     tail.flush_to(&mut out);
                     flushed_after_tail = true;

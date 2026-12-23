@@ -1,0 +1,8 @@
+fork-a	https://example.invalid/forks/app-a.git (fetch)
+fork-a	https://example.invalid/forks/app-a.git (push)
+fork-b	https://example.invalid/forks/app-b.git (fetch)
+fork-b	https://example.invalid/forks/app-b.git (push)
+origin	https://example.invalid/org/app.git (fetch)
+origin	https://example.invalid/org/app.git (push)
+upstream	https://example.invalid/upstream/app.git (fetch)
+upstream	https://example.invalid/upstream/app.git (push)
