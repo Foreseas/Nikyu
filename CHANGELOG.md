@@ -110,6 +110,7 @@ All notable changes to this project are documented in this file. The format is b
 - [examples/mcp.json](examples/mcp.json) uses `nikyu` from PATH instead of an absolute path.
 
 ### Fixed
+- `run` git auto-detection: `-z`, `--word-diff*`, `--color-words*`, `status --porcelain*`, and `show REV:path` guards now inspect only subcommand options before `--` (pathspecs and global option values such as `-C -z` no longer force raw output), and `git status` combined short flags containing `z` (e.g. `-sz`, `-zuno`) keep raw NUL-terminated output.
 
 - MCP JSON-RPC 2.0 protocol hardening: invalid request `id` types now return `id: null` with `-32600` instead of echoing the invalid `id`, non-structured `params` and non-object `tools/call` `arguments` return `-32602`, backed by deterministic stdio framing/OOM-guard tests and multi-threaded store concurrency and integrity tests.
 

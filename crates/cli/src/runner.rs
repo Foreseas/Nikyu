@@ -1394,7 +1394,9 @@ fn is_uv_tree(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
 
 /// The Git format for a Git command: `status`, `diff`, and `log` or `show`
 /// after global options such as `-C path` or `--no-pager`. Word diffs have no
-/// line markers and keep raw passthrough.
+/// line markers and keep raw passthrough. Option guards (`-z`, word diffs,
+/// `status --porcelain`, `show REV:path`) only inspect subcommand arguments
+/// before `--`.
 fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
     let mut args = rest.iter().map(AsRef::as_ref);
     let mut subcommand = None;
@@ -1409,20 +1411,27 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
             break;
         }
     }
-    if rest.iter().any(|s| {
-        s.as_ref() == "-z" || s.starts_with("--word-diff") || s.starts_with("--color-words")
+    let mut options = args.clone().take_while(|&arg| arg != "--");
+    if options.clone().any(|arg| {
+        arg == "-z" || arg.starts_with("--word-diff") || arg.starts_with("--color-words")
     }) {
         return Format::Raw;
     }
     if subcommand == Some("status")
-        && rest
-            .iter()
-            .any(|s| s.as_ref() == "--porcelain" || s.starts_with("--porcelain="))
+        && options.clone().any(|arg| {
+            arg == "--porcelain"
+                || arg.starts_with("--porcelain=")
+                // `-u[<mode>]` consumes the rest of its short-flag cluster.
+                || arg
+                    .strip_prefix('-')
+                    .filter(|s| !s.starts_with('-'))
+                    .is_some_and(|s| s.bytes().take_while(|&b| b != b'u').any(|b| b == b'z'))
+        })
     {
         return Format::Raw;
     }
     // `git show REV:path` prints a file at a revision, not a patch.
-    if subcommand == Some("show") && args.any(|arg| !arg.starts_with('-') && arg.contains(':')) {
+    if subcommand == Some("show") && options.any(|arg| !arg.starts_with('-') && arg.contains(':')) {
         return Format::Raw;
     }
     match subcommand {
@@ -4711,6 +4720,46 @@ mod tests {
             &["git", "tag", "-am", "release", "v1.0.0"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_format_option_guards_are_scoped_to_subcommand_options() {
+        for command in [
+            &["git", "status", "-sz"][..],
+            &["git", "status", "-zs"],
+            &["git", "status", "-bz"],
+            &["git", "status", "-svz"],
+            &["git", "status", "-zuno"],
+            &["git", "status", "--porcelain"],
+            &["git", "status", "--porcelain=v2"],
+            &["git", "status", "-z"],
+            &["git", "diff", "-z"],
+            &["git", "diff", "--word-diff"],
+            &["git", "log", "-p", "--color-words"],
+            &["git", "show", "HEAD:src/main.rs"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+        for (command, expected) in [
+            (&["git", "diff", "--", "-z"][..], Format::GitDiff),
+            (&["git", "diff", "--", "--word-diff"], Format::GitDiff),
+            (&["git", "show", "--", "--color-words"], Format::GitLog),
+            (
+                &["git", "show", "HEAD", "--", "src/a:b.txt"],
+                Format::GitLog,
+            ),
+            (&["git", "status", "--", "--porcelain"], Format::GitStatus),
+            (&["git", "status", "--", "-sz"], Format::GitStatus),
+            (&["git", "-C", "-z", "status"], Format::GitStatus),
+            (&["git", "-C", "--porcelain", "status"], Format::GitStatus),
+            (&["git", "ls-files", "--", "-z"], Format::GitLsFiles),
+            (&["git", "ls-tree", "HEAD", "--", "-z"], Format::GitLsTree),
+            (&["git", "log", "-Sz"], Format::GitLog),
+            (&["git", "diff", "-Gz"], Format::GitDiff),
+            (&["git", "status", "-uz"], Format::GitStatus),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
     }
 
