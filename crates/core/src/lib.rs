@@ -3,7 +3,7 @@ mod filters;
 mod search;
 mod tokens;
 
-pub use search::{GrepError, GrepOptions, GrepOutput, MAX_GREP_CONTEXT, grep};
+pub use search::{GrepError, GrepOptions, GrepOutput, MAX_GREP_CONTEXT, grep, grep_reader};
 use serde::{Deserialize, Serialize};
 pub use tokens::Tokenizer;
 

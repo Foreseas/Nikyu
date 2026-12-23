@@ -2335,3 +2335,39 @@ fn mcp_list_filters_by_format_and_include_expired() {
     // id=5: invalid format rejected as tool error
     assert_eq!(responses[4]["result"]["isError"], true);
 }
+
+#[test]
+fn read_grep_supports_before_and_after_context_flags() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::new();
+    for _ in 1..=35 {
+        input.push_str("INFO ok\n");
+    }
+    input.push_str("WARN before_err\nERROR boom\nINFO after_1\nINFO after_2\nINFO after_3\n");
+    let log_path = root.path().join("ba-ctx.log");
+    std::fs::write(&log_path, &input).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    let handle = parsed["source"].as_str().unwrap().to_owned();
+
+    let out = nikyu(root.path())
+        .args(["read", &handle, "--grep", "ERROR", "-B", "1", "-A", "2"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "36-WARN before_err\n37:ERROR boom\n38-INFO after_1\n39-INFO after_2\n"
+    );
+}

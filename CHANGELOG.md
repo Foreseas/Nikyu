@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- Streaming `nikyu_core::grep_reader` (O(1) memory over `BufRead`), `Store::grep` (streaming with full-file SHA-256 verification), and asymmetric `-B`/`--before-context` & `-A`/`--after-context` flags in `nikyu read --grep` (plus `before_context`/`after_context` in MCP `nikyu_read` and `nikyu_file`, streaming whole-archive/whole-file greps without loading the full payload into RAM).
 - New `pnpm-ls` format (`--format pnpm-ls`) and `run` auto-detection for `pnpm ls` / `pnpm list` (including leading global flags such as `-C`/`--dir`/`--filter`/`-r`, while keeping `--json`, `-P`/`--parseable`, `--long`, `--depth`, and `--only-projects` raw): preserves project/workspace headers, section headers, direct dependencies, and problem/warning/error lines while omitting clean transitive depth >= 2 nodes in O(1) extra memory.
 - `nikyu list --format <FORMAT>` and `--expired` flags, MCP `nikyu_list` `format` and `include_expired` parameters, and `Store::list_with` / `ListOptions` with `StoredEntry::expired` so callers can filter handles by format and inspect unpruned expired records.
 

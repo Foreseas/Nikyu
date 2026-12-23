@@ -2,13 +2,14 @@
 use regex::RegexBuilder;
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
+use std::io::BufRead;
 
 /// Maximum compiled regex size (1 MiB) to guard against pathological patterns.
 const MAX_REGEX_BYTES: usize = 1024 * 1024;
 /// Maximum allowed context lines around each match.
 pub const MAX_GREP_CONTEXT: usize = 100;
 
-/// Options controlling [`grep`].
+/// Options controlling [`grep`] and [`grep_reader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GrepOptions {
     /// Case-insensitive matching (`-i` / `--ignore-case`).
@@ -18,12 +19,19 @@ pub struct GrepOptions {
     /// Select non-matching lines (`-v` / `--invert-match`).
     pub invert_match: bool,
     /// Number of context lines before and after each match (`-C` / `--context`).
+    ///
+    /// When combined with `before_context` or `after_context`, the effective count for
+    /// each side is `context.max(before_context)` and `context.max(after_context)`.
     pub context: usize,
+    /// Number of context lines before each match (`-B` / `--before-context`).
+    pub before_context: usize,
+    /// Number of context lines after each match (`-A` / `--after-context`).
+    pub after_context: usize,
     /// Stop after matching at most this many lines (`--max-matches N`).
     pub max_matches: Option<usize>,
     /// Return only the count of matching lines (`-c` / `--count`); `GrepOutput::text` is empty.
     pub count_only: bool,
-    /// One-based line number assigned to the first line of `text`.
+    /// One-based line number assigned to the first line of input.
     pub start_line: usize,
     /// Maximum output size in bytes before aborting with [`GrepError::OutputTooLarge`].
     pub max_bytes: usize,
@@ -36,6 +44,8 @@ impl Default for GrepOptions {
             fixed_strings: false,
             invert_match: false,
             context: 0,
+            before_context: 0,
+            after_context: 0,
             max_matches: None,
             count_only: false,
             start_line: 1,
@@ -44,17 +54,17 @@ impl Default for GrepOptions {
     }
 }
 
-/// Output of [`grep`].
+/// Output of [`grep`] and [`grep_reader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepOutput {
     /// Formatted matching and context lines (`N:line` for matches, `N-line` for context,
-    /// `--` between non-contiguous hunks when `context > 0`). Empty when `count_only` is true.
+    /// `--` between non-contiguous hunks when any context is requested). Empty when `count_only` is true.
     pub text: String,
     /// Number of matching lines (excluding context lines).
     pub matches: usize,
 }
 
-/// Errors returned by [`grep`].
+/// Errors returned by [`grep`] and [`grep_reader`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrepError {
     /// The search pattern was empty.
@@ -67,6 +77,8 @@ pub enum GrepError {
     InvalidPattern(String),
     /// Formatted output would exceed `max_bytes`.
     OutputTooLarge { max_bytes: usize },
+    /// Reading from the input stream failed (for example, I/O error or invalid UTF-8).
+    Io(String),
 }
 
 impl fmt::Display for GrepError {
@@ -81,6 +93,7 @@ impl fmt::Display for GrepError {
             Self::OutputTooLarge { max_bytes } => {
                 write!(f, "grep output exceeds {max_bytes} bytes")
             }
+            Self::Io(err) => write!(f, "grep I/O error: {err}"),
         }
     }
 }
@@ -235,38 +248,42 @@ impl Matcher<'_> {
     }
 }
 
-/// Search `text` line by line with a regular expression or fixed string in a single pass.
-///
-/// Matches are formatted as `<line_no>:<line>`, context lines as `<line_no>-<line>`,
-/// and non-contiguous hunks are separated by `--` when `options.context > 0`.
-/// Line endings (`\n` and `\r\n`) are stripped before matching so `$` anchors cleanly.
-pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutput, GrepError> {
+fn validate_and_resolve_context(
+    pattern: &str,
+    options: &GrepOptions,
+) -> Result<(usize, usize), GrepError> {
     if pattern.is_empty() {
         return Err(GrepError::EmptyPattern);
     }
     if options.max_matches == Some(0) {
         return Err(GrepError::InvalidMaxMatches);
     }
-    if options.context > MAX_GREP_CONTEXT {
+    let max_requested = options
+        .context
+        .max(options.before_context)
+        .max(options.after_context);
+    if max_requested > MAX_GREP_CONTEXT {
         return Err(GrepError::ContextTooLarge {
-            requested: options.context,
+            requested: max_requested,
             max: MAX_GREP_CONTEXT,
         });
     }
+    Ok((
+        options.before_context.max(options.context),
+        options.after_context.max(options.context),
+    ))
+}
 
-    let use_literal = (options.fixed_strings || is_plain_literal(pattern)) && !options.ignore_case;
-    if use_literal && !options.invert_match && (options.context == 0 || options.count_only) {
-        return grep_literal_fast(text, pattern, options);
-    }
-
-    let matcher = if use_literal {
+fn build_matcher<'a>(
+    pattern: &'a str,
+    options: &GrepOptions,
+    use_literal: bool,
+) -> Result<Option<Matcher<'a>>, GrepError> {
+    if use_literal {
         if !options.invert_match && (pattern.contains('\n') || pattern.contains('\r')) {
-            return Ok(GrepOutput {
-                text: String::new(),
-                matches: 0,
-            });
+            return Ok(None);
         }
-        Matcher::Literal(pattern)
+        Ok(Some(Matcher::Literal(pattern)))
     } else {
         let escaped;
         let compiled_pat = if options.fixed_strings {
@@ -281,7 +298,29 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
             .dfa_size_limit(MAX_REGEX_BYTES)
             .build()
             .map_err(|e| GrepError::InvalidPattern(e.to_string()))?;
-        Matcher::Regex(regex)
+        Ok(Some(Matcher::Regex(regex)))
+    }
+}
+
+/// Search `text` line by line with a regular expression or fixed string in a single pass.
+///
+/// Matches are formatted as `<line_no>:<line>`, context lines as `<line_no>-<line>`,
+/// and non-contiguous hunks are separated by `--` when any context is requested.
+/// Line endings (`\n` and `\r\n`) are stripped before matching so `$` anchors cleanly.
+pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutput, GrepError> {
+    let (before_ctx, after_ctx) = validate_and_resolve_context(pattern, &options)?;
+    let has_context = before_ctx > 0 || after_ctx > 0;
+
+    let use_literal = (options.fixed_strings || is_plain_literal(pattern)) && !options.ignore_case;
+    if use_literal && !options.invert_match && (!has_context || options.count_only) {
+        return grep_literal_fast(text, pattern, options);
+    }
+
+    let Some(matcher) = build_matcher(pattern, &options, use_literal)? else {
+        return Ok(GrepOutput {
+            text: String::new(),
+            matches: 0,
+        });
     };
 
     if options.count_only {
@@ -304,7 +343,7 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
     let start = options.start_line.max(1);
     let mut out = String::new();
     let mut matches = 0usize;
-    let mut before: VecDeque<(usize, &str)> = VecDeque::with_capacity(options.context);
+    let mut before: VecDeque<(usize, &str)> = VecDeque::with_capacity(before_ctx);
     let mut after_remaining = 0usize;
     let mut last_emitted_line = 0usize;
     let mut limit_reached = false;
@@ -315,8 +354,7 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
         if !limit_reached && (matcher.is_match(body) ^ options.invert_match) {
             matches += 1;
             let first_to_emit = before.front().map_or(line_no, |&(n, _)| n);
-            if options.context > 0 && last_emitted_line > 0 && first_to_emit > last_emitted_line + 1
-            {
+            if has_context && last_emitted_line > 0 && first_to_emit > last_emitted_line + 1 {
                 push_checked(&mut out, "--\n", options.max_bytes)?;
             }
             for (ctx_no, ctx_body) in before.drain(..) {
@@ -324,7 +362,7 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
             }
             push_line_checked(&mut out, line_no, ':', body, options.max_bytes)?;
             last_emitted_line = line_no;
-            after_remaining = options.context;
+            after_remaining = after_ctx;
             if options.max_matches == Some(matches) {
                 limit_reached = true;
                 if after_remaining == 0 {
@@ -340,11 +378,116 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
             }
         } else if limit_reached {
             break;
-        } else if options.context > 0 {
-            if before.len() == options.context {
+        } else if before_ctx > 0 {
+            if before.len() == before_ctx {
                 before.pop_front();
             }
             before.push_back((line_no, body));
+        }
+    }
+
+    Ok(GrepOutput { text: out, matches })
+}
+
+/// Stream `reader` line by line with a regular expression or fixed string in O(1) memory
+/// relative to input size (keeping only a single line buffer and at most `before_context`
+/// lines in a ring buffer).
+///
+/// Output formatting and semantics are identical to [`grep`].
+pub fn grep_reader<R: BufRead>(
+    mut reader: R,
+    pattern: &str,
+    options: GrepOptions,
+) -> Result<GrepOutput, GrepError> {
+    let (before_ctx, after_ctx) = validate_and_resolve_context(pattern, &options)?;
+    let has_context = before_ctx > 0 || after_ctx > 0;
+    let use_literal = (options.fixed_strings || is_plain_literal(pattern)) && !options.ignore_case;
+
+    let Some(matcher) = build_matcher(pattern, &options, use_literal)? else {
+        return Ok(GrepOutput {
+            text: String::new(),
+            matches: 0,
+        });
+    };
+
+    let mut line = String::new();
+
+    if options.count_only {
+        let mut matches = 0usize;
+        loop {
+            line.clear();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| GrepError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            let body = strip_line_ending(&line);
+            if matcher.is_match(body) ^ options.invert_match {
+                matches += 1;
+                if options.max_matches == Some(matches) {
+                    break;
+                }
+            }
+        }
+        return Ok(GrepOutput {
+            text: String::new(),
+            matches,
+        });
+    }
+
+    let start = options.start_line.max(1);
+    let mut out = String::new();
+    let mut matches = 0usize;
+    let mut before: VecDeque<(usize, String)> = VecDeque::with_capacity(before_ctx);
+    let mut after_remaining = 0usize;
+    let mut last_emitted_line = 0usize;
+    let mut limit_reached = false;
+    let mut idx = 0usize;
+
+    loop {
+        line.clear();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| GrepError::Io(e.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        let line_no = start.saturating_add(idx);
+        idx += 1;
+        let body = strip_line_ending(&line);
+        if !limit_reached && (matcher.is_match(body) ^ options.invert_match) {
+            matches += 1;
+            let first_to_emit = before.front().map_or(line_no, |&(n, _)| n);
+            if has_context && last_emitted_line > 0 && first_to_emit > last_emitted_line + 1 {
+                push_checked(&mut out, "--\n", options.max_bytes)?;
+            }
+            for (ctx_no, ctx_body) in before.drain(..) {
+                push_line_checked(&mut out, ctx_no, '-', &ctx_body, options.max_bytes)?;
+            }
+            push_line_checked(&mut out, line_no, ':', body, options.max_bytes)?;
+            last_emitted_line = line_no;
+            after_remaining = after_ctx;
+            if options.max_matches == Some(matches) {
+                limit_reached = true;
+                if after_remaining == 0 {
+                    break;
+                }
+            }
+        } else if after_remaining > 0 {
+            push_line_checked(&mut out, line_no, '-', body, options.max_bytes)?;
+            last_emitted_line = line_no;
+            after_remaining -= 1;
+            if limit_reached && after_remaining == 0 {
+                break;
+            }
+        } else if limit_reached {
+            break;
+        } else if before_ctx > 0 {
+            if before.len() == before_ctx {
+                before.pop_front();
+            }
+            before.push_back((line_no, body.to_owned()));
         }
     }
 
@@ -766,5 +909,174 @@ mod tests {
         .unwrap();
         assert_eq!(nl.matches, 2);
         assert_eq!(nl.text, "1:a\n2:b\n");
+    }
+
+    #[test]
+    fn asymmetric_before_and_after_context() {
+        let text = "L1\nL2\nL3\nHIT1\nL5\nL6\nL7\nL8\nHIT2\nL10\n";
+
+        // Only before_context (-B 2)
+        let b_only = grep(
+            text,
+            "HIT",
+            GrepOptions {
+                before_context: 2,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(b_only.matches, 2);
+        assert_eq!(b_only.text, "2-L2\n3-L3\n4:HIT1\n--\n7-L7\n8-L8\n9:HIT2\n");
+
+        // Only after_context (-A 1)
+        let a_only = grep(
+            text,
+            "HIT",
+            GrepOptions {
+                after_context: 1,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(a_only.matches, 2);
+        assert_eq!(a_only.text, "4:HIT1\n5-L5\n--\n9:HIT2\n10-L10\n");
+
+        // Combined -B 1 -A 2
+        let ba = grep(
+            text,
+            "HIT",
+            GrepOptions {
+                before_context: 1,
+                after_context: 2,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ba.matches, 2);
+        assert_eq!(
+            ba.text,
+            "3-L3\n4:HIT1\n5-L5\n6-L6\n--\n8-L8\n9:HIT2\n10-L10\n"
+        );
+
+        // -C 1 -A 3 takes max per side (before=1, after=3)
+        let ca = grep(
+            text,
+            "HIT1",
+            GrepOptions {
+                context: 1,
+                after_context: 3,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ca.matches, 1);
+        assert_eq!(ca.text, "3-L3\n4:HIT1\n5-L5\n6-L6\n7-L7\n");
+
+        // Rejects oversized before_context and after_context
+        assert_eq!(
+            grep(
+                text,
+                "HIT",
+                GrepOptions {
+                    before_context: MAX_GREP_CONTEXT + 1,
+                    ..GrepOptions::default()
+                },
+            ),
+            Err(GrepError::ContextTooLarge {
+                requested: MAX_GREP_CONTEXT + 1,
+                max: MAX_GREP_CONTEXT,
+            })
+        );
+        assert_eq!(
+            grep(
+                text,
+                "HIT",
+                GrepOptions {
+                    after_context: MAX_GREP_CONTEXT + 1,
+                    ..GrepOptions::default()
+                },
+            ),
+            Err(GrepError::ContextTooLarge {
+                requested: MAX_GREP_CONTEXT + 1,
+                max: MAX_GREP_CONTEXT,
+            })
+        );
+    }
+
+    #[test]
+    fn grep_reader_matches_grep_across_all_options() {
+        let samples = [
+            "",
+            "single line without newline",
+            "alpha\nerror: boom\ngamma\nERROR: again\nomega\n",
+            "L1\r\nL2\r\nHIT1\r\nL4\r\nL5\r\nL6\r\nHIT2\r\nL8",
+            "a\nb\nc\nd\ne\nf\ng\n",
+        ];
+        let patterns = ["error:", "HIT", "a|f", "[0-9]+", "zzz", "a\nb"];
+        let option_sets = [
+            GrepOptions::default(),
+            GrepOptions {
+                ignore_case: true,
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                fixed_strings: true,
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                context: 1,
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                before_context: 2,
+                after_context: 1,
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                before_context: 1,
+                after_context: 2,
+                max_matches: Some(1),
+                start_line: 10,
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                count_only: true,
+                invert_match: true,
+                max_matches: Some(2),
+                ..GrepOptions::default()
+            },
+            GrepOptions {
+                max_bytes: 16,
+                ..GrepOptions::default()
+            },
+        ];
+
+        for text in samples {
+            for pat in patterns {
+                for opts in option_sets {
+                    let expected = grep(text, pat, opts);
+                    let actual = grep_reader(std::io::Cursor::new(text.as_bytes()), pat, opts);
+                    assert_eq!(
+                        actual, expected,
+                        "mismatch for pat={pat:?} opts={opts:?} text={text:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grep_reader_reports_io_and_invalid_utf8_errors() {
+        let bad_utf8: &[u8] = b"ok\n\xff\xfe\n";
+        let err =
+            grep_reader(std::io::Cursor::new(bad_utf8), "ok", GrepOptions::default()).unwrap_err();
+        assert!(
+            matches!(err, GrepError::Io(_)),
+            "expected Io error, got {err:?}"
+        );
     }
 }

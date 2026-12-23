@@ -836,6 +836,27 @@ impl Store {
         Ok(slice)
     }
 
+    /// Stream an archived original line by line through [`nikyu_core::grep_reader`]
+    /// without loading the whole file into memory, while still verifying the full-file
+    /// SHA-256 digest and size bound.
+    pub fn grep(
+        &self,
+        id: &str,
+        pattern: &str,
+        options: nikyu_core::GrepOptions,
+    ) -> Result<nikyu_core::GrepOutput> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
+        let mut hashing = HashingReader::new(file, MAX_SOURCE_BYTES);
+        let output = {
+            let mut reader = BufReader::new(&mut hashing);
+            nikyu_core::grep_reader(&mut reader, pattern, options)?
+        };
+        hashing.verify(&record.sha256)?;
+        Ok(output)
+    }
+
     /// List active (unexpired) records in this session, newest first.
     ///
     /// Corrupt metadata is quarantined and skipped; foreign files and records
@@ -1890,5 +1911,64 @@ mod tests {
             })
             .unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn store_grep_streams_with_asymmetric_context_and_verifies_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "s").unwrap();
+        let mut original = String::new();
+        for _ in 0..35 {
+            original.push_str("INFO ok\n");
+        }
+        original.push_str("WARN before\nERR first\nINFO a1\nINFO a2\nERR second\n");
+        let h = handle();
+        let compacted = nikyu_core::compact(
+            &original,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h,
+            &nikyu_core::Policy::default(),
+        );
+        assert!(compacted.report.changed);
+        store.record(&h, &original, &compacted).unwrap();
+
+        let out = store
+            .grep(
+                &h,
+                "ERR",
+                nikyu_core::GrepOptions {
+                    before_context: 1,
+                    after_context: 2,
+                    max_matches: Some(1),
+                    ..nikyu_core::GrepOptions::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(out.matches, 1);
+        assert_eq!(
+            out.text,
+            "36-WARN before\n37:ERR first\n38-INFO a1\n39-INFO a2\n"
+        );
+
+        // Tamper with the tail of the archived file: even with max_matches=1 early exit,
+        // Store::grep must still verify the full-file SHA-256 digest and reject corruption.
+        let txt_path = store.dir.join(format!("{h}.txt"));
+        let tampered = original.replace("ERR second", "ERR TAMPERED");
+        fs::write(&txt_path, tampered).unwrap();
+        let err = store
+            .grep(
+                &h,
+                "ERR",
+                nikyu_core::GrepOptions {
+                    max_matches: Some(1),
+                    ..nikyu_core::GrepOptions::default()
+                },
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "expected SHA-256 failure, got: {err}"
+        );
     }
 }
