@@ -31,7 +31,7 @@ Nikyu wraps a command (or compacts a file or stdin) and drops only what a model 
 | `nikyu run -- CMD...` | Run a command once, compact its output, keep the exit status (`--timeout-seconds`, exit 124 on timeout) |
 | `nikyu compact [FILE\|-]` | Compact a UTF-8 file or stdin (`--json` adds content and metrics) |
 | `nikyu read HANDLE` (or `-o FILE` to stream atomically to disk) | Recover the exact original, optionally `--lines A:B`, `--head N`, `--tail N`, or `--grep PATTERN` (`-B`/`-A`/`-C`, `-i`, `-F`, `-v`, `-c`) |
-| `nikyu info HANDLE` / `rm HANDLE` / `list` / `count` / `stats` / `verify` / `prune` / `doctor` | Inspect or delete a handle, list handles (`--format`, `--expired`), count tokens, show local savings (`--by-format`, `--all-sessions`), verify archive integrity (`--all-sessions`), preview (`--dry-run`) or delete expired records (including `--all-sessions`), check the setup |
+| `nikyu info HANDLE` / `rm HANDLE` / `list` / `count` / `stats` / `verify` / `prune` / `doctor` | Inspect or delete a handle, list handles (`--format`, `--expired`, `--all-sessions`), count tokens, show local savings (`--by-format`, `--all-sessions`), verify archive integrity (`--all-sessions`), preview (`--dry-run`) or delete expired records (including `--all-sessions`), check the setup |
 | `nikyu mcp --root DIR` | Stdio MCP server confined to DIR: `nikyu_file`, `nikyu_read`, `nikyu_info`, `nikyu_list`, `nikyu_stats`, `nikyu_verify`, `nikyu_prune`, `nikyu_doctor`, `nikyu_count`, `nikyu_export`, `nikyu_delete`, `nikyu_sessions`, `nikyu_delete_session` ([MCP](docs/MCP.md)) |
 | `nikyu completions SHELL` | Completion script for bash, zsh, fish, PowerShell or elvish |
 

@@ -132,6 +132,31 @@ pub struct StoredEntry {
     pub omitted_lines: usize,
 }
 
+/// Filter and pagination options for [`Store::list_all_sessions`].
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct AllSessionsListOptions {
+    pub format: Option<nikyu_core::Format>,
+    pub include_expired: bool,
+    /// Maximum number of entries to return (`0` or `None` returns all matching entries).
+    pub limit: Option<usize>,
+}
+
+/// One stored handle together with its owning session ID, returned inside [`AllSessionsList`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionStoredEntry {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub entry: StoredEntry,
+}
+
+/// Read-only listing across all local sessions, returned by [`Store::list_all_sessions`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AllSessionsList {
+    pub sessions_scanned: usize,
+    pub total_matching: usize,
+    pub entries: Vec<SessionStoredEntry>,
+}
+
 /// Filter options for [`Store::list_with`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ListOptions {
@@ -1187,6 +1212,106 @@ impl Store {
                 .then_with(|| a.handle.cmp(&b.handle))
         });
         Ok(entries)
+    }
+
+    /// List records across all local sessions matching `opts`, newest first,
+    /// without acquiring locks, quarantining files, or modifying any store data.
+    pub fn list_all_sessions(&self, opts: &AllSessionsListOptions) -> Result<AllSessionsList> {
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+        let current = now();
+
+        let mut sessions: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            let session_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&session_path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let session_id = file_name(&session_path);
+            if !valid_session_name(session_id) {
+                continue;
+            }
+            sessions.push((session_id.to_owned(), session_path));
+        }
+        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut sessions_scanned = 0usize;
+        let mut entries = Vec::new();
+
+        for (session_id, session_path) in sessions {
+            sessions_scanned += 1;
+            if let Ok(dir_entries) = fs::read_dir(&session_path) {
+                for item in dir_entries.flatten() {
+                    let path = item.path();
+                    let stem = path.file_stem().and_then(|v| v.to_str());
+                    let ext = path.extension().and_then(|v| v.to_str());
+                    if ext != Some("json") || !stem.is_some_and(valid_handle) {
+                        continue;
+                    }
+                    if !is_regular(&path) {
+                        continue;
+                    }
+                    let Ok(Loaded::Record(record)) = self.load_path(&path) else {
+                        continue;
+                    };
+                    let expired = record.expires_at <= current;
+                    if expired && !opts.include_expired {
+                        continue;
+                    }
+                    if let Some(format) = opts.format
+                        && record.report.format != format
+                    {
+                        continue;
+                    }
+                    entries.push(SessionStoredEntry {
+                        session_id: session_id.clone(),
+                        entry: StoredEntry {
+                            handle: record.handle,
+                            created_at: record.created_at,
+                            expires_at: record.expires_at,
+                            expired,
+                            archived: record.archived,
+                            format: record.report.format,
+                            changed: record.report.changed,
+                            original_bytes: record.report.original_bytes,
+                            emitted_bytes: record.report.emitted_bytes,
+                            original_tokens: record.report.original_tokens,
+                            emitted_tokens: record.report.emitted_tokens,
+                            saved_tokens: record.report.saved_tokens(),
+                            omitted_lines: record.report.omitted_lines,
+                        },
+                    });
+                }
+            }
+        }
+
+        entries.sort_by(|a, b| {
+            b.entry
+                .created_at
+                .cmp(&a.entry.created_at)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+                .then_with(|| a.entry.handle.cmp(&b.entry.handle))
+        });
+
+        let total_matching = entries.len();
+        if let Some(limit) = opts.limit
+            && limit > 0
+            && entries.len() > limit
+        {
+            entries.truncate(limit);
+        }
+
+        Ok(AllSessionsList {
+            sessions_scanned,
+            total_matching,
+            entries,
+        })
     }
 
     /// List all local sessions in this store without modifying, locking,
@@ -4303,6 +4428,134 @@ INFO line 15
                 .join(format!("{h_a_exp}.json"))
                 .exists()
         );
+    }
+
+    #[test]
+    fn list_all_sessions_filters_sorts_limits_and_stays_strictly_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let s_alpha = Store::open(dir.path(), "alpha").unwrap();
+        let s_beta = Store::open(dir.path(), "beta").unwrap();
+        let s_empty = Store::open(dir.path(), "gamma").unwrap();
+        let _ = &s_empty;
+
+        let h_alpha_logs = handle();
+        let logs_text = "INFO alpha log\n".repeat(40);
+        let res_alpha = nikyu_core::compact(
+            &logs_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_alpha_logs,
+            &nikyu_core::Policy::default(),
+        );
+        s_alpha
+            .record(&h_alpha_logs, &logs_text, &res_alpha)
+            .unwrap();
+
+        let h_beta_json = handle();
+        let json_text = "{\n  \"key\": \"value\",\n  \"items\": [1, 2, 3, 4, 5]\n}\n";
+        let res_beta = nikyu_core::compact(
+            json_text,
+            nikyu_core::Format::Json,
+            nikyu_core::Tokenizer::Estimate,
+            &h_beta_json,
+            &nikyu_core::Policy::default(),
+        );
+        s_beta.record(&h_beta_json, json_text, &res_beta).unwrap();
+
+        // Add an expired record and a corrupt json file in beta; neither may be pruned or quarantined.
+        let h_beta_expired = handle();
+        let expired_store = Store::open(dir.path(), "beta")
+            .unwrap()
+            .with_limits(0, 1024 * 1024);
+        let res_exp = nikyu_core::compact(
+            &logs_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_beta_expired,
+            &nikyu_core::Policy::default(),
+        );
+        expired_store
+            .record(&h_beta_expired, &logs_text, &res_exp)
+            .unwrap();
+
+        let set_ts = |session: &str, h: &str, created: u64, expires: u64| {
+            let p = dir
+                .path()
+                .join("sessions")
+                .join(session)
+                .join(format!("{h}.json"));
+            let mut val: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&p).unwrap()).unwrap();
+            val["created_at"] = serde_json::json!(created);
+            val["expires_at"] = serde_json::json!(expires);
+            fs::write(&p, serde_json::to_string(&val).unwrap()).unwrap();
+        };
+        let far_future = now() + 3600;
+        set_ts("alpha", &h_alpha_logs, 200, far_future);
+        set_ts("beta", &h_beta_json, 300, far_future);
+        set_ts("beta", &h_beta_expired, 100, 1);
+
+        let corrupt_path = dir
+            .path()
+            .join("sessions")
+            .join("beta")
+            .join("deadbeefdeadbeefdeadbeefdeadbeef.json");
+        fs::write(&corrupt_path, "{not valid json").unwrap();
+
+        let beta_dir = dir.path().join("sessions").join("beta");
+        let mut before_beta: Vec<String> = fs::read_dir(&beta_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        before_beta.sort();
+
+        // Active only, all formats
+        let active = s_alpha
+            .list_all_sessions(&AllSessionsListOptions::default())
+            .unwrap();
+        assert_eq!(active.sessions_scanned, 3);
+        assert_eq!(active.total_matching, 2);
+        assert_eq!(active.entries.len(), 2);
+        assert_eq!(active.entries[0].session_id, "beta");
+        assert_eq!(active.entries[0].entry.handle, h_beta_json);
+        assert_eq!(active.entries[1].session_id, "alpha");
+        assert_eq!(active.entries[1].entry.handle, h_alpha_logs);
+
+        // Include expired + filter by format=logs
+        let logs_all = s_alpha
+            .list_all_sessions(&AllSessionsListOptions {
+                format: Some(nikyu_core::Format::Logs),
+                include_expired: true,
+                limit: None,
+            })
+            .unwrap();
+        assert_eq!(logs_all.sessions_scanned, 3);
+        assert_eq!(logs_all.total_matching, 2);
+        assert_eq!(logs_all.entries[0].session_id, "alpha");
+        assert!(!logs_all.entries[0].entry.expired);
+        assert_eq!(logs_all.entries[1].session_id, "beta");
+        assert!(logs_all.entries[1].entry.expired);
+
+        // Limit = 1 preserves total_matching
+        let limited = s_alpha
+            .list_all_sessions(&AllSessionsListOptions {
+                format: None,
+                include_expired: true,
+                limit: Some(1),
+            })
+            .unwrap();
+        assert_eq!(limited.total_matching, 3);
+        assert_eq!(limited.entries.len(), 1);
+        assert_eq!(limited.entries[0].entry.handle, h_beta_json);
+
+        // Strictly read-only: corrupt file untouched, no quarantine, no extra files
+        let mut after_beta: Vec<String> = fs::read_dir(&beta_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        after_beta.sort();
+        assert_eq!(before_beta, after_beta);
+        assert!(corrupt_path.exists());
     }
 
     #[test]

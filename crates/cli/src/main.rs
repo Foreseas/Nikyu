@@ -150,6 +150,9 @@ enum Commands {
         /// Maximum number of entries to show (0 for all).
         #[arg(long, default_value_t = 20)]
         limit: usize,
+        /// List records across all local sessions without locking or modifying store files.
+        #[arg(long)]
+        all_sessions: bool,
         /// Emit entries as JSON.
         #[arg(long)]
         json: bool,
@@ -821,8 +824,101 @@ fn execute(cli: Cli) -> Result<i32> {
             format,
             expired,
             limit,
+            all_sessions,
             json,
         } => {
+            if all_sessions {
+                let list =
+                    ctx.open_store()?
+                        .list_all_sessions(&nikyu_store::AllSessionsListOptions {
+                            format,
+                            include_expired: expired,
+                            limit: Some(limit),
+                        })?;
+                if json {
+                    out!("{}", serde_json::to_string(&list)?)?;
+                } else if list.entries.is_empty() {
+                    if format.is_none() && !expired {
+                        out!(
+                            "No active records across {} session(s).",
+                            list.sessions_scanned
+                        )?;
+                    } else {
+                        out!(
+                            "No matching records across {} session(s).",
+                            list.sessions_scanned
+                        )?;
+                    }
+                } else {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs();
+                    if expired {
+                        out!(
+                            "{:<14}  {:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  AGE",
+                            "SESSION",
+                            "HANDLE",
+                            "FORMAT",
+                            "STATUS",
+                            "ORIG_B",
+                            "EMIT_B",
+                            "ARCHIVED"
+                        )?;
+                        for item in &list.entries {
+                            let entry = &item.entry;
+                            let age = format_age(now.saturating_sub(entry.created_at));
+                            out!(
+                                "{:<14}  {:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  {age}",
+                                item.session_id,
+                                entry.handle,
+                                entry.format.as_str(),
+                                if entry.expired { "expired" } else { "active" },
+                                entry.original_bytes,
+                                entry.emitted_bytes,
+                                if entry.archived { "yes" } else { "no" },
+                            )?;
+                        }
+                    } else {
+                        out!(
+                            "{:<14}  {:<32}  {:<10}  {:>10}  {:>10}  {:<8}  AGE",
+                            "SESSION",
+                            "HANDLE",
+                            "FORMAT",
+                            "ORIG_B",
+                            "EMIT_B",
+                            "ARCHIVED"
+                        )?;
+                        for item in &list.entries {
+                            let entry = &item.entry;
+                            let age = format_age(now.saturating_sub(entry.created_at));
+                            out!(
+                                "{:<14}  {:<32}  {:<10}  {:>10}  {:>10}  {:<8}  {age}",
+                                item.session_id,
+                                entry.handle,
+                                entry.format.as_str(),
+                                entry.original_bytes,
+                                entry.emitted_bytes,
+                                if entry.archived { "yes" } else { "no" },
+                            )?;
+                        }
+                    }
+                    if list.total_matching > list.entries.len() {
+                        let kind = if format.is_none() && !expired {
+                            "active"
+                        } else {
+                            "matching"
+                        };
+                        out!(
+                            "Showing {} of {} {kind} records across {} session(s); use --limit 0 for all.",
+                            list.entries.len(),
+                            list.total_matching,
+                            list.sessions_scanned
+                        )?;
+                    }
+                }
+                return Ok(0);
+            }
             let mut entries = ctx
                 .open_store()?
                 .list_with(&nikyu_store::ListOptions {

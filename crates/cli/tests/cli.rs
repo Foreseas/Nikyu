@@ -3370,3 +3370,122 @@ fn verify_all_sessions_cli_text_and_json_readonly() {
     assert!(txt_file.exists());
     assert!(orphan.exists());
 }
+
+#[test]
+fn list_all_sessions_combines_sessions_and_filters_readonly() {
+    let root = tempfile::tempdir().unwrap();
+    let logs_file = root.path().join("sample.log");
+    let json_file = root.path().join("sample.json");
+    std::fs::write(&logs_file, "INFO repeated line\n".repeat(40)).unwrap();
+    std::fs::write(
+        &json_file,
+        "{\n  \"service\": \"api\",\n  \"items\": [1, 2, 3, 4]\n}\n",
+    )
+    .unwrap();
+
+    // Record logs in alpha, json in beta, and an expired logs record in beta.
+    let out_a = nikyu(root.path())
+        .args(["--session", "alpha", "compact", "--format", "logs"])
+        .arg(&logs_file)
+        .output()
+        .unwrap();
+    assert!(out_a.status.success());
+
+    let out_b = nikyu(root.path())
+        .args(["--session", "beta", "compact", "--format", "json"])
+        .arg(&json_file)
+        .output()
+        .unwrap();
+    assert!(out_b.status.success());
+
+    let out_b_exp = nikyu(root.path())
+        .args(["--session", "beta", "compact", "--format", "logs", "--json"])
+        .arg(&logs_file)
+        .output()
+        .unwrap();
+    assert!(out_b_exp.status.success());
+    let exp_meta: serde_json::Value = serde_json::from_slice(&out_b_exp.stdout).unwrap();
+    let exp_handle = exp_meta["source"].as_str().unwrap();
+    let exp_json_path = root
+        .path()
+        .join(".nikyu")
+        .join("sessions")
+        .join("beta")
+        .join(format!("{exp_handle}.json"));
+    let mut exp_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&exp_json_path).unwrap()).unwrap();
+    exp_val["expires_at"] = serde_json::json!(1);
+    std::fs::write(&exp_json_path, serde_json::to_string(&exp_val).unwrap()).unwrap();
+
+    // Corrupt file in beta must remain untouched by --all-sessions.
+    let beta_dir = root.path().join(".nikyu").join("sessions").join("beta");
+    let corrupt = beta_dir.join("abcdef0123456789abcdef0123456789.json");
+    std::fs::write(&corrupt, "{broken").unwrap();
+
+    // Default single-session list in alpha sees only alpha's 1 record.
+    let single = nikyu(root.path())
+        .args(["--session", "alpha", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(single.status.success());
+    let single_entries: Vec<serde_json::Value> = serde_json::from_slice(&single.stdout).unwrap();
+    assert_eq!(single_entries.len(), 1);
+
+    // Cross-session JSON list (active only): 2 sessions, 2 active entries.
+    let all_json = nikyu(root.path())
+        .args(["--session", "alpha", "list", "--all-sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(all_json.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&all_json.stdout).unwrap();
+    assert_eq!(report["sessions_scanned"], 2);
+    assert_eq!(report["total_matching"], 2);
+    let entries = report["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["session_id"] == "alpha" && e["format"] == "logs")
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|e| e["session_id"] == "beta" && e["format"] == "json")
+    );
+
+    // Filter combination: --all-sessions --format logs --expired --limit 1 --json
+    let filtered = nikyu(root.path())
+        .args([
+            "--session",
+            "alpha",
+            "list",
+            "--all-sessions",
+            "--format",
+            "logs",
+            "--expired",
+            "--limit",
+            "1",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(filtered.status.success());
+    let filt_report: serde_json::Value = serde_json::from_slice(&filtered.stdout).unwrap();
+    assert_eq!(filt_report["total_matching"], 2);
+    assert_eq!(filt_report["entries"].as_array().unwrap().len(), 1);
+
+    // Text table includes SESSION column and both sessions.
+    let all_text = nikyu(root.path())
+        .args(["--session", "alpha", "list", "--all-sessions", "--expired"])
+        .output()
+        .unwrap();
+    assert!(all_text.status.success());
+    let text = String::from_utf8_lossy(&all_text.stdout);
+    assert!(text.contains("SESSION"));
+    assert!(text.contains("STATUS"));
+    assert!(text.contains("alpha"));
+    assert!(text.contains("beta"));
+    assert!(text.contains("expired"));
+
+    assert!(corrupt.exists());
+}
