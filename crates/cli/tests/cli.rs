@@ -200,7 +200,7 @@ fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
     let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 5);
     let file = exchange(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
     );
@@ -411,7 +411,7 @@ fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
     );
     assert_eq!(responses[2], json!({"jsonrpc":"2.0","id":3,"result":{}}));
     assert_eq!(responses[3]["id"], 4);
-    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 5);
 }
 
 #[test]
@@ -1976,4 +1976,93 @@ fn read_grep_invert_match_and_info_and_doctor_json() {
     assert_eq!(doc_val["network"], false);
     assert_eq!(doc_val["telemetry"], false);
     assert!(doc_val["formats"].as_array().is_some_and(|a| !a.is_empty()));
+}
+
+#[test]
+fn stats_by_format_text_and_json_are_sorted_and_backward_compatible() {
+    let root = tempfile::tempdir().unwrap();
+    let log_path = root.path().join("app.log");
+    let raw_path = root.path().join("note.txt");
+    std::fs::write(
+        &log_path,
+        "2026-01-01T00:00:00Z INFO heartbeat steady
+"
+        .repeat(40),
+    )
+    .unwrap();
+    std::fs::write(
+        &raw_path,
+        "plain unchanged line
+",
+    )
+    .unwrap();
+
+    // Empty store with --by-format
+    let empty = nikyu(root.path())
+        .args(["stats", "--by-format"])
+        .output()
+        .unwrap();
+    assert!(empty.status.success());
+    assert!(
+        String::from_utf8(empty.stdout)
+            .unwrap()
+            .contains("By format: (none)")
+    );
+
+    assert!(
+        nikyu(root.path())
+            .args(["compact", log_path.to_str().unwrap(), "--format", "logs"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(
+        nikyu(root.path())
+            .args(["compact", raw_path.to_str().unwrap(), "--format", "raw"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    // Plain stats --json stays backward-compatible (no by_format key).
+    let plain_json = nikyu(root.path())
+        .args(["stats", "--json"])
+        .output()
+        .unwrap();
+    assert!(plain_json.status.success());
+    let plain_val: Value = serde_json::from_slice(&plain_json.stdout).unwrap();
+    assert_eq!(plain_val["records"], 2);
+    assert!(plain_val.get("by_format").is_none());
+
+    // stats --by-format --json includes overall totals plus sorted by_format array.
+    let fmt_json = nikyu(root.path())
+        .args(["stats", "--by-format", "--json"])
+        .output()
+        .unwrap();
+    assert!(fmt_json.status.success());
+    let fmt_val: Value = serde_json::from_slice(&fmt_json.stdout).unwrap();
+    assert_eq!(fmt_val["records"], 2);
+    assert_eq!(fmt_val["compactions"], 1);
+    let by_fmt = fmt_val["by_format"].as_array().unwrap();
+    assert_eq!(by_fmt.len(), 2);
+    assert_eq!(by_fmt[0]["format"], "logs");
+    assert_eq!(by_fmt[0]["records"], 1);
+    assert_eq!(by_fmt[0]["compactions"], 1);
+    assert!(by_fmt[0]["saved_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(by_fmt[1]["format"], "raw");
+    assert_eq!(by_fmt[1]["saved_tokens"], 0);
+
+    // stats --by-format (text) lists formats in sorted order.
+    let fmt_txt = nikyu(root.path())
+        .args(["stats", "--by-format"])
+        .output()
+        .unwrap();
+    assert!(fmt_txt.status.success());
+    let txt = String::from_utf8(fmt_txt.stdout).unwrap();
+    assert!(txt.contains("By format:"));
+    let logs_pos = txt.find("  logs: 1 handles (1 compacted)").unwrap();
+    let raw_pos = txt.find("  raw: 1 handles (0 compacted)").unwrap();
+    assert!(logs_pos < raw_pos);
 }

@@ -138,6 +138,9 @@ enum Commands {
     },
     /// Local recorded output savings; does not estimate your API bill.
     Stats {
+        /// Break down recorded outputs and savings by format.
+        #[arg(long)]
+        by_format: bool,
         #[arg(long)]
         json: bool,
     },
@@ -575,14 +578,19 @@ fn execute(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Commands::Stats { json } => {
-            let stats = ctx
+        Commands::Stats { by_format, json } => {
+            let detailed = ctx
                 .open_store()?
-                .stats()
+                .stats_detailed()
                 .map_err(|e| explain_busy(e, "stats unavailable; retry"))?;
             if json {
-                out!("{}", serde_json::to_string(&stats)?)?;
+                if by_format {
+                    out!("{}", serde_json::to_string(&detailed)?)?;
+                } else {
+                    out!("{}", serde_json::to_string(&detailed.stats)?)?;
+                }
             } else {
+                let stats = &detailed.stats;
                 out!(
                     "Recorded outputs: {} | Compacted: {}",
                     stats.records,
@@ -595,6 +603,25 @@ fn execute(cli: Cli) -> Result<i32> {
                         totals.emitted_tokens,
                         totals.saved_tokens
                     )?;
+                }
+                if by_format {
+                    if detailed.by_format.is_empty() {
+                        out!("By format: (none)")?;
+                    } else {
+                        out!("By format:")?;
+                        for entry in &detailed.by_format {
+                            out!(
+                                "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
+                                entry.format.as_str(),
+                                entry.records,
+                                entry.compactions,
+                                entry.original_bytes,
+                                entry.emitted_bytes,
+                                entry.saved_bytes,
+                                entry.saved_tokens
+                            )?;
+                        }
+                    }
                 }
                 out!(
                     "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."

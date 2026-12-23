@@ -139,11 +139,34 @@ pub struct Stats {
     pub by_encoding: std::collections::BTreeMap<String, TokenTotals>,
 }
 
-#[derive(Debug, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TokenTotals {
     pub original_tokens: usize,
     pub emitted_tokens: usize,
     pub saved_tokens: usize,
+}
+
+/// Local recorded output totals for one format, returned by [`Store::stats_by_format`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct FormatStats {
+    pub format: nikyu_core::Format,
+    pub records: usize,
+    pub compactions: usize,
+    pub original_bytes: usize,
+    pub emitted_bytes: usize,
+    pub saved_bytes: usize,
+    pub original_tokens: usize,
+    pub emitted_tokens: usize,
+    pub saved_tokens: usize,
+    pub by_encoding: std::collections::BTreeMap<String, TokenTotals>,
+}
+
+/// Overall session stats together with per-format totals, returned by [`Store::stats_detailed`].
+#[derive(Debug, Default, Serialize)]
+pub struct StatsWithFormats {
+    #[serde(flatten)]
+    pub stats: Stats,
+    pub by_format: Vec<FormatStats>,
 }
 
 #[derive(Debug)]
@@ -843,15 +866,36 @@ impl Store {
     }
 
     pub fn stats(&self) -> Result<Stats> {
+        Ok(self.stats_detailed()?.stats)
+    }
+
+    /// Return local recorded output totals grouped by format, sorted deterministically
+    /// by saved tokens descending, then saved bytes descending, then original bytes
+    /// descending, then format name ascending.
+    pub fn stats_by_format(&self) -> Result<Vec<FormatStats>> {
+        Ok(self.stats_detailed()?.by_format)
+    }
+
+    /// Return overall session stats together with per-format totals in a single locked pass.
+    pub fn stats_detailed(&self) -> Result<StatsWithFormats> {
         let _lock = self.lock()?;
+        let current = now();
         let mut stats = Stats::default();
+        let mut formats: std::collections::BTreeMap<&'static str, FormatStats> =
+            std::collections::BTreeMap::new();
         for path in self.paths()? {
             let Some(record) = self.load_locked(&path, false)? else {
                 continue;
             };
-            if record.expires_at <= now() {
+            if record.expires_at <= current {
                 continue;
             }
+            let saved_tokens = record.report.saved_tokens();
+            let saved_bytes = record
+                .report
+                .original_bytes
+                .saturating_sub(record.report.emitted_bytes);
+
             stats.records += 1;
             stats.compactions += usize::from(record.report.changed);
             stats.original_bytes = stats
@@ -861,18 +905,55 @@ impl Store {
                 .emitted_bytes
                 .saturating_add(record.report.emitted_bytes);
             let label = format!("{:?}/{}", record.report.tokenizer, record.report.count_kind);
-            let totals = stats.by_encoding.entry(label).or_default();
+            let totals = stats.by_encoding.entry(label.clone()).or_default();
             totals.original_tokens = totals
                 .original_tokens
                 .saturating_add(record.report.original_tokens);
             totals.emitted_tokens = totals
                 .emitted_tokens
                 .saturating_add(record.report.emitted_tokens);
-            totals.saved_tokens = totals
-                .saved_tokens
-                .saturating_add(record.report.saved_tokens());
+            totals.saved_tokens = totals.saved_tokens.saturating_add(saved_tokens);
+
+            let fmt_entry = formats
+                .entry(record.report.format.as_str())
+                .or_insert_with(|| FormatStats {
+                    format: record.report.format,
+                    ..FormatStats::default()
+                });
+            fmt_entry.records += 1;
+            fmt_entry.compactions += usize::from(record.report.changed);
+            fmt_entry.original_bytes = fmt_entry
+                .original_bytes
+                .saturating_add(record.report.original_bytes);
+            fmt_entry.emitted_bytes = fmt_entry
+                .emitted_bytes
+                .saturating_add(record.report.emitted_bytes);
+            fmt_entry.saved_bytes = fmt_entry.saved_bytes.saturating_add(saved_bytes);
+            fmt_entry.original_tokens = fmt_entry
+                .original_tokens
+                .saturating_add(record.report.original_tokens);
+            fmt_entry.emitted_tokens = fmt_entry
+                .emitted_tokens
+                .saturating_add(record.report.emitted_tokens);
+            fmt_entry.saved_tokens = fmt_entry.saved_tokens.saturating_add(saved_tokens);
+            let fmt_enc = fmt_entry.by_encoding.entry(label).or_default();
+            fmt_enc.original_tokens = fmt_enc
+                .original_tokens
+                .saturating_add(record.report.original_tokens);
+            fmt_enc.emitted_tokens = fmt_enc
+                .emitted_tokens
+                .saturating_add(record.report.emitted_tokens);
+            fmt_enc.saved_tokens = fmt_enc.saved_tokens.saturating_add(saved_tokens);
         }
-        Ok(stats)
+        let mut by_format: Vec<FormatStats> = formats.into_values().collect();
+        by_format.sort_by(|a, b| {
+            b.saved_tokens
+                .cmp(&a.saved_tokens)
+                .then_with(|| b.saved_bytes.cmp(&a.saved_bytes))
+                .then_with(|| b.original_bytes.cmp(&a.original_bytes))
+                .then_with(|| a.format.as_str().cmp(b.format.as_str()))
+        });
+        Ok(StatsWithFormats { stats, by_format })
     }
 
     pub fn prune(&self) -> Result<usize> {

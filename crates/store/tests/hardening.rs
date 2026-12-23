@@ -111,3 +111,104 @@ three
     assert!(lines(text, 4, 4).is_err());
     assert!(lines("", 1, 1).is_err());
 }
+
+#[test]
+fn stats_by_format_sorts_deterministically_and_matches_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path(), "fmt-stats").unwrap();
+
+    // Empty store returns empty breakdown.
+    assert!(store.stats_by_format().unwrap().is_empty());
+
+    // 1. High-savings logs record
+    let logs_input = "2026-01-01T00:00:00Z INFO steady heartbeat line\n".repeat(40);
+    let id1 = handle();
+    let logs_compacted = compact(
+        &logs_input,
+        Format::Logs,
+        Tokenizer::Estimate,
+        &id1,
+        &Policy::default(),
+    );
+    store.record(&id1, &logs_input, &logs_compacted).unwrap();
+
+    // 2. Medium-savings pytest record
+    let mut pytest_input = String::from(
+        "============================= test session starts ==============================\n",
+    );
+    for i in 0..18 {
+        pytest_input.push_str(&format!("tests/test_mod.py::test_case_{i} PASSED [  5%]\n"));
+    }
+    pytest_input.push_str(
+        "============================== 18 passed in 0.12s ==============================\n",
+    );
+    let id2 = handle();
+    let pytest_compacted = compact(
+        &pytest_input,
+        Format::Pytest,
+        Tokenizer::Estimate,
+        &id2,
+        &Policy::default(),
+    );
+    store
+        .record(&id2, &pytest_input, &pytest_compacted)
+        .unwrap();
+
+    // 3. Unchanged raw record (0 saved tokens, 0 saved bytes)
+    let raw_input = "plain unmodified output\n";
+    let id3 = handle();
+    let raw_compacted = compact(
+        raw_input,
+        Format::Raw,
+        Tokenizer::Estimate,
+        &id3,
+        &Policy::default(),
+    );
+    store.record(&id3, raw_input, &raw_compacted).unwrap();
+
+    // 4. Second logs record to verify aggregation per format
+    let logs_input2 = "2026-01-01T00:00:01Z INFO steady heartbeat line\n".repeat(20);
+    let id4 = handle();
+    let logs_compacted2 = compact(
+        &logs_input2,
+        Format::Logs,
+        Tokenizer::Estimate,
+        &id4,
+        &Policy::default(),
+    );
+    store.record(&id4, &logs_input2, &logs_compacted2).unwrap();
+
+    let detailed = store.stats_detailed().unwrap();
+    assert_eq!(detailed.stats.records, 4);
+    assert_eq!(detailed.stats.compactions, 3);
+    assert_eq!(detailed.by_format.len(), 3);
+
+    // Logs (60 lines across 2 records) saves the most tokens, then pytest, then raw.
+    assert_eq!(detailed.by_format[0].format, Format::Logs);
+    assert_eq!(detailed.by_format[0].records, 2);
+    assert_eq!(detailed.by_format[0].compactions, 2);
+    assert!(detailed.by_format[0].saved_tokens > detailed.by_format[1].saved_tokens);
+    assert!(detailed.by_format[0].saved_bytes > 0);
+
+    assert_eq!(detailed.by_format[1].format, Format::Pytest);
+    assert_eq!(detailed.by_format[1].records, 1);
+    assert_eq!(detailed.by_format[1].compactions, 1);
+    assert!(detailed.by_format[1].saved_tokens > 0);
+
+    assert_eq!(detailed.by_format[2].format, Format::Raw);
+    assert_eq!(detailed.by_format[2].records, 1);
+    assert_eq!(detailed.by_format[2].compactions, 0);
+    assert_eq!(detailed.by_format[2].saved_tokens, 0);
+    assert_eq!(detailed.by_format[2].saved_bytes, 0);
+
+    // Sum of per-format records and bytes matches overall Stats.
+    let sum_records: usize = detailed.by_format.iter().map(|f| f.records).sum();
+    let sum_orig: usize = detailed.by_format.iter().map(|f| f.original_bytes).sum();
+    let sum_emitted: usize = detailed.by_format.iter().map(|f| f.emitted_bytes).sum();
+    assert_eq!(sum_records, detailed.stats.records);
+    assert_eq!(sum_orig, detailed.stats.original_bytes);
+    assert_eq!(sum_emitted, detailed.stats.emitted_bytes);
+
+    // stats_by_format() returns the exact same vector.
+    assert_eq!(store.stats_by_format().unwrap(), detailed.by_format);
+}

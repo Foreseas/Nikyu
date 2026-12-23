@@ -4,8 +4,9 @@ Run `nikyu mcp --root /absolute/project/path` in a host that supports stdio MCP.
 
 - `nikyu_file`: read and compact a UTF-8 file before its contents enter model context, select a line range or leading/trailing lines (`head_lines`, `tail_lines`), or filter lines with a regular expression or literal substring (`grep`, `context`, `ignore_case`, `fixed_strings`, `invert_match`, `max_matches`, `count_only`).
 - `nikyu_read`: retrieve exact original lines by handle, optionally bounded by line range, leading/trailing lines (`head_lines`, `tail_lines`), or filtered with a regular expression or literal substring (`grep`, `context`, `ignore_case`, `fixed_strings`, `invert_match`, `max_matches`, `count_only`).
+- `nikyu_info`: inspect metadata for one stored handle (`status`, `format`, `source_lines`, byte and token counts, `sha256`, timestamps) without loading the archived payload into context.
 - `nikyu_list`: list active handles in the current session, newest first, with size and format metadata (`limit`, default 20, `0` for all).
-- `nikyu_stats`: inspect local recorded output metrics.
+- `nikyu_stats`: inspect local recorded output metrics (pass `by_format: true` for a per-format breakdown).
 
 The server confines file access to the configured root, including after symlink resolution. It does not execute commands. Requests are limited to 1 MiB per line including the line terminator, source files to 16 MiB, and responses to 128 KiB of text. A larger request line is discarded and answered with JSON-RPC error -32600 and a null id, even for a notification, because its id cannot be read reliably; the server keeps running. Lines may end in LF or CRLF, and a final message without a line terminator is still processed. Request line ranges for larger results. A range that ends after the last line returns up to the last line; `nikyu read --lines` then notes this on stderr, while MCP results stay exact text without a note. A handle for a selected range refers to that archived range, starting at line 1. A selected range never gets a summary of the whole output, such as `cargo test: all passed`, because lines outside the range are unknown.
 
