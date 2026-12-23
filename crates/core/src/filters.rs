@@ -1,6 +1,5 @@
 use crate::{Format, Policy};
 use std::collections::{HashMap, HashSet};
-use std::fmt::Write as _;
 
 #[inline]
 fn no_crlf(s: &str) -> bool {
@@ -1464,34 +1463,82 @@ fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Dia
 /// Calls `visit` for every line with its diagnostic and its scope. The scope separates
 /// the files of ESLint's report (a non-indented line starts a new one); the other
 /// formats have a single scope. Protected lines are never diagnostics.
+#[inline]
+fn push_usize(out: &mut String, mut n: usize) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    // SAFETY: buf[i..] contains only ASCII digits.
+    out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
+}
+
 fn scan_diagnostics<'a>(
     input: &'a str,
     format: Format,
     policy: &Policy,
     mut visit: impl FnMut(&'a str, Option<(usize, Diagnostic<'a>)>),
 ) {
-    let mut scope = 0;
-    let mut rest = input.split_inclusive('\n').enumerate().peekable();
-    while let Some((i, raw)) = rest.next() {
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let is_eslint = format == Format::Eslint;
+    let mut scope = 0usize;
+    let mut lines = input.split_inclusive('\n');
+    let mut current = lines.next();
+    let mut line_no = 1usize;
+    while let Some(raw) = current {
+        let next_raw = lines.next();
         let line = strip(raw);
-        if format == Format::Eslint && !line.starts_with(' ') {
+        if is_eslint && !line.starts_with(' ') {
             scope += 1;
         }
-        let next = rest.peek().map_or("", |&(_, next)| next);
-        let found = if policy.protects(i + 1, raw) {
+        let next = next_raw.unwrap_or("");
+        let found = if has_policy && policy.protects(line_no, raw) {
             None
         } else {
             parse_diagnostic(format, line, next)
         };
         visit(raw, found.map(|d| (scope, d)));
+        current = next_raw;
+        line_no += 1;
     }
 }
 
 /// One deduplication group of identical diagnostic messages within a scope.
+/// Stores the first two locations inline so 1x and 2x diagnostics allocate zero heap memory.
 struct DiagGroup<'a> {
     message: &'a str,
     indent: &'a str,
-    locs: Vec<&'a str>,
+    loc0: &'a str,
+    loc1: Option<&'a str>,
+    extra: Vec<&'a str>,
+}
+
+impl<'a> DiagGroup<'a> {
+    #[inline]
+    fn count(&self) -> usize {
+        if self.loc1.is_none() {
+            1
+        } else {
+            2 + self.extra.len()
+        }
+    }
+
+    #[inline]
+    fn push_loc(&mut self, loc: &'a str) -> usize {
+        if self.loc1.is_none() {
+            self.loc1 = Some(loc);
+            2
+        } else {
+            self.extra.push(loc);
+            2 + self.extra.len()
+        }
+    }
 }
 
 /// Byte span of a parsed diagnostic line in `input`. Non-diagnostic lines are not
@@ -1515,7 +1562,10 @@ struct DiagSpan {
 /// - mypy: `error: message  [code] [3x: a.py:1; b.py:1; c.py:1]`
 /// - ESLint: `  5:3, 9:3, 12:3  warning  message  rule [3x]`
 fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
-    let mut index: HashMap<(usize, &str), usize> = HashMap::new();
+    // ESLint scopes are strictly monotonic per file header, so clearing `index` on scope
+    // change keeps the hash table small and L1-hot instead of growing across the whole file.
+    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut active_scope = usize::MAX;
     let mut groups: Vec<DiagGroup<'_>> = Vec::new();
     let mut spans: Vec<DiagSpan> = Vec::new();
     let mut any_grouped = false;
@@ -1525,12 +1575,15 @@ fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, us
         let Some((scope, d)) = found else {
             return;
         };
+        if scope != active_scope {
+            index.clear();
+            active_scope = scope;
+        }
         let start = raw.as_ptr() as usize - base;
         let end = start + raw.len();
-        if let Some(&group_idx) = index.get(&(scope, d.message)) {
-            let locs = &mut groups[group_idx].locs;
-            locs.push(d.loc);
-            if locs.len() == 3 {
+        if let Some(&group_idx) = index.get(d.message) {
+            let count = groups[group_idx].push_loc(d.loc);
+            if count == 3 {
                 any_grouped = true;
             }
             spans.push(DiagSpan {
@@ -1541,11 +1594,13 @@ fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, us
             });
         } else {
             let group_idx = groups.len();
-            index.insert((scope, d.message), group_idx);
+            index.insert(d.message, group_idx);
             groups.push(DiagGroup {
                 message: d.message,
                 indent: d.indent,
-                locs: vec![d.loc],
+                loc0: d.loc,
+                loc1: None,
+                extra: Vec::new(),
             });
             spans.push(DiagSpan {
                 start,
@@ -1565,7 +1620,8 @@ fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, us
     let mut cursor = 0;
     for span in spans {
         let g = &groups[span.group];
-        if g.locs.len() < 3 {
+        let count = g.count();
+        if count < 3 {
             continue;
         }
         if cursor < span.start {
@@ -1577,27 +1633,36 @@ fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, us
             removed += 1;
             continue;
         }
-        let count = g.locs.len();
         match format {
             Format::Eslint => {
                 out.push_str(g.indent);
-                for (k, loc) in g.locs.iter().enumerate() {
-                    if k > 0 {
-                        out.push_str(", ");
-                    }
+                out.push_str(g.loc0);
+                if let Some(loc1) = g.loc1 {
+                    out.push_str(", ");
+                    out.push_str(loc1);
+                }
+                for loc in &g.extra {
+                    out.push_str(", ");
                     out.push_str(loc);
                 }
                 out.push_str("  ");
                 out.push_str(g.message);
-                let _ = write!(out, " [{count}x]");
+                out.push_str(" [");
+                push_usize(&mut out, count);
+                out.push_str("x]");
             }
             _ => {
                 out.push_str(g.message);
-                let _ = write!(out, " [{count}x: ");
-                for (k, loc) in g.locs.iter().enumerate() {
-                    if k > 0 {
-                        out.push_str("; ");
-                    }
+                out.push_str(" [");
+                push_usize(&mut out, count);
+                out.push_str("x: ");
+                out.push_str(g.loc0);
+                if let Some(loc1) = g.loc1 {
+                    out.push_str("; ");
+                    out.push_str(loc1);
+                }
+                for loc in &g.extra {
+                    out.push_str("; ");
                     out.push_str(loc);
                 }
                 out.push(']');
@@ -2833,19 +2898,30 @@ fn is_go_test_log_line(line: &str) -> bool {
 /// stays proportional to the input size. Failures, skips, panics, stack traces, build
 /// errors, package summaries, protected lines and unrecognized output stay byte-exact.
 fn go_test_view(input: &str, policy: &Policy) -> (String, usize) {
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
     let mut out = String::with_capacity(input.len());
     let mut removed = 0usize;
     let mut chunk_start = 0usize;
     let mut chunk_first_line = 1usize;
     let mut pos = 0usize;
+    let mut passed: HashSet<&str> = HashSet::new();
+    let mut non_passed: HashSet<&str> = HashSet::new();
 
     for (line_no, raw) in (1usize..).zip(input.split_inclusive('\n')) {
         pos += raw.len();
-        let line = strip(raw);
         let at_end = pos == input.len();
-        if is_go_test_package_summary(line) || at_end {
+        let maybe_summary = matches!(raw.as_bytes().first(), Some(b'o' | b'F' | b'?'));
+        if at_end || (maybe_summary && is_go_test_package_summary(strip(raw))) {
             let chunk = &input[chunk_start..pos];
-            removed += compact_go_test_chunk(chunk, chunk_first_line, policy, &mut out);
+            removed += compact_go_test_chunk(
+                chunk,
+                chunk_first_line,
+                policy,
+                has_policy,
+                &mut passed,
+                &mut non_passed,
+                &mut out,
+            );
             chunk_start = pos;
             chunk_first_line = line_no + 1;
         }
@@ -2853,16 +2929,22 @@ fn go_test_view(input: &str, policy: &Policy) -> (String, usize) {
     (out, removed)
 }
 
-fn compact_go_test_chunk(
-    chunk: &str,
+fn compact_go_test_chunk<'a>(
+    chunk: &'a str,
     first_line: usize,
     policy: &Policy,
+    has_policy: bool,
+    passed: &mut HashSet<&'a str>,
+    non_passed: &mut HashSet<&'a str>,
     out: &mut String,
 ) -> usize {
-    let mut passed = HashSet::new();
-    let mut non_passed = HashSet::new();
+    passed.clear();
+    non_passed.clear();
 
     for raw in chunk.split_inclusive('\n') {
+        if !matches!(raw.as_bytes().first(), Some(b'-' | b' ')) {
+            continue;
+        }
         if let Some((outcome, name)) = parse_go_test_result(strip(raw)) {
             match outcome {
                 GoTestOutcome::Pass => {
@@ -2874,7 +2956,7 @@ fn compact_go_test_chunk(
             }
         }
     }
-    for name in &non_passed {
+    for name in non_passed.iter() {
         passed.remove(name);
     }
     if passed.is_empty() {
@@ -2883,49 +2965,78 @@ fn compact_go_test_chunk(
     }
 
     let mut removed = 0usize;
-    let mut current_test: Option<&str> = None;
+    let mut current_test_passed = false;
+    let mut keep_start = 0usize;
+    let mut pos = 0usize;
+
     for (offset, raw) in chunk.split_inclusive('\n').enumerate() {
-        let line_no = first_line + offset;
+        let line_start = pos;
+        pos += raw.len();
         let line = strip(raw);
-        if policy.protects(line_no, raw) {
-            if let Some((name, active)) = parse_go_test_event(line) {
-                current_test = active.then_some(name);
-            } else if parse_go_test_result(line).is_some()
-                || is_go_test_package_summary(line)
+        let first = line.as_bytes().first().copied();
+        if has_policy && policy.protects(first_line + offset, raw) {
+            if first == Some(b'=')
+                && let Some((name, active)) = parse_go_test_event(line)
+            {
+                current_test_passed = active && passed.contains(name);
+            } else if (matches!(first, Some(b'-' | b' ')) && parse_go_test_result(line).is_some())
+                || (matches!(first, Some(b'o' | b'F' | b'?')) && is_go_test_package_summary(line))
                 || line == "PASS"
                 || line == "FAIL"
                 || line.starts_with("panic:")
             {
-                current_test = None;
+                current_test_passed = false;
             }
-            out.push_str(raw);
             continue;
         }
-        if let Some((name, active)) = parse_go_test_event(line) {
-            current_test = active.then_some(name);
-            if passed.contains(name) {
-                removed += 1;
-                continue;
+        let omit = match first {
+            Some(b'=') => {
+                if let Some((name, active)) = parse_go_test_event(line) {
+                    let is_passed = passed.contains(name);
+                    current_test_passed = active && is_passed;
+                    is_passed
+                } else {
+                    false
+                }
             }
-        } else if let Some((outcome, name)) = parse_go_test_result(line) {
-            current_test = None;
-            if outcome == GoTestOutcome::Pass && passed.contains(name) {
-                removed += 1;
-                continue;
+            Some(b'-') => {
+                if let Some((outcome, name)) = parse_go_test_result(line) {
+                    current_test_passed = false;
+                    outcome == GoTestOutcome::Pass && passed.contains(name)
+                } else {
+                    false
+                }
             }
-        } else if is_go_test_package_summary(line)
-            || line == "PASS"
-            || line == "FAIL"
-            || line.starts_with("panic:")
-        {
-            current_test = None;
-        } else if current_test.is_some_and(|name| passed.contains(name))
-            && is_go_test_log_line(line)
-        {
+            Some(b' ') => {
+                if let Some((outcome, name)) = parse_go_test_result(line) {
+                    current_test_passed = false;
+                    outcome == GoTestOutcome::Pass && passed.contains(name)
+                } else {
+                    current_test_passed && is_go_test_log_line(line)
+                }
+            }
+            Some(b'o' | b'F' | b'?' | b'P' | b'p') => {
+                if is_go_test_package_summary(line)
+                    || line == "PASS"
+                    || line == "FAIL"
+                    || line.starts_with("panic:")
+                {
+                    current_test_passed = false;
+                }
+                false
+            }
+            _ => false,
+        };
+        if omit {
+            if keep_start < line_start {
+                out.push_str(&chunk[keep_start..line_start]);
+            }
+            keep_start = pos;
             removed += 1;
-            continue;
         }
-        out.push_str(raw);
+    }
+    if keep_start < chunk.len() {
+        out.push_str(&chunk[keep_start..]);
     }
     removed
 }
@@ -2939,29 +3050,6 @@ fn is_node_test_summary(line: &str) -> bool {
     false
 }
 
-fn parse_node_test_suite_header(line: &str) -> Option<(usize, &str)> {
-    let trimmed = line.trim_start_matches(' ');
-    let indent = line.len() - trimmed.len();
-    let name = trimmed.strip_prefix("▶ ")?;
-    (!name.is_empty()).then_some((indent, name))
-}
-
-fn parse_node_test_pass(line: &str) -> Option<(usize, &str)> {
-    let trimmed = line.trim_start_matches(' ');
-    let indent = line.len() - trimmed.len();
-    let rest = trimmed.strip_prefix("✔ ")?;
-    let before_ms = rest.strip_suffix("ms)")?;
-    let (name, dur) = before_ms.rsplit_once(" (")?;
-    if name.is_empty()
-        || dur.is_empty()
-        || !dur.bytes().any(|b| b.is_ascii_digit())
-        || !dur.bytes().all(|b| b.is_ascii_digit() || b == b'.')
-    {
-        return None;
-    }
-    Some((indent, name))
-}
-
 /// Omits passing test lines (`✔ <name> (<ms>ms)`) and fully passing suite headers
 /// (`▶ <suite>` paired with `✔ <suite> (<ms>ms)`) from Node.js `node --test` spec output.
 ///
@@ -2969,57 +3057,95 @@ fn parse_node_test_pass(line: &str) -> Option<(usize, &str)> {
 /// tests, `ℹ` summary lines, the `✖ failing tests:` section with assertion diffs and
 /// stack traces, protected lines and unrecognized output stay byte-exact.
 fn node_test_view(input: &str, policy: &Policy) -> (String, usize) {
+    // Summary lines (`ℹ tests ...`) appear at the tail of `node --test` output;
+    // scanning backwards finds them in a few lines instead of scanning megabytes.
     if !input
-        .split_inclusive('\n')
-        .any(|raw| is_node_test_summary(strip(raw)))
+        .rsplit('\n')
+        .any(|raw| raw.as_bytes().first() == Some(&0xe2) && is_node_test_summary(strip(raw)))
     {
         return (input.to_owned(), 0);
     }
 
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
     let mut out = String::with_capacity(input.len());
     let mut removed = 0usize;
     let mut pending_headers: Vec<(usize, &str, &str)> = Vec::new();
-    let mut in_failures = false;
+    let mut keep_start = 0usize;
+    let mut pos = 0usize;
 
     for (line_no, raw) in (1usize..).zip(input.split_inclusive('\n')) {
-        if in_failures {
-            out.push_str(raw);
+        let line_start = pos;
+        pos += raw.len();
+        let line = strip(raw);
+        if has_policy && policy.protects(line_no, raw) {
+            if !pending_headers.is_empty() {
+                if keep_start < line_start {
+                    out.push_str(&input[keep_start..line_start]);
+                }
+                for (_, _, header) in pending_headers.drain(..) {
+                    out.push_str(header);
+                }
+                keep_start = line_start;
+            }
+            if line == "✖ failing tests:" {
+                out.push_str(&input[keep_start..]);
+                return (out, removed);
+            }
             continue;
         }
-        let line = strip(raw);
-        if policy.protects(line_no, raw) {
+        let trimmed = line.trim_start_matches(' ');
+        if trimmed.as_bytes().first() == Some(&0xe2) {
+            let indent = line.len() - trimmed.len();
+            if let Some(name) = trimmed.strip_prefix("▶ ")
+                && !name.is_empty()
+            {
+                if keep_start < line_start {
+                    out.push_str(&input[keep_start..line_start]);
+                }
+                keep_start = pos;
+                pending_headers.push((indent, name, raw));
+                continue;
+            }
+            if let Some(rest) = trimmed.strip_prefix("✔ ")
+                && let Some(before_ms) = rest.strip_suffix("ms)")
+                && let Some((name, dur)) = before_ms.rsplit_once(" (")
+                && !name.is_empty()
+                && !dur.is_empty()
+                && dur.bytes().any(|b| b.is_ascii_digit())
+                && dur.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            {
+                if keep_start < line_start {
+                    out.push_str(&input[keep_start..line_start]);
+                }
+                keep_start = pos;
+                if pending_headers
+                    .last()
+                    .is_some_and(|&(h_indent, h_name, _)| h_indent == indent && h_name == name)
+                {
+                    pending_headers.pop();
+                    removed += 2;
+                } else {
+                    removed += 1;
+                }
+                continue;
+            }
+        }
+        if !pending_headers.is_empty() {
+            if keep_start < line_start {
+                out.push_str(&input[keep_start..line_start]);
+            }
             for (_, _, header) in pending_headers.drain(..) {
                 out.push_str(header);
             }
-            out.push_str(raw);
-            if line == "✖ failing tests:" {
-                in_failures = true;
-            }
-            continue;
+            keep_start = line_start;
         }
-        if let Some((indent, name)) = parse_node_test_suite_header(line) {
-            pending_headers.push((indent, name, raw));
-            continue;
-        }
-        if let Some((indent, name)) = parse_node_test_pass(line) {
-            if pending_headers
-                .last()
-                .is_some_and(|&(h_indent, h_name, _)| h_indent == indent && h_name == name)
-            {
-                pending_headers.pop();
-                removed += 2;
-            } else {
-                removed += 1;
-            }
-            continue;
-        }
-        for (_, _, header) in pending_headers.drain(..) {
-            out.push_str(header);
-        }
-        out.push_str(raw);
         if line == "✖ failing tests:" {
-            in_failures = true;
+            out.push_str(&input[keep_start..]);
+            return (out, removed);
         }
+    }
+    if keep_start < input.len() {
+        out.push_str(&input[keep_start..]);
     }
     for (_, _, header) in pending_headers.drain(..) {
         out.push_str(header);
@@ -3080,43 +3206,78 @@ fn is_unittest_docstring_ok(line: &str) -> bool {
 /// errors, skips, expected failures, tracebacks, and the `Ran N tests` summary
 /// byte-exact. Non-verbose or unrecognized output passes through unchanged.
 fn unittest_view(input: &str, policy: &Policy) -> (String, usize) {
-    if !input.split_inclusive('\n').any(is_unittest_ran_line) {
+    // `Ran N tests in X.XXXs` appears at the end of unittest output; scanning backwards
+    // finds it in a few lines instead of scanning megabytes.
+    if !input
+        .rsplit('\n')
+        .any(|raw| raw.as_bytes().first() == Some(&b'R') && is_unittest_ran_line(raw))
+    {
         return (input.to_owned(), 0);
     }
 
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
     let mut out = String::with_capacity(input.len());
     let mut omitted = 0usize;
-    let mut in_details = false;
-    let mut iter = input.split_inclusive('\n').enumerate().peekable();
+    let mut keep_start = 0usize;
+    let mut pos = 0usize;
+    let mut lines = input.split_inclusive('\n');
+    let mut current = lines.next();
+    let mut line_no = 1usize;
 
-    while let Some((idx, line)) = iter.next() {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if !in_details && (trimmed == UNITTEST_EQ_BAR || trimmed == UNITTEST_DASH_BAR) {
-            in_details = true;
-        }
-        if !in_details {
-            let line_no = idx + 1;
-            if is_unittest_pass_line(line) && !policy.protects(line_no, line) {
-                omitted += 1;
-                continue;
+    while let Some(line) = current {
+        let line_start = pos;
+        pos += line.len();
+        let next = lines.next();
+        let trimmed = strip(line);
+
+        if trimmed.len() == UNITTEST_EQ_BAR.len()
+            && (trimmed == UNITTEST_EQ_BAR || trimmed == UNITTEST_DASH_BAR)
+        {
+            if omitted == 0 {
+                return (input.to_owned(), 0);
             }
-            if is_unittest_docstring_header(line)
-                && !policy.protects(line_no, line)
-                && let Some(&(next_idx, next_line)) = iter.peek()
-                && is_unittest_docstring_ok(next_line)
-                && !policy.protects(next_idx + 1, next_line)
-            {
-                iter.next();
-                omitted += 2;
-                continue;
-            }
+            out.push_str(&input[keep_start..]);
+            return (out, omitted);
         }
-        out.push_str(line);
+
+        if is_unittest_pass_line(trimmed) && !(has_policy && policy.protects(line_no, line)) {
+            if keep_start < line_start {
+                out.push_str(&input[keep_start..line_start]);
+            }
+            keep_start = pos;
+            omitted += 1;
+            current = next;
+            line_no += 1;
+            continue;
+        }
+
+        if is_unittest_docstring_header(trimmed)
+            && !(has_policy && policy.protects(line_no, line))
+            && let Some(next_line) = next
+            && is_unittest_docstring_ok(strip(next_line))
+            && !(has_policy && policy.protects(line_no + 1, next_line))
+        {
+            if keep_start < line_start {
+                out.push_str(&input[keep_start..line_start]);
+            }
+            pos += next_line.len();
+            keep_start = pos;
+            omitted += 2;
+            current = lines.next();
+            line_no += 2;
+            continue;
+        }
+
+        current = next;
+        line_no += 1;
     }
 
     if omitted == 0 {
         (input.to_owned(), 0)
     } else {
+        if keep_start < input.len() {
+            out.push_str(&input[keep_start..]);
+        }
         (out, omitted)
     }
 }
