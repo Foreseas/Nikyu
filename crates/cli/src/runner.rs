@@ -717,6 +717,9 @@ fn detect_command(args: &[OsString]) -> Format {
         {
             Format::Cargo
         }
+        "cargo" if cargo_subcommand(&rest) == Some("tree") && cargo_tree_is_default_view(&rest) => {
+            Format::CargoTree
+        }
         _ => Format::Raw,
     }
 }
@@ -775,6 +778,27 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--message-format", |format| {
         !format.is_empty() && format.split(',').all(|token| !token.starts_with("json"))
     }) && every_option_value(rest, "--format", |format| format == "pretty")
+}
+
+/// Whether `cargo tree` uses its default indented tree view rather than a
+/// specialized query (`-i`/`--invert`, `-d`/`--duplicates`, `--depth`,
+/// `-f`/`--format`, or a non-`indent` `--prefix`).
+fn cargo_tree_is_default_view(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    for arg in rest {
+        let a = arg.as_ref();
+        if matches!(
+            a,
+            "-i" | "--invert" | "-d" | "--duplicates" | "--depth" | "-f" | "--format"
+        ) || a.starts_with("--invert=")
+            || a.starts_with("--depth=")
+            || a.starts_with("--format=")
+            || a.starts_with("-i")
+            || a.starts_with("-f")
+        {
+            return false;
+        }
+    }
+    every_option_value(rest, "--prefix", |prefix| prefix == "indent")
 }
 
 /// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
@@ -2829,6 +2853,34 @@ mod tests {
                 Format::Unittest,
             ),
             (&["python3", "test_app.py"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_cargo_tree_and_guards_specialized_flags() {
+        for (command, expected) in [
+            (&["cargo", "tree"][..], Format::CargoTree),
+            (
+                &["cargo", "tree", "--locked", "--charset", "ascii"],
+                Format::CargoTree,
+            ),
+            (
+                &["cargo", "+stable", "tree", "--workspace"],
+                Format::CargoTree,
+            ),
+            (&["cargo", "tree", "--prefix", "indent"], Format::CargoTree),
+            (&["cargo", "tree", "-i", "serde"], Format::Raw),
+            (&["cargo", "tree", "--invert", "serde"], Format::Raw),
+            (&["cargo", "tree", "-d"], Format::Raw),
+            (&["cargo", "tree", "--duplicates"], Format::Raw),
+            (&["cargo", "tree", "--depth", "1"], Format::Raw),
+            (&["cargo", "tree", "--depth=2"], Format::Raw),
+            (&["cargo", "tree", "--prefix", "none"], Format::Raw),
+            (&["cargo", "tree", "--prefix=depth"], Format::Raw),
+            (&["cargo", "tree", "-f", "{p}"], Format::Raw),
+            (&["cargo", "tree", "--format={p}"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

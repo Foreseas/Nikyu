@@ -1,0 +1,17 @@
+nikyu v0.1.1 (/work/project/crates/cli)
+├── anyhow v1.0.104
+├── clap v4.6.7
+├── clap_complete v4.6.12
+├── ctrlc v3.5.2
+├── directories v6.0.0
+├── nikyu-core v0.1.1 (/work/project/crates/core)
+├── nikyu-store v0.1.1 (/work/project/crates/store)
+├── process-wrap v10.0.1
+├── serde v1.0.229
+└── serde_json v1.0.151
+[dev-dependencies]
+└── tempfile v3.27.0
+
+nikyu-core v0.1.1 (/work/project/crates/core) (*)
+
+nikyu-store v0.1.1 (/work/project/crates/store) (*)

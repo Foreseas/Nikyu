@@ -200,6 +200,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GoTest => return Some(go_test_view(input, policy)),
         Format::NodeTest => return Some(node_test_view(input, policy)),
         Format::Unittest => return Some(unittest_view(input, policy)),
+        Format::CargoTree => return Some(cargo_tree_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -1892,6 +1893,71 @@ fn unittest_view(input: &str, policy: &Policy) -> (String, usize) {
             }
         }
         out.push_str(line);
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn is_cargo_tree_connector(s: &str) -> bool {
+    s.starts_with("├── ") || s.starts_with("└── ") || s.starts_with("|-- ") || s.starts_with("`-- ")
+}
+
+/// True for a depth-1 `cargo tree` line (a direct dependency at column 0).
+fn is_cargo_tree_depth1(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    is_cargo_tree_connector(trimmed)
+}
+
+/// True for a depth >= 2 `cargo tree` line (transitive dependency or nested
+/// `[build-dependencies]` / `[dev-dependencies]` section header).
+fn is_cargo_tree_deep(line: &str) -> bool {
+    let mut rest = line.trim_end_matches(['\r', '\n']);
+    let mut indents = 0usize;
+    while let Some(next) = rest
+        .strip_prefix("│   ")
+        .or_else(|| rest.strip_prefix("|   "))
+        .or_else(|| rest.strip_prefix("    "))
+    {
+        rest = next;
+        indents += 1;
+    }
+    indents >= 1
+        && (is_cargo_tree_connector(rest)
+            || rest == "[build-dependencies]"
+            || rest == "[dev-dependencies]")
+}
+
+/// `cargo tree`: keep workspace/root crate headers, direct (depth-1) dependencies,
+/// depth-1 `[build-dependencies]` / `[dev-dependencies]` headers, and any errors
+/// or warnings; omit transitive dependency lines at depth >= 2 (both UTF-8 box
+/// drawing and `--charset ascii`). Shallow trees (`--depth 1`) and non-tree
+/// output pass through unchanged.
+fn cargo_tree_view(input: &str, policy: &Policy) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut in_tree = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if is_cargo_tree_depth1(line) {
+            in_tree = true;
+            out.push_str(line);
+        } else if in_tree && is_cargo_tree_deep(line) {
+            if policy.protects(idx + 1, line) {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            if trimmed != "[build-dependencies]" && trimmed != "[dev-dependencies]" {
+                in_tree = false;
+            }
+            out.push_str(line);
+        }
     }
 
     if omitted == 0 {

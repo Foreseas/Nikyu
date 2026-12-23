@@ -1,0 +1,126 @@
+nikyu v0.1.1 (/work/project/crates/cli)
+├── anyhow v1.0.104
+├── clap v4.6.7
+│   ├── clap_builder v4.6.7
+│   │   ├── anstream v1.0.0
+│   │   │   ├── anstyle v1.0.14
+│   │   │   ├── anstyle-parse v1.0.0
+│   │   │   │   └── utf8parse v0.2.2
+│   │   │   ├── anstyle-query v1.1.5
+│   │   │   ├── colorchoice v1.0.5
+│   │   │   ├── is_terminal_polyfill v1.70.2
+│   │   │   └── utf8parse v0.2.2
+│   │   ├── anstyle v1.0.14
+│   │   ├── clap_lex v1.1.1
+│   │   └── strsim v0.11.1
+│   └── clap_derive v4.6.7 (proc-macro)
+│       ├── heck v0.5.0
+│       ├── proc-macro2 v1.0.107
+│       │   └── unicode-ident v1.0.26
+│       ├── quote v1.0.47
+│       │   └── proc-macro2 v1.0.107 (*)
+│       └── syn v3.0.6
+│           ├── proc-macro2 v1.0.107 (*)
+│           ├── quote v1.0.47 (*)
+│           └── unicode-ident v1.0.26
+├── clap_complete v4.6.12
+│   └── clap v4.6.7 (*)
+├── ctrlc v3.5.2
+│   └── nix v0.31.3
+│       ├── bitflags v2.13.2
+│       ├── cfg-if v1.0.5
+│       └── libc v0.2.189
+│       [build-dependencies]
+│       └── cfg_aliases v0.2.2
+├── directories v6.0.0
+│   └── dirs-sys v0.5.0
+│       ├── libc v0.2.189
+│       └── option-ext v0.2.0
+├── nikyu-core v0.1.1 (/work/project/crates/core)
+│   ├── regex v1.13.1
+│   │   ├── aho-corasick v1.1.5
+│   │   │   └── memchr v2.8.3
+│   │   ├── memchr v2.8.3
+│   │   ├── regex-automata v0.4.18
+│   │   │   ├── aho-corasick v1.1.5 (*)
+│   │   │   ├── memchr v2.8.3
+│   │   │   └── regex-syntax v0.8.11
+│   │   └── regex-syntax v0.8.11
+│   ├── serde v1.0.229
+│   │   ├── serde_core v1.0.229
+│   │   └── serde_derive v1.0.229 (proc-macro)
+│   │       ├── proc-macro2 v1.0.107 (*)
+│   │       ├── quote v1.0.47 (*)
+│   │       └── syn v3.0.6 (*)
+│   ├── serde_json v1.0.151
+│   │   ├── itoa v1.0.18
+│   │   ├── memchr v2.8.3
+│   │   ├── serde_core v1.0.229
+│   │   └── zmij v1.0.23
+│   └── tiktoken-rs v0.12.1
+│       ├── anyhow v1.0.104
+│       ├── base64 v0.22.1
+│       ├── bstr v1.13.1
+│       │   ├── memchr v2.8.3
+│       │   └── regex-automata v0.4.18 (*)
+│       ├── fancy-regex v0.19.2
+│       │   ├── bit-set v0.8.0
+│       │   │   └── bit-vec v0.8.0
+│       │   ├── regex-automata v0.4.18 (*)
+│       │   └── regex-syntax v0.8.11
+│       ├── regex v1.13.1 (*)
+│       └── rustc-hash v2.1.3
+├── nikyu-store v0.1.1 (/work/project/crates/store)
+│   ├── anyhow v1.0.104
+│   ├── fs2 v0.4.3
+│   │   └── libc v0.2.189
+│   ├── nikyu-core v0.1.1 (/work/project/crates/core) (*)
+│   ├── serde v1.0.229 (*)
+│   ├── serde_json v1.0.151 (*)
+│   ├── sha2 v0.10.9
+│   │   ├── cfg-if v1.0.5
+│   │   ├── cpufeatures v0.2.17
+│   │   └── digest v0.10.7
+│   │       ├── block-buffer v0.10.4
+│   │       │   └── generic-array v0.14.7
+│   │       │       └── typenum v1.20.1
+│   │       │       [build-dependencies]
+│   │       │       └── version_check v0.9.5
+│   │       └── crypto-common v0.1.7
+│   │           ├── generic-array v0.14.7 (*)
+│   │           └── typenum v1.20.1
+│   ├── tempfile v3.27.0
+│   │   ├── fastrand v2.5.0
+│   │   ├── getrandom v0.4.3
+│   │   │   ├── cfg-if v1.0.5
+│   │   │   └── libc v0.2.189
+│   │   ├── once_cell v1.21.4
+│   │   └── rustix v1.1.5
+│   │       ├── bitflags v2.13.2
+│   │       └── linux-raw-sys v0.12.1
+│   └── uuid v1.26.1
+│       └── getrandom v0.4.3 (*)
+├── process-wrap v10.0.1
+│   ├── indexmap v2.14.2
+│   │   ├── equivalent v1.0.2
+│   │   └── hashbrown v0.17.1
+│   ├── nix v0.31.3 (*)
+│   └── tracing v0.1.44
+│       ├── pin-project-lite v0.2.17
+│       ├── tracing-attributes v0.1.31 (proc-macro)
+│       │   ├── proc-macro2 v1.0.107 (*)
+│       │   ├── quote v1.0.47 (*)
+│       │   └── syn v2.0.119
+│       │       ├── proc-macro2 v1.0.107 (*)
+│       │       ├── quote v1.0.47 (*)
+│       │       └── unicode-ident v1.0.26
+│       └── tracing-core v0.1.36
+│           └── once_cell v1.21.4
+├── serde v1.0.229 (*)
+└── serde_json v1.0.151 (*)
+[dev-dependencies]
+└── tempfile v3.27.0 (*)
+
+nikyu-core v0.1.1 (/work/project/crates/core) (*)
+
+nikyu-store v0.1.1 (/work/project/crates/store) (*)

@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- New `cargo-tree` format and `run` auto-detection for `cargo tree` (supporting UTF-8 and `--charset ascii` while keeping `-i`/`--invert`, `-d`/`--duplicates`, `--depth`, `-f`/`--format`, and non-`indent` `--prefix` raw): preserves root crates, direct (depth-1) dependencies, and errors/warnings while omitting depth >= 2 transitive subtrees.
+
 - `nikyu read --grep` supports `-v`/`--invert-match` (and MCP `nikyu_read` / `nikyu_file` support `invert_match`) via `GrepOptions::invert_match` in `nikyu-core`.
 - `nikyu info HANDLE [--json]` (backed by `Store::info`) inspects metadata for a single stored handle (status, line count, SHA-256, bytes, tokens, timestamps) without loading the payload body into context, and `nikyu doctor --json` emits machine-readable diagnostics.
 
