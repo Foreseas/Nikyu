@@ -1465,6 +1465,14 @@ impl Store {
             });
         }
 
+        if !summaries.iter().any(|s| s.current) {
+            for summary in &mut summaries {
+                if summary.session_id.eq_ignore_ascii_case(current_session) {
+                    summary.current = true;
+                }
+            }
+        }
+
         summaries.sort_by(|a, b| {
             b.last_updated_unix
                 .cmp(&a.last_updated_unix)
@@ -1700,8 +1708,10 @@ impl Store {
 
     /// Delete an inactive local session directory and its stored records/files.
     ///
-    /// Refuses invalid session IDs, the currently active session, symlinks,
-    /// subdirectories, and unknown non-store files inside the session directory.
+    /// Refuses invalid session IDs, the currently active session (matched
+    /// ASCII case-insensitively on all platforms to protect case-insensitive
+    /// filesystems), symlinks, subdirectories, and unknown non-store files
+    /// inside the session directory.
     pub fn delete_session(&self, session_id: &str) -> Result<DeleteSessionReport> {
         ensure!(
             valid_session_name(session_id),
@@ -1710,7 +1720,7 @@ impl Store {
 
         let current_session = file_name(&self.dir);
         ensure!(
-            session_id != current_session,
+            !session_id.eq_ignore_ascii_case(current_session),
             "refusing to delete the active session: {session_id}"
         );
 
@@ -2113,7 +2123,7 @@ impl Store {
                 prune_interval: self.prune_interval,
             };
 
-            let is_current = session_id == current_session;
+            let is_current = session_id.eq_ignore_ascii_case(current_session);
 
             if dry_run {
                 let session_report = sibling.prune_report_locked(true)?;
@@ -4389,6 +4399,67 @@ INFO line 15
         assert!(report.freed_bytes > text1.len() as u64);
         assert!(!stale_dir.exists());
         assert_eq!(active.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_session_rejects_case_insensitive_active_session_and_preserves_distinct_listings() {
+        let root = tempfile::tempdir().unwrap();
+        let active = Store::open(root.path(), "default").unwrap();
+        let _sibling_case = Store::open(root.path(), "Default").unwrap();
+        let other = Store::open(root.path(), "other_sess").unwrap();
+
+        let id = handle();
+        let text = "INFO active case guard test\n".repeat(30);
+        let res = nikyu_core::compact(
+            &text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &id,
+            &nikyu_core::Policy::default(),
+        );
+        active.record(&id, &text, &res).unwrap();
+
+        // Active-session deletion check is ASCII case-insensitive on all platforms.
+        for candidate in ["default", "Default", "DEFAULT", "dEfAuLt"] {
+            let err = active.delete_session(candidate).unwrap_err();
+            assert!(
+                err.to_string().contains("active session"),
+                "expected active session refusal for {candidate:?}, got: {err}"
+            );
+        }
+        assert!(root.path().join("sessions").join("default").exists());
+
+        // On case-sensitive filesystems, distinct-case sessions stay listed separately
+        // and only the exact active session is marked current.
+        let sessions = active.list_sessions().unwrap();
+        let current_ids: Vec<&str> = sessions
+            .iter()
+            .filter(|s| s.current)
+            .map(|s| s.session_id.as_str())
+            .collect();
+        assert_eq!(current_ids, vec!["default"]);
+        if root.path().join("sessions").join("Default").exists()
+            && sessions.iter().any(|s| s.session_id == "Default")
+        {
+            assert!(
+                sessions
+                    .iter()
+                    .any(|s| s.session_id == "default" && s.current)
+            );
+            assert!(
+                sessions
+                    .iter()
+                    .any(|s| s.session_id == "Default" && !s.current)
+            );
+        }
+
+        // prune_all_sessions never removes an empty directory whose name matches the
+        // active session ASCII case-insensitively, while still removing unrelated empty ones.
+        drop(other);
+        let prune = active.prune_all_sessions().unwrap();
+        assert_eq!(prune.sessions_removed, 1);
+        assert!(!root.path().join("sessions").join("other_sess").exists());
+        assert!(root.path().join("sessions").join("default").exists());
     }
 
     #[test]

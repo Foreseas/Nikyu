@@ -3061,17 +3061,22 @@ fn cli_sessions_rm_and_mcp_delete_session() {
     let before_arr: Vec<serde_json::Value> = serde_json::from_slice(&list_before.stdout).unwrap();
     assert_eq!(before_arr.len(), 3);
 
-    // CLI refuses deleting the active session.
-    let rm_active = nikyu(root.path())
-        .args(["--session", "current_s", "sessions", "rm", "current_s"])
-        .output()
-        .unwrap();
-    assert!(!rm_active.status.success());
-    assert!(
-        String::from_utf8_lossy(&rm_active.stderr).contains("active session"),
-        "stderr: {}",
-        String::from_utf8_lossy(&rm_active.stderr)
-    );
+    // CLI refuses deleting the active session (including ASCII case variants).
+    for candidate in ["current_s", "Current_S", "CURRENT_S"] {
+        let rm_active = nikyu(root.path())
+            .args(["--session", "current_s", "sessions", "rm", candidate])
+            .output()
+            .unwrap();
+        assert!(
+            !rm_active.status.success(),
+            "expected failure for {candidate}"
+        );
+        assert!(
+            String::from_utf8_lossy(&rm_active.stderr).contains("active session"),
+            "stderr for {candidate}: {}",
+            String::from_utf8_lossy(&rm_active.stderr)
+        );
+    }
 
     // CLI refuses traversal and unknown sessions.
     for bad in ["../escape", "missing_sess"] {
@@ -3143,11 +3148,22 @@ fn cli_sessions_rm_and_mcp_delete_session() {
     );
     assert_eq!(unknown_field["result"]["isError"], true);
 
-    // Active session -> isError: true.
+    // Active session (exact and ASCII case variant) -> isError: true.
     let active_call = exchange(
         json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"current_s"}}}),
     );
     assert_eq!(active_call["result"]["isError"], true);
+
+    let active_case_call = exchange(
+        json!({"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"Current_S"}}}),
+    );
+    assert_eq!(active_case_call["result"]["isError"], true);
+    assert!(
+        active_case_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("active session")
+    );
 
     // Traversal / unknown session -> isError: true.
     let traversal_call = exchange(

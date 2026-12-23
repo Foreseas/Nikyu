@@ -3570,7 +3570,9 @@ line7
             json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_export","arguments":{"handle":h_beta,"path":"out.txt"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_delete","arguments":{"handle":h_beta}}}),
             json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"alpha"}}}),
-            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"../beta"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"Alpha"}}}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"ALPHA"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"../beta"}}}),
         ] {
             let resp = dispatch(&ctx, dir.path(), req, &mut init).unwrap();
             assert_eq!(
