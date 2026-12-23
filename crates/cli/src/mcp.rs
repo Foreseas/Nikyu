@@ -339,20 +339,30 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 
 fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) -> Option<Value> {
     let id = message.get("id").cloned();
-    if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+    let valid_id = id
+        .as_ref()
+        .is_none_or(|id| id.is_string() || id.is_number());
+    if !message.is_object()
+        || message.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
         || !message.get("method").is_some_and(Value::is_string)
-        || id
-            .as_ref()
-            .is_some_and(|id| !id.is_string() && !id.is_number())
+        || !valid_id
     {
-        return Some(error(
-            id.unwrap_or(Value::Null),
-            -32600,
-            "invalid JSON-RPC request",
-        ));
+        let response_id = if valid_id {
+            id.unwrap_or(Value::Null)
+        } else {
+            Value::Null
+        };
+        return Some(error(response_id, -32600, "invalid JSON-RPC request"));
     }
     let method = message["method"].as_str().unwrap_or_default();
     let id = id?; // Notifications do not receive responses.
+    if let Some(params) = message.get("params")
+        && !params.is_object()
+        && !params.is_array()
+        && !params.is_null()
+    {
+        return Some(error(id, -32602, "params must be a structured value"));
+    }
     let result = match method {
         "initialize" => {
             if *initialized {
@@ -387,8 +397,10 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
                 return Some(error(id, -32602, "unknown tool"));
             }
             let args = match message.pointer("/params/arguments") {
-                Some(v) if !v.is_null() => v.clone(),
-                _ => json!({}),
+                Some(v) if v.is_object() => v.clone(),
+                Some(v) if v.is_null() => json!({}),
+                None => json!({}),
+                Some(_) => return Some(error(id, -32602, "arguments must be an object")),
             };
             match call(ctx, root, name, args) {
                 Ok(text) => json!({"content":[{"type":"text","text":text}],"isError":false}),
@@ -407,6 +419,15 @@ pub fn serve(ctx: &Context, root: &Path) -> Result<()> {
     ensure!(root.is_dir(), "MCP root must be a directory");
     let mut input = io::stdin().lock();
     let mut output = io::stdout().lock();
+    serve_io(ctx, &root, &mut input, &mut output)
+}
+
+fn serve_io(
+    ctx: &Context,
+    root: &Path,
+    input: &mut impl BufRead,
+    output: &mut impl Write,
+) -> Result<()> {
     let mut initialized = false;
     loop {
         // Limit allocation before accepting an untrusted JSON-RPC message.
@@ -444,7 +465,7 @@ pub fn serve(ctx: &Context, root: &Path) -> Result<()> {
             continue;
         } else {
             match serde_json::from_slice(&line) {
-                Ok(message) => dispatch(ctx, &root, message, &mut initialized),
+                Ok(message) => dispatch(ctx, root, message, &mut initialized),
                 Err(_) => Some(error(Value::Null, -32700, "invalid JSON")),
             }
         };
@@ -1114,5 +1135,112 @@ line7
         )
         .unwrap();
         assert_eq!(r["result"]["isError"], true);
+    }
+
+    #[test]
+    fn jsonrpc_protocol_hardening_framing_errors_notifications_and_oom_guard() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let ctx = Context {
+            store: root_path.join("store"),
+            session: "proto".into(),
+            tokenizer: nikyu_core::Tokenizer::Estimate,
+            ttl: 86400,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+
+        let mut stream = Vec::new();
+        // 1. ping before initialize -> {}
+        stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\r\n");
+        // 2. blank line -> skipped
+        stream.extend_from_slice(b"   \n");
+        // 3. broken JSON -> -32700 with id null
+        stream.extend_from_slice(b"{not valid json\n");
+        // 4. invalid id type -> -32600 with id null (never echoes invalid id)
+        stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":{\"bad\":1},\"method\":\"ping\"}\n");
+        // 5. non-object JSON value -> -32600 with id null
+        stream.extend_from_slice(b"[1,2,3]\n");
+        // 6. initialize with missing protocolVersion -> -32602
+        stream.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}\n",
+        );
+        // 7. valid initialize -> succeeds
+        stream.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\"}}\n",
+        );
+        // 8. notifications (no id) -> ZERO responses emitted
+        stream
+            .extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n");
+        stream.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":99}}\n",
+        );
+        // 9. unknown method -> -32601
+        stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"resources/list\"}\n");
+        // 10. non-object params -> -32602
+        stream.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":\"bad\"}\n",
+        );
+        // 11. unknown tool -> -32602
+        stream.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"tools/call\",\"params\":{\"name\":\"no_such_tool\"}}\n",
+        );
+        // 12. non-object arguments -> -32602
+        stream.extend_from_slice(
+            b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"nikyu_list\",\"arguments\":[1,2]}}\n",
+        );
+        // 13. oversized message (> 1 MiB) -> drained without OOM, returns -32600, server stays alive
+        stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"ping\",\"pad\":\"");
+        stream.resize(stream.len() + MAX_MESSAGE + 1024, b'x');
+        stream.extend_from_slice(b"\"}\n");
+        // 14. final valid ping WITHOUT trailing newline -> still processed!
+        stream.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}");
+
+        let mut reader = io::Cursor::new(stream);
+        let mut out = Vec::new();
+        serve_io(&ctx, &root_path, &mut reader, &mut out).unwrap();
+
+        let text = String::from_utf8(out).unwrap();
+        let responses: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // 14 inputs - 1 blank - 2 notifications = 11 responses
+        assert_eq!(responses.len(), 12, "responses: {responses:?}");
+
+        assert_eq!(responses[0]["id"], 1);
+        assert_eq!(responses[0]["result"], json!({}));
+
+        assert_eq!(responses[1]["id"], Value::Null);
+        assert_eq!(responses[1]["error"]["code"], -32700);
+
+        assert_eq!(responses[2]["id"], Value::Null);
+        assert_eq!(responses[2]["error"]["code"], -32600);
+
+        assert_eq!(responses[3]["id"], Value::Null);
+        assert_eq!(responses[3]["error"]["code"], -32600);
+
+        assert_eq!(responses[4]["id"], 2);
+        assert_eq!(responses[4]["error"]["code"], -32602);
+
+        assert_eq!(responses[5]["id"], 3);
+        assert_eq!(responses[5]["result"]["protocolVersion"], "2025-11-25");
+
+        assert_eq!(responses[6]["id"], 4);
+        assert_eq!(responses[6]["error"]["code"], -32601);
+
+        assert_eq!(responses[7]["id"], 5);
+        assert_eq!(responses[7]["error"]["code"], -32602);
+
+        assert_eq!(responses[8]["id"], 6);
+        assert_eq!(responses[8]["error"]["code"], -32602);
+
+        assert_eq!(responses[9]["id"], 7);
+        assert_eq!(responses[9]["error"]["code"], -32602);
+
+        assert_eq!(responses[10]["id"], Value::Null);
+        assert_eq!(responses[10]["error"]["code"], -32600);
+        assert_eq!(responses[11]["id"], 9);
+        assert_eq!(responses[11]["result"], json!({}));
     }
 }
