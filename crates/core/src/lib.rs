@@ -61,6 +61,7 @@ pub enum Format {
     GitLsTree,
     GitShowRef,
     GitLsRemote,
+    GitForEachRef,
 }
 
 impl Format {
@@ -108,6 +109,7 @@ impl Format {
         Self::GitLsTree,
         Self::GitShowRef,
         Self::GitLsRemote,
+        Self::GitForEachRef,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -155,6 +157,7 @@ impl Format {
             Self::GitLsTree => "git-ls-tree",
             Self::GitShowRef => "git-show-ref",
             Self::GitLsRemote => "git-ls-remote",
+            Self::GitForEachRef => "git-for-each-ref",
         }
     }
 

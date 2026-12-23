@@ -1443,8 +1443,44 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("ls-tree") if !has_git_ls_tree_raw_flag(&mut args) => Format::GitLsTree,
         Some("show-ref") if !has_git_show_ref_raw_flag(&mut args) => Format::GitShowRef,
         Some("ls-remote") if !has_git_ls_remote_raw_flag(&mut args) => Format::GitLsRemote,
+        Some("for-each-ref") if !has_git_for_each_ref_raw_flag(&mut args) => Format::GitForEachRef,
         _ => Format::Raw,
     }
+}
+
+fn has_git_for_each_ref_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "--format"
+                | "--shell"
+                | "-s"
+                | "--perl"
+                | "-p"
+                | "--python"
+                | "--tcl"
+                | "--count"
+                | "-z"
+                | "-h"
+                | "--help"
+        ) || arg.starts_with("--format=")
+            || arg.starts_with("--count=")
+        {
+            return true;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short
+                .bytes()
+                .any(|b| matches!(b, b's' | b'p' | b'z' | b'h'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_git_ls_remote_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -4121,6 +4157,60 @@ mod tests {
             &["git", "show-ref", "-ds"][..],
             &["git", "show-ref", "-dh"][..],
             &["git", "show-ref", "-qs", "refs/heads/main"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn git_for_each_ref_detection_and_option_guards() {
+        for command in [
+            &["git", "for-each-ref"][..],
+            &["git", "for-each-ref", "refs/heads"][..],
+            &["git", "for-each-ref", "--sort=-committerdate", "refs/heads"][..],
+            &["git", "for-each-ref", "--merged", "main"][..],
+            &["git", "for-each-ref", "--", "--format=%(refname)"][..],
+            &["git", "for-each-ref", "--", "--shell"][..],
+            &["git", "for-each-ref", "--", "-h"][..],
+            &["git", "-C", "repo", "for-each-ref"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "for-each-ref",
+                "refs/heads",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitForEachRef,
+                "expected GitForEachRef for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "for-each-ref", "--format=%(refname)"][..],
+            &["git", "for-each-ref", "--format", "%(refname)"][..],
+            &["git", "for-each-ref", "--shell"][..],
+            &["git", "for-each-ref", "-s"][..],
+            &["git", "for-each-ref", "--perl"][..],
+            &["git", "for-each-ref", "-p"][..],
+            &["git", "for-each-ref", "--python"][..],
+            &["git", "for-each-ref", "--tcl"][..],
+            &["git", "for-each-ref", "--count=5"][..],
+            &["git", "for-each-ref", "--count", "5"][..],
+            &["git", "for-each-ref", "-z"][..],
+            &["git", "for-each-ref", "-h"][..],
+            &["git", "for-each-ref", "--help"][..],
+            &["git", "for-each-ref", "-sp"][..],
+            &["git", "for-each-ref", "-zh"][..],
+            &["git", "for-each-ref", "-sh"][..],
+            &["git", "for-each-ref", "-ph"][..],
         ] {
             assert_eq!(
                 detect(&args(command)),

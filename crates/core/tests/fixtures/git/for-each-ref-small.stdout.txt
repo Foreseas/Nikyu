@@ -1,0 +1,6 @@
+65eb18797636327d1ee0e53bd97202087022dfbb commit	refs/heads/dev
+65eb18797636327d1ee0e53bd97202087022dfbb commit	refs/heads/feature/auth
+65eb18797636327d1ee0e53bd97202087022dfbb commit	refs/heads/feature/cli
+65eb18797636327d1ee0e53bd97202087022dfbb commit	refs/heads/main
+14720ecca38401972243676a2f8696627c2324b5 tag	refs/tags/v0.1.0
+65eb18797636327d1ee0e53bd97202087022dfbb commit	refs/tags/v0.1.0-rc1

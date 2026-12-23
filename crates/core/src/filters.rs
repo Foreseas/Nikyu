@@ -941,6 +941,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitLsTree => return Some(git_ls_tree_view(input, policy)),
         Format::GitShowRef => return Some(git_show_ref_view(input, policy)),
         Format::GitLsRemote => return Some(git_ls_remote_view(input, policy)),
+        Format::GitForEachRef => return Some(git_for_each_ref_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -6077,7 +6078,7 @@ fn git_remote_view(input: &str, policy: &Policy) -> (String, usize) {
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
-enum GitShowRefLine {
+enum GitRefLine {
     Empty,
     Diagnostic,
     Important,
@@ -6086,7 +6087,7 @@ enum GitShowRefLine {
 }
 
 #[inline]
-fn is_important_git_show_ref(refname: &[u8]) -> bool {
+fn is_important_git_ref(refname: &[u8]) -> bool {
     matches!(
         refname,
         b"HEAD"
@@ -6098,39 +6099,29 @@ fn is_important_git_show_ref(refname: &[u8]) -> bool {
 }
 
 #[inline]
-fn classify_git_show_ref_line(line: &str) -> GitShowRefLine {
-    let body = strip_crlf_bytes(line.as_bytes());
-    if body.is_empty() {
-        return GitShowRefLine::Empty;
-    }
-    if has_ctrl_except_tab(body) || body.contains(&b'\t') {
-        return GitShowRefLine::Invalid;
-    }
-    if is_git_ls_files_diagnostic_bytes(body) {
-        return GitShowRefLine::Diagnostic;
-    }
-    let oid_len = body.iter().take_while(|b| b.is_ascii_hexdigit()).count();
-    if oid_len != 40 && oid_len != 64 {
-        return GitShowRefLine::Invalid;
-    }
-    if body.get(oid_len) != Some(&b' ') {
-        return GitShowRefLine::Invalid;
-    }
-    let refname = &body[oid_len + 1..];
+fn classify_git_ref_tail(refname: &[u8]) -> GitRefLine {
     if refname.is_empty() || refname.iter().any(|b| b.is_ascii_whitespace()) {
-        return GitShowRefLine::Invalid;
+        return GitRefLine::Invalid;
     }
     if refname != b"HEAD" && !refname.starts_with(b"refs/") {
-        return GitShowRefLine::Invalid;
+        return GitRefLine::Invalid;
     }
-    if is_important_git_show_ref(refname) {
-        GitShowRefLine::Important
+    if is_important_git_ref(refname) {
+        GitRefLine::Important
     } else {
-        GitShowRefLine::Entry
+        GitRefLine::Entry
     }
 }
 
-fn git_show_ref_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
+fn git_ref_view_two_pass<F>(
+    input: &str,
+    policy: &Policy,
+    has_policy: bool,
+    classify: F,
+) -> (String, usize)
+where
+    F: Fn(&str) -> GitRefLine,
+{
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -6140,10 +6131,10 @@ fn git_show_ref_view_two_pass(input: &str, policy: &Policy, has_policy: bool) ->
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         total_lines += 1;
-        match classify_git_show_ref_line(line) {
-            GitShowRefLine::Invalid => return (input.to_owned(), 0),
-            GitShowRefLine::Empty | GitShowRefLine::Diagnostic | GitShowRefLine::Important => {}
-            GitShowRefLine::Entry => {
+        match classify(line) {
+            GitRefLine::Invalid => return (input.to_owned(), 0),
+            GitRefLine::Empty | GitRefLine::Diagnostic | GitRefLine::Important => {}
+            GitRefLine::Entry => {
                 total_entries += 1;
                 if !has_policy || !policy.protects(idx + 1, line) {
                     total_omittable += 1;
@@ -6164,8 +6155,8 @@ fn git_show_ref_view_two_pass(input: &str, policy: &Policy, has_policy: bool) ->
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        match classify_git_show_ref_line(line) {
-            GitShowRefLine::Entry if !has_policy || !policy.protects(idx + 1, line) => {
+        match classify(line) {
+            GitRefLine::Entry if !has_policy || !policy.protects(idx + 1, line) => {
                 seen_omittable += 1;
                 if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
                     out.push_str(line);
@@ -6184,7 +6175,10 @@ fn git_show_ref_view_two_pass(input: &str, policy: &Policy, has_policy: bool) ->
     }
 }
 
-fn git_show_ref_view(input: &str, policy: &Policy) -> (String, usize) {
+fn git_ref_view<F>(input: &str, policy: &Policy, classify: F) -> (String, usize)
+where
+    F: Fn(&str) -> GitRefLine,
+{
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
@@ -6196,12 +6190,12 @@ fn git_show_ref_view(input: &str, policy: &Policy) -> (String, usize) {
     let mut flushed_after_tail = false;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        match classify_git_show_ref_line(line) {
-            GitShowRefLine::Invalid => return (input.to_owned(), 0),
-            GitShowRefLine::Entry => {
+        match classify(line) {
+            GitRefLine::Invalid => return (input.to_owned(), 0),
+            GitRefLine::Entry => {
                 if !has_policy || !policy.protects(idx + 1, line) {
                     if flushed_after_tail {
-                        return git_show_ref_view_two_pass(input, policy, has_policy);
+                        return git_ref_view_two_pass(input, policy, has_policy, classify);
                     }
                     if head_kept < HEAD_ROWS {
                         head_kept += 1;
@@ -6217,7 +6211,7 @@ fn git_show_ref_view(input: &str, policy: &Policy) -> (String, usize) {
                     out.push_str(line);
                 }
             }
-            GitShowRefLine::Empty | GitShowRefLine::Diagnostic | GitShowRefLine::Important => {
+            GitRefLine::Empty | GitRefLine::Diagnostic | GitRefLine::Important => {
                 if tail.len > 0 {
                     tail.flush_to(&mut out);
                     flushed_after_tail = true;
@@ -6234,13 +6228,30 @@ fn git_show_ref_view(input: &str, policy: &Policy) -> (String, usize) {
     (out, omitted)
 }
 
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum GitLsRemoteLine {
-    Empty,
-    Diagnostic,
-    Important,
-    Entry,
-    Invalid,
+#[inline]
+fn classify_git_show_ref_line(line: &str) -> GitRefLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitRefLine::Empty;
+    }
+    if has_ctrl_except_tab(body) || body.contains(&b'\t') {
+        return GitRefLine::Invalid;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitRefLine::Diagnostic;
+    }
+    let oid_len = body.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if oid_len != 40 && oid_len != 64 {
+        return GitRefLine::Invalid;
+    }
+    if body.get(oid_len) != Some(&b' ') {
+        return GitRefLine::Invalid;
+    }
+    classify_git_ref_tail(&body[oid_len + 1..])
+}
+
+fn git_show_ref_view(input: &str, policy: &Policy) -> (String, usize) {
+    git_ref_view(input, policy, classify_git_show_ref_line)
 }
 
 #[inline]
@@ -6249,141 +6260,63 @@ fn is_git_ls_remote_header(body: &[u8]) -> bool {
 }
 
 #[inline]
-fn classify_git_ls_remote_line(line: &str) -> GitLsRemoteLine {
+fn classify_git_ls_remote_line(line: &str) -> GitRefLine {
     let body = strip_crlf_bytes(line.as_bytes());
     if body.is_empty() {
-        return GitLsRemoteLine::Empty;
+        return GitRefLine::Empty;
     }
     if has_ctrl_except_tab(body) {
-        return GitLsRemoteLine::Invalid;
+        return GitRefLine::Invalid;
     }
     if is_git_ls_files_diagnostic_bytes(body) || is_git_ls_remote_header(body) {
-        return GitLsRemoteLine::Diagnostic;
+        return GitRefLine::Diagnostic;
     }
     let oid_len = body.iter().take_while(|b| b.is_ascii_hexdigit()).count();
     if oid_len != 40 && oid_len != 64 {
-        return GitLsRemoteLine::Invalid;
+        return GitRefLine::Invalid;
     }
     if body.get(oid_len) != Some(&b'\t') {
-        return GitLsRemoteLine::Invalid;
+        return GitRefLine::Invalid;
     }
-    let refname = &body[oid_len + 1..];
-    if refname.is_empty() || refname.iter().any(|b| b.is_ascii_whitespace()) {
-        return GitLsRemoteLine::Invalid;
-    }
-    if refname != b"HEAD" && !refname.starts_with(b"refs/") {
-        return GitLsRemoteLine::Invalid;
-    }
-    if is_important_git_show_ref(refname) {
-        GitLsRemoteLine::Important
-    } else {
-        GitLsRemoteLine::Entry
-    }
-}
-
-fn git_ls_remote_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
-    const HEAD_ROWS: usize = 8;
-    const TAIL_ROWS: usize = 4;
-
-    let mut total_lines = 0usize;
-    let mut total_entries = 0usize;
-    let mut total_omittable = 0usize;
-
-    for (idx, line) in input.split_inclusive('\n').enumerate() {
-        total_lines += 1;
-        match classify_git_ls_remote_line(line) {
-            GitLsRemoteLine::Invalid => return (input.to_owned(), 0),
-            GitLsRemoteLine::Empty | GitLsRemoteLine::Diagnostic | GitLsRemoteLine::Important => {}
-            GitLsRemoteLine::Entry => {
-                total_entries += 1;
-                if !has_policy || !policy.protects(idx + 1, line) {
-                    total_omittable += 1;
-                }
-            }
-        }
-    }
-
-    if total_entries == 0
-        || total_lines <= HEAD_ROWS + TAIL_ROWS
-        || total_omittable <= HEAD_ROWS + TAIL_ROWS
-    {
-        return (input.to_owned(), 0);
-    }
-
-    let mut out = String::with_capacity(input.len().min(4096));
-    let mut seen_omittable = 0usize;
-    let mut omitted = 0usize;
-
-    for (idx, line) in input.split_inclusive('\n').enumerate() {
-        match classify_git_ls_remote_line(line) {
-            GitLsRemoteLine::Entry if !has_policy || !policy.protects(idx + 1, line) => {
-                seen_omittable += 1;
-                if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
-                    out.push_str(line);
-                } else {
-                    omitted += 1;
-                }
-            }
-            _ => out.push_str(line),
-        }
-    }
-
-    if omitted == 0 {
-        (input.to_owned(), 0)
-    } else {
-        (out, omitted)
-    }
+    classify_git_ref_tail(&body[oid_len + 1..])
 }
 
 fn git_ls_remote_view(input: &str, policy: &Policy) -> (String, usize) {
-    const HEAD_ROWS: usize = 8;
-    const TAIL_ROWS: usize = 4;
+    git_ref_view(input, policy, classify_git_ls_remote_line)
+}
 
-    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
-    let mut out = String::with_capacity(input.len().min(4096));
-    let mut omitted = 0usize;
-    let mut head_kept = 0usize;
-    let mut tail = TailRing::<TAIL_ROWS>::new();
-    let mut flushed_after_tail = false;
-
-    for (idx, line) in input.split_inclusive('\n').enumerate() {
-        match classify_git_ls_remote_line(line) {
-            GitLsRemoteLine::Invalid => return (input.to_owned(), 0),
-            GitLsRemoteLine::Entry => {
-                if !has_policy || !policy.protects(idx + 1, line) {
-                    if flushed_after_tail {
-                        return git_ls_remote_view_two_pass(input, policy, has_policy);
-                    }
-                    if head_kept < HEAD_ROWS {
-                        head_kept += 1;
-                        out.push_str(line);
-                    } else if tail.push(line) {
-                        omitted += 1;
-                    }
-                } else {
-                    if tail.len > 0 {
-                        tail.flush_to(&mut out);
-                        flushed_after_tail = true;
-                    }
-                    out.push_str(line);
-                }
-            }
-            GitLsRemoteLine::Empty | GitLsRemoteLine::Diagnostic | GitLsRemoteLine::Important => {
-                if tail.len > 0 {
-                    tail.flush_to(&mut out);
-                    flushed_after_tail = true;
-                }
-                out.push_str(line);
-            }
-        }
+#[inline]
+fn classify_git_for_each_ref_line(line: &str) -> GitRefLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitRefLine::Empty;
     }
-
-    if omitted == 0 {
-        return (input.to_owned(), 0);
+    if has_ctrl_except_tab(body) {
+        return GitRefLine::Invalid;
     }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitRefLine::Diagnostic;
+    }
+    let oid_len = body.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if oid_len != 40 && oid_len != 64 {
+        return GitRefLine::Invalid;
+    }
+    if body.get(oid_len) != Some(&b' ') {
+        return GitRefLine::Invalid;
+    }
+    let after_oid = &body[oid_len + 1..];
+    let Some(tab) = after_oid.iter().position(|&b| b == b'\t') else {
+        return GitRefLine::Invalid;
+    };
+    let obj_type = &after_oid[..tab];
+    if !matches!(obj_type, b"commit" | b"tag" | b"tree" | b"blob") {
+        return GitRefLine::Invalid;
+    }
+    classify_git_ref_tail(&after_oid[tab + 1..])
+}
 
-    tail.flush_to(&mut out);
-    (out, omitted)
+fn git_for_each_ref_view(input: &str, policy: &Policy) -> (String, usize) {
+    git_ref_view(input, policy, classify_git_for_each_ref_line)
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
