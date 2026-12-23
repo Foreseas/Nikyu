@@ -2943,45 +2943,52 @@ fn json_whitespace(input: &str, policy: &Policy) -> (String, usize) {
     }
     let bytes = input.as_bytes();
     let len = bytes.len();
-    let mut out = String::with_capacity(len);
+    let mut out = String::new();
     let mut chunk_start = 0usize;
     let mut removed = 0usize;
     let mut i = 0usize;
 
     while i < len {
-        match bytes[i] {
-            b'"' => {
+        let b = bytes[i];
+        if b == b'"' {
+            i += 1;
+            // Jump to the closing quote via stdlib SIMD memchr; only inspect
+            // preceding backslashes when the byte before the quote is '\\'.
+            while let Some(rel) = input[i..].find('"') {
+                let q = i + rel;
+                if q > i && bytes[q - 1] == b'\\' {
+                    let mut bs = q - 1;
+                    while bs > i && bytes[bs - 1] == b'\\' {
+                        bs -= 1;
+                    }
+                    if (q - bs) & 1 == 1 {
+                        i = q + 1;
+                        continue;
+                    }
+                }
+                i = q + 1;
+                break;
+            }
+        } else if b <= b' ' {
+            if out.capacity() == 0 {
+                out.reserve(len);
+            }
+            if chunk_start < i {
+                out.push_str(&input[chunk_start..i]);
+            }
+            while i < len && bytes[i] <= b' ' {
+                if bytes[i] == b'\n' {
+                    removed += 1;
+                }
                 i += 1;
-                while i < len {
-                    let b = bytes[i];
-                    if b == b'\\' {
-                        i = (i + 2).min(len);
-                    } else if b == b'"' {
-                        i += 1;
-                        break;
-                    } else {
-                        i += 1;
-                    }
-                }
             }
-            b' ' | b'\t' | b'\r' | b'\n' => {
-                if chunk_start < i {
-                    out.push_str(&input[chunk_start..i]);
-                }
-                while i < len {
-                    match bytes[i] {
-                        b'\n' => {
-                            removed += 1;
-                            i += 1;
-                        }
-                        b' ' | b'\t' | b'\r' => i += 1,
-                        _ => break,
-                    }
-                }
-                chunk_start = i;
-            }
-            _ => i += 1,
+            chunk_start = i;
+        } else {
+            i += 1;
         }
+    }
+    if out.capacity() == 0 {
+        return (input.to_owned(), 0);
     }
     if chunk_start < len {
         out.push_str(&input[chunk_start..len]);
@@ -2995,6 +3002,17 @@ mod tests {
     use crate::Tokenizer;
 
     const HANDLE: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn json_whitespace_preserves_escaped_quotes_and_backslashes() {
+        let input = "{\n  \"a\": \"x\\\"y\",\n  \"b\": \"trail\\\\\",\n  \"c\": \"mix\\\\\\\" z\",\n  \"d\": \"  spaces  \"\n}\n";
+        let (out, removed) = json_whitespace(input, &Policy::default());
+        assert_eq!(
+            out,
+            "{\"a\":\"x\\\"y\",\"b\":\"trail\\\\\",\"c\":\"mix\\\\\\\" z\",\"d\":\"  spaces  \"}"
+        );
+        assert_eq!(removed, 6);
+    }
 
     #[test]
     fn marked_len_is_the_length_compact_emits() {
