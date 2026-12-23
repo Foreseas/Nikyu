@@ -403,6 +403,8 @@ pub struct DeleteSessionReport {
 
 #[derive(Debug)]
 pub struct Store {
+    root: PathBuf,
+    sessions_dir: PathBuf,
     dir: PathBuf,
     ttl: u64,
     quota: u64,
@@ -583,11 +585,14 @@ impl Store {
                     .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_'),
             "session must contain 1-64 letters, digits, '-' or '_'"
         );
-        let dir = root.join("sessions").join(session);
+        let sessions_dir = root.join("sessions");
+        let dir = sessions_dir.join(session);
         secure_dir(root)?;
-        secure_dir(&root.join("sessions"))?;
+        secure_dir(&sessions_dir)?;
         secure_dir(&dir)?;
         Ok(Self {
+            root: root.to_path_buf(),
+            sessions_dir,
             dir,
             ttl: 24 * 3600,
             quota: DEFAULT_QUOTA,
@@ -616,8 +621,8 @@ impl Store {
     }
 
     fn lock(&self) -> Result<File> {
-        secure_dir(self.dir.parent().unwrap().parent().unwrap())?;
-        secure_dir(self.dir.parent().unwrap())?;
+        secure_dir(&self.root)?;
+        secure_dir(&self.sessions_dir)?;
         secure_dir(&self.dir)?;
         let path = self.dir.join(".lock");
         match fs::symlink_metadata(&path) {
@@ -1059,13 +1064,8 @@ impl Store {
             });
         }
 
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
-
         let mut sessions: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(sessions_dir)? {
+        for entry in fs::read_dir(&self.sessions_dir)? {
             let entry = entry?;
             let session_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&session_path) else {
@@ -1289,14 +1289,10 @@ impl Store {
     /// List records across all local sessions matching `opts`, newest first,
     /// without acquiring locks, quarantining files, or modifying any store data.
     pub fn list_all_sessions(&self, opts: &AllSessionsListOptions) -> Result<AllSessionsList> {
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
         let current = now();
 
         let mut sessions: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(sessions_dir)? {
+        for entry in fs::read_dir(&self.sessions_dir)? {
             let entry = entry?;
             let session_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&session_path) else {
@@ -1392,15 +1388,11 @@ impl Store {
     /// Sorted deterministically by `last_updated_unix` descending (newest
     /// updated session first), then by `session_id` ascending.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
         let current_session = file_name(&self.dir);
         let current_time = now();
 
         let mut summaries = Vec::new();
-        for entry in fs::read_dir(sessions_dir)? {
+        for entry in fs::read_dir(&self.sessions_dir)? {
             let entry = entry?;
             let session_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&session_path) else {
@@ -1601,10 +1593,6 @@ impl Store {
     /// local sessions without acquiring locks, quarantining files, or modifying
     /// any store data.
     pub fn stats_all_sessions_detailed(&self) -> Result<AllSessionsDetailedStats> {
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
         let current_time = now();
 
         let mut sessions_scanned = 0usize;
@@ -1612,7 +1600,7 @@ impl Store {
         let mut formats: std::collections::BTreeMap<&'static str, FormatStats> =
             std::collections::BTreeMap::new();
 
-        for entry in fs::read_dir(sessions_dir)? {
+        for entry in fs::read_dir(&self.sessions_dir)? {
             let entry = entry?;
             let session_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&session_path) else {
@@ -1724,11 +1712,7 @@ impl Store {
             "refusing to delete the active session: {session_id}"
         );
 
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
-        let session_path = sessions_dir.join(session_id);
+        let session_path = self.sessions_dir.join(session_id);
 
         let dir_meta = match fs::symlink_metadata(&session_path) {
             Ok(meta) => meta,
@@ -1743,6 +1727,8 @@ impl Store {
         );
 
         let target = Store {
+            root: self.root.clone(),
+            sessions_dir: self.sessions_dir.clone(),
             dir: session_path.clone(),
             ttl: self.ttl,
             quota: self.quota,
@@ -1834,14 +1820,10 @@ impl Store {
     /// sessions in O(1) memory without acquiring locks, quarantining files, or
     /// modifying any store data.
     pub fn verify_all_sessions(&self) -> Result<VerifyAllReport> {
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
         let current_time = now();
 
         let mut sessions: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(sessions_dir)? {
+        for entry in fs::read_dir(&self.sessions_dir)? {
             let entry = entry?;
             let session_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&session_path) else {
@@ -1921,8 +1903,10 @@ impl Store {
             let stem = path.file_stem().and_then(|s| s.to_str());
             let ext = path.extension().and_then(|s| s.to_str());
 
-            if ext == Some("json") && stem.is_some_and(valid_handle) {
-                let handle = stem.unwrap().to_owned();
+            if ext == Some("json")
+                && let Some(handle) = stem.filter(|s| valid_handle(s))
+            {
+                let handle = handle.to_owned();
                 report.checked_records += 1;
                 if !is_regular(path) {
                     report.corrupt_records += 1;
@@ -2084,14 +2068,10 @@ impl Store {
     }
 
     fn prune_all_sessions_inner(&self, dry_run: bool) -> Result<PruneAllReport> {
-        let sessions_dir = self
-            .dir
-            .parent()
-            .context("store session directory has no parent")?;
         let current_session = file_name(&self.dir);
 
         let mut sessions = Vec::new();
-        for entry in fs::read_dir(sessions_dir)? {
+        for entry in fs::read_dir(&self.sessions_dir)? {
             let entry = entry?;
             let session_path = entry.path();
             let Ok(meta) = fs::symlink_metadata(&session_path) else {
@@ -2116,6 +2096,8 @@ impl Store {
         for (session_id, session_path) in sessions {
             report.sessions_scanned += 1;
             let sibling = Store {
+                root: self.root.clone(),
+                sessions_dir: self.sessions_dir.clone(),
                 dir: session_path.clone(),
                 ttl: self.ttl,
                 quota: self.quota,
@@ -3103,6 +3085,56 @@ mod tests {
             }
         });
         (attempts, left)
+    }
+
+    #[test]
+    fn store_keeps_root_and_sessions_dir_for_lock_and_cross_session() {
+        const SRC: &str = include_str!("lib.rs");
+        let prod_end = SRC.find("#[cfg(test)]").expect("test module");
+        assert!(
+            !SRC[..prod_end].contains(".unwrap("),
+            "non-test code must not call .unwrap()"
+        );
+
+        let try_root = |root: &Path, expected: &Path| {
+            let store = Store::open(root, "main").expect("open");
+            assert_eq!(store.root, expected);
+            assert_eq!(store.sessions_dir, root.join("sessions"));
+            assert_eq!(store.dir, root.join("sessions").join("main"));
+
+            let id = handle();
+            let compacted = nikyu_core::compact(
+                "line\n",
+                nikyu_core::Format::Logs,
+                nikyu_core::Tokenizer::Estimate,
+                &id,
+                &nikyu_core::Policy::default(),
+            );
+            store.record(&id, "line\n", &compacted).expect("record");
+            assert_eq!(store.list().expect("list").len(), 1);
+
+            let peer_id = handle();
+            let peer = nikyu_core::compact(
+                "peer\n",
+                nikyu_core::Format::Logs,
+                nikyu_core::Tokenizer::Estimate,
+                &peer_id,
+                &nikyu_core::Policy::default(),
+            );
+            Store::open(root, "peer")
+                .expect("peer session")
+                .record(&peer_id, "peer\n", &peer)
+                .expect("peer record");
+            assert_eq!(store.list_sessions().expect("list_sessions").len(), 2);
+        };
+
+        let rel = Path::new("nikyu-store-rel-root");
+        let _ = fs::remove_dir_all(rel);
+        try_root(rel, rel);
+        let _ = fs::remove_dir_all(rel);
+
+        let tmp = tempfile::tempdir().unwrap();
+        try_root(tmp.path(), tmp.path());
     }
 
     #[test]
