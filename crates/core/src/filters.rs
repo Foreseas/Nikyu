@@ -376,10 +376,10 @@ const NPM_AUDIT_ADVICE: [&str; 8] = [
 /// Zero-regex parser for `^warning ((?:\S+ > )*\S+@[^\s:]+): (\S[^\r\n]*)$`.
 /// `warning "x" has unmet peer dependency` lines never match.
 fn parse_yarn_deprecated(line: &str) -> Option<(&str, &str)> {
-    if !no_crlf(line) {
+    let rest = line.strip_prefix("warning ")?;
+    if !no_crlf(rest) {
         return None;
     }
-    let rest = line.strip_prefix("warning ")?;
     let mut cursor = 0;
     let mut best: Option<(&str, &str)> = None;
     while let Some(rel_ws) = rest[cursor..].find(char::is_whitespace) {
@@ -435,6 +435,13 @@ fn is_pnpm_progress(line: &str) -> bool {
 
 /// Zero-regex parser for `^[+\-↓↑]{10,}$`.
 fn is_pnpm_bar(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 10 || !matches!(bytes[0], b'+' | b'-' | 0xE2) {
+        return false;
+    }
+    if line.is_ascii() {
+        return bytes.iter().all(|&b| b == b'+' || b == b'-');
+    }
     let mut count = 0usize;
     for ch in line.chars() {
         if !matches!(ch, '+' | '-' | '↓' | '↑') {
@@ -907,6 +914,9 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitLsFiles => return Some(git_ls_files_view(input, policy)),
         Format::GitBranch => return Some(git_branch_view(input, policy)),
         Format::GitTag => return Some(git_tag_view(input, policy)),
+        Format::Pnpm => return Some(pnpm_view(input, policy)),
+        Format::Yarn => return Some(yarn_view(input, policy)),
+        Format::Ruff => return Some(ruff_view(input, policy)),
         _ => {}
     }
     if format == Format::Cargo
@@ -1139,19 +1149,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     let mut pip_metadata: HashSet<&str> = HashSet::new();
     let mut dotnet_seen: HashSet<&str> = HashSet::new();
     let mut dotnet_summary = false;
-    let last_progress = if format == Format::Pnpm {
-        let mut offset = 0;
-        let mut last = None;
-        for raw in lines() {
-            if is_pnpm_progress(strip(raw)) {
-                last = Some(offset);
-            }
-            offset += raw.len();
-        }
-        last
-    } else {
-        None
-    };
+
     let mut tail = ReportTail::Other;
     let mut copy_start: Option<usize> = None;
     let mut copy_end = 0usize;
@@ -1230,9 +1228,6 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                         || (dotnet_summary && !dotnet_seen.is_empty() && dotnet_seen.contains(line))
                 }
                 Format::Cargo => is_test_ok(line),
-                Format::Pnpm => {
-                    is_pnpm_progress(line) && last_progress != Some(pos) || is_pnpm_bar(line)
-                }
                 Format::Bun => is_bun_pass(line),
                 Format::GitStatus => {
                     is_git_status_header && line.starts_with("  (use \"git ") && line.ends_with(')')
@@ -1321,26 +1316,22 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         }
         if eligible
             && let Some((parse, prefix)) = deprecation_style(format)
+            && line.starts_with(prefix)
             && parse(line).is_some()
         {
-            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
-                parse(strip(next)).is_some()
-            });
-            match group_deprecations(&input[pos..pos + bytes], parse, prefix) {
-                Some((grouped, omitted)) => {
-                    flush_copy(&mut out, input, &mut copy_start, copy_end);
-                    out.push_str(&grouped);
-                    removed += omitted;
-                }
-                None => emit_verbatim(
-                    &mut out,
-                    input,
-                    &mut copy_start,
-                    &mut copy_end,
-                    pos,
-                    pos + bytes,
-                ),
-            }
+            let (run, bytes, omitted) = group_deprecations_at(
+                input,
+                pos,
+                i + 1,
+                policy,
+                has_policy,
+                parse,
+                prefix,
+                &mut out,
+                &mut copy_start,
+                &mut copy_end,
+            );
+            removed += omitted;
             pos += bytes;
             i += run;
             continue;
@@ -1380,7 +1371,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             continue;
         }
         if eligible
-            && matches!(format, Format::Logs | Format::Ruff)
+            && format == Format::Logs
             && !line.trim().is_empty()
             && input[pos + raw.len()..].starts_with(raw)
         {
@@ -1649,23 +1640,35 @@ fn deprecation_style(format: Format) -> Option<(DeprecationParser, &'static str)
     }
 }
 
-/// Groups a run of `npm warn deprecated <package>@<version>: <message>` lines (or the
-/// like of yarn, see `deprecation_style`) by message, in the order the
-/// messages first appear: `npm warn deprecated a@1, b@2 (2x): <message>`. Every package
-/// version, its count and every message stays; only the repetition of the text and the
-/// order between different messages is lost. Returns the lines and how many fewer
-/// there are, or `None` when no message repeats.
-fn group_deprecations(
-    run: &str,
+/// Single-pass deprecation run grouper that parses each line once and writes grouped
+/// output directly into `out` without intermediate `String` or `Vec<String>` allocations.
+#[allow(clippy::too_many_arguments)]
+fn group_deprecations_at(
+    input: &str,
+    pos: usize,
+    start_line: usize,
+    policy: &Policy,
+    has_policy: bool,
     parse: DeprecationParser,
     prefix: &str,
-) -> Option<(String, usize)> {
+    out: &mut String,
+    copy_start: &mut Option<usize>,
+    copy_end: &mut usize,
+) -> (usize, usize, usize) {
+    use std::fmt::Write as _;
     let mut groups: Vec<Deprecation> = Vec::new();
     let mut by_message: HashMap<&str, usize> = HashMap::new();
     let mut by_spec: HashMap<(usize, &str), usize> = HashMap::new();
-    let mut lines = 0;
-    for raw in run.split_inclusive('\n') {
-        let (spec, message) = parse(strip(raw))?;
+    let mut run_lines = 0usize;
+    let mut end = pos;
+    while end < input.len() {
+        let raw = next_line(&input[end..]);
+        if has_policy && policy.protects(start_line + run_lines, raw) {
+            break;
+        }
+        let Some((spec, message)) = parse(strip(raw)) else {
+            break;
+        };
         let group = *by_message.entry(message).or_insert_with(|| {
             groups.push(Deprecation {
                 message,
@@ -1680,33 +1683,177 @@ fn group_deprecations(
             specs.len() - 1
         });
         specs[slot].1 += 1;
-        lines += 1;
+        run_lines += 1;
+        end += raw.len();
     }
-    if groups.len() == lines {
-        return None;
+    let bytes = end - pos;
+    if groups.len() == run_lines {
+        emit_verbatim(out, input, copy_start, copy_end, pos, end);
+        return (run_lines, bytes, 0);
     }
-    let mut out = String::with_capacity(run.len());
+    flush_copy(out, input, copy_start, *copy_end);
     for group in &groups {
         if group.specs.len() == 1 && group.specs[0].1 == 1 {
             out.push_str(group.first);
             continue;
         }
-        let specs: Vec<String> = group
-            .specs
-            .iter()
-            .map(|&(spec, count)| match count {
-                1 => spec.to_owned(),
-                _ => format!("{spec} ({count}x)"),
-            })
-            .collect();
-        out.push_str(&format!("{prefix}{}: {}", specs.join(", "), group.message));
+        out.push_str(prefix);
+        for (idx, &(spec, count)) in group.specs.iter().enumerate() {
+            if idx > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(spec);
+            if count > 1 {
+                let _ = write!(out, " ({count}x)");
+            }
+        }
+        out.push_str(": ");
+        out.push_str(group.message);
         out.push_str(if group.first.ends_with("\r\n") {
             "\r\n"
         } else {
             "\n"
         });
     }
-    Some((out, lines - groups.len()))
+    (run_lines, bytes, run_lines - groups.len())
+}
+/// Reverse-scan for the byte offset of the last `Progress: resolved ...` line in pnpm output.
+fn find_last_pnpm_progress(input: &str) -> Option<usize> {
+    let mut search_end = input.len();
+    while let Some(idx) = input[..search_end].rfind("Progress: resolved ") {
+        if idx == 0 || input.as_bytes()[idx - 1] == b'\n' {
+            let raw = next_line(&input[idx..]);
+            if is_pnpm_progress(strip(raw)) {
+                return Some(idx);
+            }
+        }
+        search_end = idx;
+    }
+    None
+}
+
+fn yarn_view(input: &str, policy: &Policy) -> (String, usize) {
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
+    let mut removed = 0usize;
+    let (mut pos, mut i) = (0usize, 0usize);
+    while pos < input.len() {
+        let raw = next_line(&input[pos..]);
+        let protected = has_policy && policy.protects(i + 1, raw);
+        if !protected && raw.starts_with("warning ") && parse_yarn_deprecated(strip(raw)).is_some()
+        {
+            let (run, bytes, omitted) = group_deprecations_at(
+                input,
+                pos,
+                i + 1,
+                policy,
+                has_policy,
+                parse_yarn_deprecated,
+                "warning ",
+                &mut out,
+                &mut copy_start,
+                &mut copy_end,
+            );
+            removed += omitted;
+            pos += bytes;
+            i += run;
+            continue;
+        }
+        emit_verbatim(
+            &mut out,
+            input,
+            &mut copy_start,
+            &mut copy_end,
+            pos,
+            pos + raw.len(),
+        );
+        pos += raw.len();
+        i += 1;
+    }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
+    (out, removed)
+}
+
+fn pnpm_view(input: &str, policy: &Policy) -> (String, usize) {
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let last_progress = find_last_pnpm_progress(input);
+    let mut out = String::with_capacity(input.len());
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
+    let mut removed = 0usize;
+    let (mut pos, mut i) = (0usize, 0usize);
+    while pos < input.len() {
+        let raw = next_line(&input[pos..]);
+        let line = strip(raw);
+        let protected = has_policy && policy.protects(i + 1, raw);
+        if !protected
+            && ((last_progress != Some(pos) && is_pnpm_progress(line)) || is_pnpm_bar(line))
+        {
+            removed += 1;
+        } else {
+            emit_verbatim(
+                &mut out,
+                input,
+                &mut copy_start,
+                &mut copy_end,
+                pos,
+                pos + raw.len(),
+            );
+        }
+        pos += raw.len();
+        i += 1;
+    }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
+    (out, removed)
+}
+
+fn ruff_view(input: &str, policy: &Policy) -> (String, usize) {
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len());
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
+    let mut removed = 0usize;
+    let (mut pos, mut i) = (0usize, 0usize);
+    while pos < input.len() {
+        let raw = next_line(&input[pos..]);
+        let protected = has_policy && policy.protects(i + 1, raw);
+        if !protected && input[pos + raw.len()..].starts_with(raw) && !strip(raw).trim().is_empty()
+        {
+            let (run, bytes) = if !has_policy {
+                let mut run = 1usize;
+                let mut end = pos + raw.len();
+                while input[end..].starts_with(raw) {
+                    run += 1;
+                    end += raw.len();
+                }
+                (run, end - pos)
+            } else {
+                run_at(input, pos, i + 1, policy, |next| next == raw)
+            };
+            if run >= 3 {
+                flush_copy(&mut out, input, &mut copy_start, copy_end);
+                push_repeat(&mut out, raw, run);
+                removed += run - 1;
+                pos += bytes;
+                i += run;
+                continue;
+            }
+        }
+        emit_verbatim(
+            &mut out,
+            input,
+            &mut copy_start,
+            &mut copy_end,
+            pos,
+            pos + raw.len(),
+        );
+        pos += raw.len();
+        i += 1;
+    }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
+    (out, removed)
 }
 
 /// One occurrence of a line repeated `run` times, then the count of the others.
