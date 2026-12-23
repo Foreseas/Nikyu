@@ -200,7 +200,7 @@ fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
     let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 9);
     let file = exchange(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
     );
@@ -411,7 +411,7 @@ fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
     );
     assert_eq!(responses[2], json!({"jsonrpc":"2.0","id":3,"result":{}}));
     assert_eq!(responses[3]["id"], 4);
-    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(responses[3]["result"]["tools"].as_array().unwrap().len(), 9);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Small stdio MCP server. Never launches commands or makes network requests.
 use crate::{Context, MAX_INPUT, explain_busy};
 use anyhow::{Context as _, Result, bail, ensure};
-use nikyu_core::{Format, Policy};
+use nikyu_core::{Format, Policy, TRANSFORM_VERSION, Tokenizer};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -65,6 +65,16 @@ struct VerifyArgs {}
 #[serde(deny_unknown_fields)]
 struct PruneArgs {
     dry_run: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DoctorArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CountArgs {
+    text: String,
 }
 
 #[derive(Deserialize)]
@@ -146,7 +156,11 @@ fn tools() -> Value {
         {"name":"nikyu_verify","description":"Verify integrity of stored records and archived originals in this session without modifying, quarantining, or deleting any store files.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"nikyu_prune","description":"Delete expired records and expired orphans in this session, returning a structured breakdown of removed files and reclaimed bytes. Set dry_run=true to preview what would be removed without modifying the store.",
-         "inputSchema":{"type":"object","properties":{"dry_run":{"type":"boolean","default":false}},"additionalProperties":false}}
+         "inputSchema":{"type":"object","properties":{"dry_run":{"type":"boolean","default":false}},"additionalProperties":false}},
+        {"name":"nikyu_doctor","description":"Run read-only local diagnostics for this Nikyu server and store (version, transform_version, store path, session, tokenizer, formats, limits).",
+         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"nikyu_count","description":"Count local o200k_base tokens, bytes, and lines for a UTF-8 text string without writing to the store.",
+         "inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}
     ]})
 }
 
@@ -480,6 +494,41 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
             };
             serde_json::to_string(&report)?
         }
+        "nikyu_doctor" => {
+            let _args: DoctorArgs = serde_json::from_value(args)?;
+            let stats = ctx
+                .open_store()?
+                .stats()
+                .map_err(|e| explain_busy(e, "store check incomplete; retry the tool call"))?;
+            serde_json::to_string(&json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "transform_version": TRANSFORM_VERSION,
+                "store": ctx.store,
+                "store_ok": true,
+                "session": ctx.session,
+                "tokenizer": ctx.tokenizer,
+                "count_kind": ctx.tokenizer.count_kind(),
+                "formats": Format::all_names(),
+                "ttl_seconds": ctx.ttl,
+                "quota_bytes": ctx.quota,
+                "records": stats.records,
+                "network": false,
+                "telemetry": false,
+            }))?
+        }
+        "nikyu_count" => {
+            let args: CountArgs = serde_json::from_value(args)?;
+            ensure!(args.text.len() <= MAX_MESSAGE, "text exceeds 1 MiB limit");
+            let tokens = Tokenizer::O200kBase.count(&args.text);
+            let bytes = args.text.len();
+            let lines = args.text.split_inclusive('\n').count();
+            serde_json::to_string(&json!({
+                "tokens": tokens,
+                "bytes": bytes,
+                "lines": lines,
+                "encoding": "o200k_base",
+            }))?
+        }
         _ => bail!("unknown tool"),
     };
     ensure!(
@@ -555,6 +604,8 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
                     | "nikyu_stats"
                     | "nikyu_verify"
                     | "nikyu_prune"
+                    | "nikyu_doctor"
+                    | "nikyu_count"
             ) {
                 return Some(error(id, -32602, "unknown tool"));
             }
@@ -1763,7 +1814,7 @@ line7
         let root_path = root.path().canonicalize().unwrap();
         let mut init = true;
 
-        // tools/list advertises all 7 tools including nikyu_verify and nikyu_prune
+        // tools/list advertises all 9 tools including nikyu_verify, nikyu_prune, nikyu_doctor, and nikyu_count
         let listed = dispatch(
             &ctx,
             &root_path,
@@ -1772,7 +1823,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 7);
+        assert_eq!(tools.len(), 9);
         let verify_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_verify")
@@ -1962,6 +2013,137 @@ line7
             (9, "nikyu_verify", json!({"extra": 1})),
             (10, "nikyu_prune", json!({"dry_run": "yes"})),
             (11, "nikyu_prune", json!({"unknown": true})),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root_path,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":bad_args}}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
+    }
+
+    #[test]
+    fn mcp_doctor_and_count_tools_return_diagnostics_and_exact_counts() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let ctx = Context {
+            store: store_dir.path().to_path_buf(),
+            session: "diag-session".to_owned(),
+            tokenizer: Tokenizer::O200kBase,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let root_path = root.path().canonicalize().unwrap();
+        let mut init = true;
+
+        // tools/list advertises 9 tools including nikyu_doctor and nikyu_count
+        let listed = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 9);
+        let doctor_tool = tools
+            .iter()
+            .find(|t| t["name"] == "nikyu_doctor")
+            .expect("nikyu_doctor listed");
+        assert_eq!(doctor_tool["inputSchema"]["additionalProperties"], false);
+        let count_tool = tools
+            .iter()
+            .find(|t| t["name"] == "nikyu_count")
+            .expect("nikyu_count listed");
+        assert_eq!(count_tool["inputSchema"]["required"], json!(["text"]));
+        assert_eq!(count_tool["inputSchema"]["additionalProperties"], false);
+
+        // nikyu_doctor accepts {} and omitted arguments, returning read-only diagnostics
+        for (id, params) in [
+            (2, json!({"name":"nikyu_doctor","arguments":{}})),
+            (3, json!({"name":"nikyu_doctor"})),
+        ] {
+            let resp = dispatch(
+                &ctx,
+                &root_path,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false);
+            let diag: Value =
+                serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(diag["version"], env!("CARGO_PKG_VERSION"));
+            assert_eq!(diag["transform_version"], TRANSFORM_VERSION);
+            assert_eq!(diag["store_ok"], true);
+            assert_eq!(diag["session"], "diag-session");
+            assert_eq!(diag["ttl_seconds"], 3600);
+            assert_eq!(diag["quota_bytes"], 1024 * 1024);
+            assert_eq!(diag["records"], 0);
+            assert_eq!(diag["network"], false);
+            assert_eq!(diag["telemetry"], false);
+            assert!(diag["formats"].as_array().unwrap().len() >= 25);
+        }
+
+        // nikyu_count: empty string, ASCII multi-line, UTF-8 multi-byte
+        let empty = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_count","arguments":{"text":""}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(empty["result"]["isError"], false);
+        let empty_v: Value =
+            serde_json::from_str(empty["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            empty_v,
+            json!({"tokens": 0, "bytes": 0, "lines": 0, "encoding": "o200k_base"})
+        );
+
+        let sample = "hello world\nsecond line\nüber 🌍\n";
+        let counted = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_count","arguments":{"text":sample}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(counted["result"]["isError"], false);
+        let counted_v: Value =
+            serde_json::from_str(counted["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(counted_v["tokens"], Tokenizer::O200kBase.count(sample));
+        assert_eq!(counted_v["bytes"], sample.len());
+        assert_eq!(counted_v["lines"], 3);
+        assert_eq!(counted_v["encoding"], "o200k_base");
+
+        // Non-object arguments -> JSON-RPC -32602
+        for (id, name, bad_args) in [
+            (6, "nikyu_doctor", json!("bad")),
+            (7, "nikyu_count", json!(["text"])),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root_path,
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":bad_args}}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["error"]["code"], -32602);
+        }
+
+        // Unknown fields, missing required text, or wrong type -> tool error (isError: true)
+        for (id, name, bad_args) in [
+            (8, "nikyu_doctor", json!({"extra": 1})),
+            (9, "nikyu_count", json!({})),
+            (10, "nikyu_count", json!({"text": 42})),
+            (11, "nikyu_count", json!({"text": "ok", "extra": true})),
         ] {
             let r = dispatch(
                 &ctx,
