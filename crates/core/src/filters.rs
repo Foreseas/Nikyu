@@ -1467,12 +1467,17 @@ struct Diagnostic<'a> {
 /// Parses one line of `tsc`, `mypy` or ESLint's stylish output. A diagnostic that is
 /// followed by a line which belongs to it (an indented continuation of tsc, a `note:`
 /// of mypy for the same location) is not returned: it stays as it is.
-fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Diagnostic<'a>> {
-    let next = strip(next);
+#[inline]
+fn parse_diagnostic<'a>(
+    format: Format,
+    line: &'a str,
+    next: &str,
+    check_newlines: bool,
+) -> Option<Diagnostic<'a>> {
     match format {
         Format::Tsc => {
-            let (loc, message) = parse_tsc_diagnostic(line)?;
-            if next.starts_with([' ', '\t']) {
+            let (loc, message) = parse_tsc_diagnostic_fast(line, check_newlines)?;
+            if matches!(next.as_bytes().first(), Some(b' ' | b'\t')) {
                 return None;
             }
             Some(Diagnostic {
@@ -1482,11 +1487,12 @@ fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Dia
             })
         }
         Format::Mypy => {
-            let (loc, message) = parse_mypy_diagnostic(line)?;
-            let note = next
-                .strip_prefix(loc)
-                .is_some_and(|rest| rest.starts_with(": note:"));
-            if note || next.starts_with([' ', '\t']) {
+            let (loc, message) = parse_mypy_diagnostic_fast(line, check_newlines)?;
+            if matches!(next.as_bytes().first(), Some(b' ' | b'\t'))
+                || next
+                    .strip_prefix(loc)
+                    .is_some_and(|rest| rest.starts_with(": note:"))
+            {
                 return None;
             }
             Some(Diagnostic {
@@ -1496,7 +1502,7 @@ fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Dia
             })
         }
         Format::Eslint => {
-            let (indent, loc, message) = parse_eslint_problem(line)?;
+            let (indent, loc, message) = parse_eslint_problem_fast(line, check_newlines)?;
             Some(Diagnostic {
                 indent,
                 loc,
@@ -1526,10 +1532,52 @@ fn push_usize(out: &mut String, mut n: usize) {
     out.push_str(unsafe { std::str::from_utf8_unchecked(&buf[i..]) });
 }
 
+struct FastStrHasher(u64);
+
+impl std::hash::Hasher for FastStrHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        while bytes.len() >= 8 {
+            let word = u64::from_ne_bytes(bytes[..8].try_into().unwrap());
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[8..];
+        }
+        if bytes.len() >= 4 {
+            let word = u32::from_ne_bytes(bytes[..4].try_into().unwrap()) as u64;
+            h = (h.rotate_left(5) ^ word).wrapping_mul(K);
+            bytes = &bytes[4..];
+        }
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FastStrBuildHasher(u64);
+
+impl std::hash::BuildHasher for FastStrBuildHasher {
+    type Hasher = FastStrHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        FastStrHasher(self.0)
+    }
+}
+
 fn scan_diagnostics<'a>(
     input: &'a str,
     format: Format,
     policy: &Policy,
+    has_cr: bool,
     mut visit: impl FnMut(&'a str, Option<(usize, Diagnostic<'a>)>),
 ) {
     let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
@@ -1540,15 +1588,19 @@ fn scan_diagnostics<'a>(
     let mut line_no = 1usize;
     while let Some(raw) = current {
         let next_raw = lines.next();
-        let line = strip(raw);
-        if is_eslint && !line.starts_with(' ') {
+        let line = if has_cr {
+            strip(raw)
+        } else {
+            raw.strip_suffix('\n').unwrap_or(raw)
+        };
+        if is_eslint && line.as_bytes().first() != Some(&b' ') {
             scope += 1;
         }
         let next = next_raw.unwrap_or("");
         let found = if has_policy && policy.protects(line_no, raw) {
             None
         } else {
-            parse_diagnostic(format, line, next)
+            parse_diagnostic(format, line, next, has_cr)
         };
         visit(raw, found.map(|d| (scope, d)));
         current = next_raw;
@@ -1609,16 +1661,19 @@ struct DiagSpan {
 /// - mypy: `error: message  [code] [3x: a.py:1; b.py:1; c.py:1]`
 /// - ESLint: `  5:3, 9:3, 12:3  warning  message  rule [3x]`
 fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+    let has_cr = input.contains('\r');
+    let base = input.as_ptr() as usize;
+    let seed = (base as u64) ^ (input.len() as u64).rotate_left(32);
     // ESLint scopes are strictly monotonic per file header, so clearing `index` on scope
     // change keeps the hash table small and L1-hot instead of growing across the whole file.
-    let mut index: HashMap<&str, usize> = HashMap::new();
+    let mut index: HashMap<&str, usize, FastStrBuildHasher> =
+        HashMap::with_hasher(FastStrBuildHasher(seed));
     let mut active_scope = usize::MAX;
     let mut groups: Vec<DiagGroup<'_>> = Vec::new();
     let mut spans: Vec<DiagSpan> = Vec::new();
     let mut any_grouped = false;
-    let base = input.as_ptr() as usize;
 
-    scan_diagnostics(input, format, policy, |raw, found| {
+    scan_diagnostics(input, format, policy, has_cr, |raw, found| {
         let Some((scope, d)) = found else {
             return;
         };
@@ -1662,7 +1717,7 @@ fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, us
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(512 * 1024));
     let mut removed = 0;
     let mut cursor = 0;
     for span in spans {
@@ -1715,8 +1770,12 @@ fn diagnostics_view(input: &str, format: Format, policy: &Policy) -> (String, us
                 out.push(']');
             }
         }
-        out.push_str(&raw[strip(raw).len()..]);
-        if !raw.ends_with('\n') {
+        if has_cr {
+            out.push_str(&raw[strip(raw).len()..]);
+            if !raw.ends_with('\n') {
+                out.push('\n');
+            }
+        } else {
             out.push('\n');
         }
     }
@@ -1922,21 +1981,36 @@ fn pnpm_view(input: &str, policy: &Policy) -> (String, usize) {
     (out, removed)
 }
 
+#[inline]
+fn has_non_whitespace(raw: &str) -> bool {
+    for &b in raw.as_bytes() {
+        if b < 0x80 {
+            if !b.is_ascii_whitespace() {
+                return true;
+            }
+        } else {
+            return !strip(raw).trim().is_empty();
+        }
+    }
+    false
+}
+
 fn ruff_view(input: &str, policy: &Policy) -> (String, usize) {
     let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
-    let mut out = String::with_capacity(input.len());
-    let mut copy_start: Option<usize> = None;
-    let mut copy_end = 0usize;
+    let mut out = String::new();
+    let mut last_flushed = 0usize;
     let mut removed = 0usize;
     let (mut pos, mut i) = (0usize, 0usize);
     while pos < input.len() {
         let raw = next_line(&input[pos..]);
-        let protected = has_policy && policy.protects(i + 1, raw);
-        if !protected && input[pos + raw.len()..].starts_with(raw) && !strip(raw).trim().is_empty()
+        let next_pos = pos + raw.len();
+        if input[next_pos..].starts_with(raw)
+            && !(has_policy && policy.protects(i + 1, raw))
+            && has_non_whitespace(raw)
         {
             let (run, bytes) = if !has_policy {
-                let mut run = 1usize;
-                let mut end = pos + raw.len();
+                let mut run = 2usize;
+                let mut end = next_pos + raw.len();
                 while input[end..].starts_with(raw) {
                     run += 1;
                     end += raw.len();
@@ -1946,41 +2020,42 @@ fn ruff_view(input: &str, policy: &Policy) -> (String, usize) {
                 run_at(input, pos, i + 1, policy, |next| next == raw)
             };
             if run >= 3 {
-                flush_copy(&mut out, input, &mut copy_start, copy_end);
+                if removed == 0 {
+                    out.reserve(input.len().min(65536));
+                }
+                if last_flushed < pos {
+                    out.push_str(&input[last_flushed..pos]);
+                }
                 push_repeat(&mut out, raw, run);
                 removed += run - 1;
                 pos += bytes;
+                last_flushed = pos;
                 i += run;
                 continue;
             }
         }
-        emit_verbatim(
-            &mut out,
-            input,
-            &mut copy_start,
-            &mut copy_end,
-            pos,
-            pos + raw.len(),
-        );
-        pos += raw.len();
+        pos = next_pos;
         i += 1;
     }
-    flush_copy(&mut out, input, &mut copy_start, copy_end);
+    if removed == 0 {
+        return (input.to_owned(), 0);
+    }
+    if last_flushed < input.len() {
+        out.push_str(&input[last_flushed..]);
+    }
     (out, removed)
 }
 
 /// One occurrence of a line repeated `run` times, then the count of the others.
+#[inline]
 fn push_repeat(out: &mut String, raw: &str, run: usize) {
-    use std::fmt::Write as _;
     out.push_str(raw);
     if !raw.ends_with('\n') {
         out.push('\n');
     }
-    let _ = writeln!(
-        out,
-        "[nikyu: previous line repeated {} more times]",
-        run - 1
-    );
+    out.push_str("[nikyu: previous line repeated ");
+    push_usize(out, run - 1);
+    out.push_str(" more times]\n");
 }
 
 /// One libtest block between its `running N tests` line and its `test result:` line.
@@ -4126,11 +4201,30 @@ fn go_list_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+#[inline]
+fn starts_with_non_whitespace(line: &str) -> bool {
+    let Some(&first) = line.as_bytes().first() else {
+        return false;
+    };
+    if first < 0x80 {
+        !first.is_ascii_whitespace()
+    } else {
+        line.chars().next().is_some_and(|c| !c.is_whitespace())
+    }
+}
+
 /// Zero-regex slice parser for single-line tsc diagnostics.
+#[cfg(test)]
 fn parse_tsc_diagnostic(line: &str) -> Option<(&str, &str)> {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n')
-        || line.chars().next().is_none_or(char::is_whitespace)
-    {
+    parse_tsc_diagnostic_fast(line, true)
+}
+
+#[inline]
+fn parse_tsc_diagnostic_fast(line: &str, check_newlines: bool) -> Option<(&str, &str)> {
+    if !starts_with_non_whitespace(line) {
+        return None;
+    }
+    if check_newlines && line.bytes().any(|b| b == b'\r' || b == b'\n') {
         return None;
     }
     let bytes = line.as_bytes();
@@ -4139,7 +4233,10 @@ fn parse_tsc_diagnostic(line: &str) -> Option<(&str, &str)> {
         let end_paren = search_from + rel;
         let loc = &line[..end_paren + 1];
         let msg = &line[end_paren + 3..];
-        if ends_with_paren_coords(loc.as_bytes()) && is_tsc_message(msg) {
+        if matches!(msg.as_bytes().first(), Some(b'e' | b'w'))
+            && ends_with_paren_coords(loc.as_bytes())
+            && is_tsc_message(msg)
+        {
             return Some((loc, msg));
         }
         search_from = end_paren + 1;
@@ -4170,11 +4267,13 @@ fn ends_with_paren_coords(b: &[u8]) -> bool {
     i < d1_end && i > 1 && b[i - 1] == b'('
 }
 
+#[inline]
 fn is_tsc_message(msg: &str) -> bool {
-    let Some(rest) = msg
-        .strip_prefix("error TS")
-        .or_else(|| msg.strip_prefix("warning TS"))
-    else {
+    let Some(rest) = (match msg.as_bytes().first() {
+        Some(b'e') => msg.strip_prefix("error TS"),
+        Some(b'w') => msg.strip_prefix("warning TS"),
+        _ => None,
+    }) else {
         return false;
     };
     let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
@@ -4183,29 +4282,39 @@ fn is_tsc_message(msg: &str) -> bool {
     }
     rest[digits..]
         .strip_prefix(": ")
-        .and_then(|s| s.chars().next())
-        .is_some_and(|c| !c.is_whitespace())
+        .is_some_and(starts_with_non_whitespace)
 }
 
 /// Zero-regex slice parser for mypy diagnostics.
+#[cfg(test)]
 fn parse_mypy_diagnostic(line: &str) -> Option<(&str, &str)> {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n')
-        || line.chars().next().is_none_or(char::is_whitespace)
-    {
+    parse_mypy_diagnostic_fast(line, true)
+}
+
+#[inline]
+fn parse_mypy_diagnostic_fast(line: &str, check_newlines: bool) -> Option<(&str, &str)> {
+    if !starts_with_non_whitespace(line) {
+        return None;
+    }
+    if check_newlines && line.bytes().any(|b| b == b'\r' || b == b'\n') {
         return None;
     }
     let mut search_from = 0;
     while let Some(rel) = line[search_from..].find(": ") {
         let sep = search_from + rel;
-        let loc = &line[..sep];
         let msg = &line[sep + 2..];
-        let valid_msg = msg
-            .strip_prefix("error: ")
-            .or_else(|| msg.strip_prefix("warning: "))
-            .and_then(|s| s.chars().next())
-            .is_some_and(|c| !c.is_whitespace());
-        if valid_msg && ends_with_mypy_line_col(loc.as_bytes()) {
-            return Some((loc, msg));
+        let after_sev = match msg.as_bytes().first() {
+            Some(b'e') => msg.strip_prefix("error: "),
+            Some(b'w') => msg.strip_prefix("warning: "),
+            _ => None,
+        };
+        if let Some(after) = after_sev
+            && starts_with_non_whitespace(after)
+        {
+            let loc = &line[..sep];
+            if ends_with_mypy_line_col(loc.as_bytes()) {
+                return Some((loc, msg));
+            }
         }
         search_from = sep + 1;
     }
@@ -4226,12 +4335,21 @@ fn ends_with_mypy_line_col(b: &[u8]) -> bool {
 }
 
 /// Zero-regex slice parser for ESLint stylish problem lines.
+#[cfg(test)]
 fn parse_eslint_problem(line: &str) -> Option<(&str, &str, &str)> {
+    parse_eslint_problem_fast(line, true)
+}
+
+#[inline]
+fn parse_eslint_problem_fast(line: &str, check_newlines: bool) -> Option<(&str, &str, &str)> {
     let b = line.as_bytes();
-    if b.first() != Some(&b' ') || b.iter().any(|&c| c == b'\r' || c == b'\n') {
+    if b.first() != Some(&b' ') {
         return None;
     }
-    let mut i = 0;
+    if check_newlines && b.iter().any(|&c| c == b'\r' || c == b'\n') {
+        return None;
+    }
+    let mut i = 1;
     while i < b.len() && b[i] == b' ' {
         i += 1;
     }
@@ -4261,15 +4379,13 @@ fn parse_eslint_problem(line: &str) -> Option<(&str, &str, &str)> {
         return None;
     }
     let msg = &line[i..];
-    let after_sev = msg
-        .strip_prefix("error  ")
-        .or_else(|| msg.strip_prefix("warning  "))?;
+    let after_sev = match msg.as_bytes().first() {
+        Some(b'e') => msg.strip_prefix("error  ")?,
+        Some(b'w') => msg.strip_prefix("warning  ")?,
+        _ => return None,
+    };
     let after_spaces = after_sev.trim_start_matches(' ');
-    after_spaces
-        .chars()
-        .next()
-        .is_some_and(|c| !c.is_whitespace())
-        .then_some((indent, loc, msg))
+    starts_with_non_whitespace(after_spaces).then_some((indent, loc, msg))
 }
 
 /// Zero-regex slice check for passing Vitest file summary lines.
