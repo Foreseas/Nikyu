@@ -1432,8 +1432,49 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("ls-files") if !has_git_ls_files_raw_flag(&mut args) => Format::GitLsFiles,
         Some("branch") if !has_git_branch_raw_flag(&mut args) => Format::GitBranch,
         Some("tag") if !has_git_tag_raw_flag(&mut args) => Format::GitTag,
+        Some("stash") if is_git_stash_list_compactable(&mut args) => Format::GitStashList,
         _ => Format::Raw,
     }
+}
+
+fn is_git_stash_list_compactable<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    if args.next() != Some("list") {
+        return false;
+    }
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-p" | "--patch"
+                | "--stat"
+                | "--numstat"
+                | "--shortstat"
+                | "--name-only"
+                | "--name-status"
+                | "--format"
+                | "--pretty"
+                | "-z"
+                | "--raw"
+                | "--full-diff"
+                | "-h"
+                | "--help"
+        ) || arg.starts_with("--format=")
+            || arg.starts_with("--pretty=")
+            || arg.starts_with("--stat=")
+            || arg.starts_with("--patch")
+        {
+            return false;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| matches!(b, b'p' | b'z' | b'h'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn has_git_tag_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3754,6 +3795,69 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_stash_list_detection_and_option_guards() {
+        for command in [
+            &["git", "stash", "list"][..],
+            &["git", "-C", "repo", "stash", "list"],
+            &["git", "--git-dir=.git", "stash", "list"],
+            &["git", "--work-tree=.", "stash", "list"],
+            &["git", "--no-pager", "stash", "list"],
+            &["git", "stash", "list", "-n", "20"],
+            &["git", "stash", "list", "--date=short"],
+            &["git", "stash", "list", "--", "-p"],
+            &["git", "stash", "list", "--", "--stat"],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitStashList,
+                "expected GitStashList for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "stash"][..],
+            &["git", "stash", "push"],
+            &["git", "stash", "save", "wip"],
+            &["git", "stash", "pop"],
+            &["git", "stash", "apply"],
+            &["git", "stash", "drop"],
+            &["git", "stash", "clear"],
+            &["git", "stash", "branch", "tmp"],
+            &["git", "stash", "show"],
+            &["git", "stash", "store", "deadbeef"],
+            &["git", "stash", "create"],
+            &["git", "stash", "-h"],
+            &["git", "stash", "--help"],
+            &["git", "stash", "list", "-p"],
+            &["git", "stash", "list", "--patch"],
+            &["git", "stash", "list", "--stat"],
+            &["git", "stash", "list", "--stat=80"],
+            &["git", "stash", "list", "--numstat"],
+            &["git", "stash", "list", "--shortstat"],
+            &["git", "stash", "list", "--name-only"],
+            &["git", "stash", "list", "--name-status"],
+            &["git", "stash", "list", "--format=%gd %s"],
+            &["git", "stash", "list", "--format", "%gd %s"],
+            &["git", "stash", "list", "--pretty=oneline"],
+            &["git", "stash", "list", "--pretty", "fuller"],
+            &["git", "stash", "list", "-z"],
+            &["git", "stash", "list", "--raw"],
+            &["git", "stash", "list", "--full-diff"],
+            &["git", "stash", "list", "-h"],
+            &["git", "stash", "list", "--help"],
+            &["git", "stash", "list", "-np"],
+            &["git", "stash", "list", "-nz"],
+            &["git", "stash", "list", "-nh"],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 

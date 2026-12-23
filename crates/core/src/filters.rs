@@ -914,6 +914,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitLsFiles => return Some(git_ls_files_view(input, policy)),
         Format::GitBranch => return Some(git_branch_view(input, policy)),
         Format::GitTag => return Some(git_tag_view(input, policy)),
+        Format::GitStashList => return Some(git_stash_list_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -4242,6 +4243,96 @@ fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_tag_line(line) == GitTagLine::OmittableTag
+            && !policy.protects(idx + 1, line)
+        {
+            seen_omittable += 1;
+            if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitStashListLine {
+    Empty,
+    Diagnostic,
+    OmittableEntry,
+    Invalid,
+}
+
+fn classify_git_stash_list_line(line: &str) -> GitStashListLine {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
+        return GitStashListLine::Invalid;
+    }
+    if body.is_empty() {
+        return GitStashListLine::Empty;
+    }
+    if is_git_ls_files_diagnostic(body) {
+        return GitStashListLine::Diagnostic;
+    }
+    if body.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return GitStashListLine::Invalid;
+    }
+    let Some(rest) = body.strip_prefix("stash@{") else {
+        return GitStashListLine::Invalid;
+    };
+    let Some((selector, after)) = rest.split_once("}:") else {
+        return GitStashListLine::Invalid;
+    };
+    if selector.is_empty() || after.is_empty() {
+        return GitStashListLine::Invalid;
+    }
+    GitStashListLine::OmittableEntry
+}
+
+fn git_stash_list_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_stash_list_line(line) {
+            GitStashListLine::Invalid => return (input.to_owned(), 0),
+            GitStashListLine::Empty | GitStashListLine::Diagnostic => {}
+            GitStashListLine::OmittableEntry => {
+                total_entries += 1;
+                if !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if classify_git_stash_list_line(line) == GitStashListLine::OmittableEntry
             && !policy.protects(idx + 1, line)
         {
             seen_omittable += 1;

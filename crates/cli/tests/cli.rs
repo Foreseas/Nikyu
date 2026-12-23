@@ -1127,6 +1127,7 @@ fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
         ("git-ls-files", "git/ls-files-large.stdout.txt"),
         ("git-branch", "git/branch-large.stdout.txt"),
         ("git-tag", "git/tag-large.stdout.txt"),
+        ("git-stash-list", "git/stash-list-large.stdout.txt"),
     ] {
         let path = format!("{fixtures}/{name}");
         let original = std::fs::read(&path).unwrap();
