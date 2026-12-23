@@ -903,6 +903,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::PipFreeze => return Some(pip_freeze_view(input, policy)),
         Format::GoList => return Some(go_list_view(input, policy)),
         Format::UvTree => return Some(uv_tree_view(input, policy)),
+        Format::GitLsFiles => return Some(git_ls_files_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -3664,6 +3665,83 @@ fn is_npm_http_ok(line: &str) -> bool {
         }
     }
     true
+}
+
+fn is_git_ls_files_diagnostic(trimmed: &str) -> bool {
+    let lower_prefix = trimmed.as_bytes();
+    let starts_ci = |pat: &[u8]| {
+        lower_prefix.len() >= pat.len() && lower_prefix[..pat.len()].eq_ignore_ascii_case(pat)
+    };
+    starts_ci(b"fatal:")
+        || starts_ci(b"error:")
+        || starts_ci(b"warning:")
+        || starts_ci(b"usage:")
+        || starts_ci(b"hint:")
+}
+
+fn is_clean_git_ls_files_path(line: &str) -> bool {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body.is_empty() {
+        return false;
+    }
+    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
+        return false;
+    }
+    if body.chars().next().is_none_or(char::is_whitespace) {
+        return false;
+    }
+    if is_git_ls_files_diagnostic(body) {
+        return false;
+    }
+    true
+}
+
+fn git_ls_files_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_clean = 0usize;
+    let mut has_path_marker = false;
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        // Defense in depth: NUL-delimited (-z) or tab-delimited (--stage/-t/--eol) output stays raw.
+        if line.bytes().any(|b| b == 0 || b == b'\t') {
+            return (input.to_owned(), 0);
+        }
+        if is_clean_git_ls_files_path(line) && !policy.protects(idx + 1, line) {
+            total_clean += 1;
+            if !has_path_marker && (line.contains('/') || line.contains('.')) {
+                has_path_marker = true;
+            }
+        }
+    }
+
+    if !has_path_marker || total_clean <= HEAD_ROWS + TAIL_ROWS {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut seen_clean = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_clean_git_ls_files_path(line) && !policy.protects(idx + 1, line) {
+            seen_clean += 1;
+            if seen_clean <= HEAD_ROWS || seen_clean > total_clean - TAIL_ROWS {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
 }
 
 #[cfg(test)]

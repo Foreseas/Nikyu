@@ -1425,12 +1425,54 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
     if subcommand == Some("show") && args.any(|arg| !arg.starts_with('-') && arg.contains(':')) {
         return Format::Raw;
     }
+    if subcommand == Some("ls-files") && has_git_ls_files_raw_flag(args) {
+        return Format::Raw;
+    }
     match subcommand {
         Some("status") => Format::GitStatus,
         Some("diff") => Format::GitDiff,
         Some("log" | "show") => Format::GitLog,
+        Some("ls-files") => Format::GitLsFiles,
         _ => Format::Raw,
     }
+}
+
+fn has_git_ls_files_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-z" | "-s"
+                | "--stage"
+                | "--debug"
+                | "--eol"
+                | "--format"
+                | "-t"
+                | "-v"
+                | "-f"
+                | "-k"
+                | "--killed"
+                | "-u"
+                | "--unmerged"
+                | "--resolve-undo"
+                | "-h"
+                | "--help"
+        ) || arg.starts_with("--format=")
+        {
+            return true;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short
+                .bytes()
+                .any(|b| matches!(b, b'z' | b's' | b't' | b'v' | b'f' | b'k' | b'u' | b'h'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// The module after `-m` (also `-mpytest`), skipping interpreter options and,
@@ -3501,6 +3543,50 @@ mod tests {
         ];
         for &(command, expected) in cases {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_ls_files_detection_and_structured_output_guards() {
+        for command in [
+            &["git", "ls-files"][..],
+            &["git", "-C", "repo", "ls-files"],
+            &["git", "--git-dir", ".git", "--work-tree", ".", "ls-files"],
+            &[
+                "git",
+                "--git-dir=.git",
+                "--no-pager",
+                "ls-files",
+                "--cached",
+            ],
+            &["git", "ls-files", "-o", "--exclude-standard"],
+            &["git", "ls-files", "--deduplicate", "src/"],
+            &["git", "ls-files", "--", "-s"],
+            &["env", "LC_ALL=C", "git", "-C", "app", "ls-files"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::GitLsFiles, "{command:?}");
+        }
+        for command in [
+            &["git", "ls-files", "-z"][..],
+            &["git", "ls-files", "-s"],
+            &["git", "ls-files", "--stage"],
+            &["git", "ls-files", "--debug"],
+            &["git", "ls-files", "--eol"],
+            &["git", "ls-files", "--format", "%(path)"],
+            &["git", "ls-files", "--format=%(objectmode) %(path)"],
+            &["git", "ls-files", "-t"],
+            &["git", "ls-files", "-v"],
+            &["git", "ls-files", "-f"],
+            &["git", "ls-files", "-k"],
+            &["git", "ls-files", "--killed"],
+            &["git", "ls-files", "-u"],
+            &["git", "ls-files", "--unmerged"],
+            &["git", "ls-files", "--resolve-undo"],
+            &["git", "ls-files", "-sz"],
+            &["git", "ls-files", "-cs"],
+            &["git", "ls-files", "--help"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
         }
     }
 }
