@@ -81,8 +81,14 @@ enum Commands {
     Read {
         handle: String,
         /// One-based inclusive range, e.g. 80:130.
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["head", "tail"])]
         lines: Option<String>,
+        /// Recover only the first N lines (1-based).
+        #[arg(long, conflicts_with_all = ["lines", "tail"])]
+        head: Option<usize>,
+        /// Recover only the last N lines (1-based).
+        #[arg(long, conflicts_with_all = ["lines", "head"])]
+        tail: Option<usize>,
         /// Filter recovered lines by a regular expression (prints 1-based line numbers).
         #[arg(long)]
         grep: Option<String>,
@@ -339,29 +345,57 @@ fn execute(cli: Cli) -> Result<i32> {
         Commands::Read {
             handle,
             lines,
+            head,
+            tail,
             grep,
             context,
             ignore_case,
             max_bytes,
         } => {
+            ensure!(head != Some(0), "--head must be at least 1");
+            ensure!(tail != Some(0), "--tail must be at least 1");
             let range = lines.as_deref().map(parse_lines).transpose()?;
-            let original = ctx
-                .open_store()?
-                .read(&handle)
-                .map_err(|e| explain_busy(e, "original not read; retry"))?;
-            let content = match range {
-                Some((start, end)) => {
-                    let content = nikyu_store::lines(&original, start, end)
-                        .with_context(|| format!("--lines {start}:{end} is out of range"))?;
-                    let last = original.split_inclusive('\n').count();
-                    if end > last {
-                        nikyu_store::warn!(
-                            "--lines {start}:{end} ends after the last line; returned lines {start}:{last}"
-                        );
-                    }
-                    content
+            let (content, start_line) = if let Some(count) = head {
+                let slice = ctx
+                    .open_store()?
+                    .read_head(&handle, count, max_bytes)
+                    .map_err(|e| explain_busy(e, "original not read; retry"))?;
+                if slice.truncated {
+                    nikyu_store::warn!(
+                        "--head {count} output truncated to {max_bytes} bytes; increase --max-bytes for more"
+                    );
                 }
-                None => original,
+                (slice.text, slice.start_line)
+            } else if let Some(count) = tail {
+                let slice = ctx
+                    .open_store()?
+                    .read_tail(&handle, count, max_bytes)
+                    .map_err(|e| explain_busy(e, "original not read; retry"))?;
+                if slice.truncated {
+                    nikyu_store::warn!(
+                        "--tail {count} output truncated to {max_bytes} bytes; increase --max-bytes for more"
+                    );
+                }
+                (slice.text, slice.start_line)
+            } else {
+                let original = ctx
+                    .open_store()?
+                    .read(&handle)
+                    .map_err(|e| explain_busy(e, "original not read; retry"))?;
+                match range {
+                    Some((start, end)) => {
+                        let content = nikyu_store::lines(&original, start, end)
+                            .with_context(|| format!("--lines {start}:{end} is out of range"))?;
+                        let last = original.split_inclusive('\n').count();
+                        if end > last {
+                            nikyu_store::warn!(
+                                "--lines {start}:{end} ends after the last line; returned lines {start}:{last}"
+                            );
+                        }
+                        (content, start)
+                    }
+                    None => (original, 1),
+                }
             };
             let output = if let Some(pattern) = grep.as_deref() {
                 let res = nikyu_core::grep(
@@ -370,7 +404,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     nikyu_core::GrepOptions {
                         ignore_case,
                         context: context.unwrap_or(0),
-                        start_line: range.map_or(1, |(start, _)| start),
+                        start_line,
                         max_bytes,
                     },
                 )
@@ -387,7 +421,7 @@ fn execute(cli: Cli) -> Result<i32> {
             } else {
                 ensure!(
                     content.len() <= max_bytes,
-                    "source exceeds max-bytes; request --lines START:END or increase --max-bytes"
+                    "source exceeds max-bytes; request --lines START:END, --head N, --tail N, or increase --max-bytes"
                 );
                 content
             };

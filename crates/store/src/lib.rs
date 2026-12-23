@@ -4,8 +4,9 @@ use nikyu_core::{Compacted, Report};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -606,9 +607,9 @@ impl Store {
         Ok(())
     }
 
-    pub fn read(&self, id: &str) -> Result<String> {
-        ensure!(valid_handle(id), "invalid source handle");
-        let _lock = self.lock()?;
+    /// Validate handle, load unexpired archived metadata, and open the regular source file.
+    /// Caller must hold the session lock.
+    fn open_source_locked(&self, id: &str) -> Result<(Record, File)> {
         let metadata = self.dir.join(format!("{id}.json"));
         let quarantined = || -> Result<bool> {
             let prefix = format!("{id}.json.corrupt-");
@@ -650,10 +651,16 @@ impl Store {
         ensure!(record.archived, "unchanged output has no archived original");
         let path = self.dir.join(format!("{id}.txt"));
         regular_file(&path)?;
+        let file = File::open(path)?;
+        Ok((record, file))
+    }
+
+    pub fn read(&self, id: &str) -> Result<String> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
         let mut bytes = Vec::new();
-        File::open(path)?
-            .take(MAX_SOURCE_BYTES + 1)
-            .read_to_end(&mut bytes)?;
+        file.take(MAX_SOURCE_BYTES + 1).read_to_end(&mut bytes)?;
         ensure!(
             bytes.len() as u64 <= MAX_SOURCE_BYTES,
             "archived source exceeds size limit"
@@ -664,6 +671,34 @@ impl Store {
             "original failed SHA-256 integrity check"
         );
         Ok(original)
+    }
+
+    /// Stream the first `count` lines of an archived original without loading the
+    /// whole file into memory, while still verifying the full-file SHA-256 digest
+    /// and size bound.
+    pub fn read_head(&self, id: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
+        ensure!(count > 0, "head line count must be positive");
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
+        let mut hashing = HashingReader::new(file, MAX_SOURCE_BYTES);
+        let slice = head_reader(&mut hashing, count, max_bytes)?;
+        hashing.verify(&record.sha256)?;
+        Ok(slice)
+    }
+
+    /// Stream the last `count` lines of an archived original using a bounded ring
+    /// buffer (at most `max_bytes` buffered), while verifying the full-file SHA-256
+    /// digest and size bound.
+    pub fn read_tail(&self, id: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
+        ensure!(count > 0, "tail line count must be positive");
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
+        let mut hashing = HashingReader::new(file, MAX_SOURCE_BYTES);
+        let slice = tail_reader(&mut hashing, count, max_bytes)?;
+        hashing.verify(&record.sha256)?;
+        Ok(slice)
     }
 
     /// List active (unexpired) records in this session, newest first.
@@ -937,6 +972,295 @@ pub fn lines(text: &str, start: usize, end: usize) -> Result<String> {
     Ok(selected)
 }
 
+/// Bounded slice of leading or trailing lines produced by [`head_reader`],
+/// [`tail_reader`], [`Store::read_head`], or [`Store::read_tail`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LineSlice {
+    /// Selected UTF-8 text preserving exact original line endings.
+    pub text: String,
+    /// One-based line number of the first line in `text` (1 when empty).
+    pub start_line: usize,
+    /// True when the slice was capped by `max_bytes`.
+    pub truncated: bool,
+}
+
+struct HashingReader<R> {
+    inner: R,
+    hasher: Sha256,
+    seen: u64,
+    limit: u64,
+}
+
+impl<R: Read> HashingReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            seen: 0,
+            limit,
+        }
+    }
+
+    fn verify(mut self, expected_sha256: &str) -> Result<()> {
+        let mut scratch = [0u8; 64 * 1024];
+        loop {
+            let n = self.read(&mut scratch)?;
+            if n == 0 {
+                break;
+            }
+        }
+        ensure!(
+            self.seen <= self.limit,
+            "archived source exceeds size limit"
+        );
+        let digest = format!("{:x}", self.hasher.finalize());
+        ensure!(
+            digest == expected_sha256,
+            "original failed SHA-256 integrity check"
+        );
+        Ok(())
+    }
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n > 0 {
+            self.seen = self.seen.saturating_add(n as u64);
+            if self.seen > self.limit {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "archived source exceeds size limit",
+                ));
+            }
+            self.hasher.update(&buf[..n]);
+        }
+        Ok(n)
+    }
+}
+
+/// Stream the first `count` lines from `reader`, preserving exact bytes/newlines
+/// and bounding buffered output to `max_bytes` on a valid UTF-8 boundary.
+pub fn head_reader<R: Read>(reader: R, count: usize, max_bytes: usize) -> Result<LineSlice> {
+    ensure!(count > 0, "head line count must be positive");
+    let mut br = BufReader::new(reader);
+    let mut out = Vec::new();
+    let mut lines = 0usize;
+    let mut truncated = false;
+
+    loop {
+        let buf = br.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        if max_bytes == 0 {
+            truncated = true;
+            break;
+        }
+        let mut consumed = 0usize;
+        while consumed < buf.len() && lines < count {
+            let rem = &buf[consumed..];
+            let seg_len = rem
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(rem.len(), |i| i + 1);
+            let seg = &rem[..seg_len];
+            let space = max_bytes - out.len();
+            if seg.len() <= space {
+                out.extend_from_slice(seg);
+                consumed += seg_len;
+                if seg.ends_with(b"\n") {
+                    lines += 1;
+                }
+            } else {
+                out.extend_from_slice(&seg[..space]);
+                consumed += space;
+                truncated = true;
+                break;
+            }
+        }
+        br.consume(consumed);
+        if truncated || lines >= count {
+            break;
+        }
+    }
+
+    let text = match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            if truncated && utf8_err.error_len().is_none() {
+                let valid = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).context("original is not UTF-8")?
+            } else {
+                return Err(err).context("original is not UTF-8");
+            }
+        }
+    };
+
+    Ok(LineSlice {
+        text,
+        start_line: 1,
+        truncated,
+    })
+}
+
+/// Keep a suffix of `bytes` of at most `max_bytes` bytes, advancing past any
+/// leading UTF-8 continuation bytes so the suffix begins on a valid character
+/// boundary.
+fn trim_utf8_suffix(bytes: &mut Vec<u8>, max_bytes: usize) {
+    if bytes.len() > max_bytes {
+        let mut start = bytes.len() - max_bytes;
+        while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+        bytes.drain(..start);
+    } else {
+        let mut start = 0;
+        while start < bytes.len() && (bytes[start] & 0b1100_0000) == 0b1000_0000 {
+            start += 1;
+        }
+        if start > 0 {
+            bytes.drain(..start);
+        }
+    }
+}
+
+/// Stream the last `count` lines from `reader` using a bounded ring buffer
+/// capped at `max_bytes`, preserving exact bytes/newlines and computing the
+/// original one-based `start_line`.
+pub fn tail_reader<R: Read>(reader: R, count: usize, max_bytes: usize) -> Result<LineSlice> {
+    ensure!(count > 0, "tail line count must be positive");
+    let mut br = BufReader::new(reader);
+    let mut ring: VecDeque<Vec<u8>> = VecDeque::with_capacity(count.min(1024));
+    let mut buffered_bytes = 0usize;
+    let mut total_lines = 0usize;
+    let mut truncated = false;
+    let mut cur_line: Vec<u8> = Vec::new();
+    let mut cur_truncated = false;
+    let mut saw_any_byte = false;
+
+    let push_line = |ring: &mut VecDeque<Vec<u8>>,
+                     buffered_bytes: &mut usize,
+                     total_lines: &mut usize,
+                     truncated: &mut bool,
+                     mut line: Vec<u8>,
+                     was_trimmed: bool| {
+        *total_lines += 1;
+        if max_bytes == 0 {
+            *truncated = true;
+            return;
+        }
+        if was_trimmed || line.len() > max_bytes {
+            trim_utf8_suffix(&mut line, max_bytes);
+            *truncated = true;
+        }
+        if ring.len() == count
+            && let Some(old) = ring.pop_front()
+        {
+            *buffered_bytes -= old.len();
+        }
+        *buffered_bytes += line.len();
+        ring.push_back(line);
+        while *buffered_bytes > max_bytes && ring.len() > 1 {
+            if let Some(old) = ring.pop_front() {
+                *buffered_bytes -= old.len();
+                *truncated = true;
+            }
+        }
+    };
+
+    let cur_cap = max_bytes.saturating_add(4);
+
+    loop {
+        let buf = br.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        saw_any_byte = true;
+        let mut offset = 0usize;
+        while offset < buf.len() {
+            let rem = &buf[offset..];
+            if let Some(nl) = rem.iter().position(|&b| b == b'\n') {
+                let seg = &rem[..=nl];
+                if max_bytes > 0 {
+                    cur_line.extend_from_slice(seg);
+                    if cur_line.len() > cur_cap {
+                        let drop = cur_line.len() - cur_cap;
+                        cur_line.drain(..drop);
+                        cur_truncated = true;
+                    }
+                }
+                let finished = std::mem::take(&mut cur_line);
+                let was_trimmed = std::mem::replace(&mut cur_truncated, false);
+                push_line(
+                    &mut ring,
+                    &mut buffered_bytes,
+                    &mut total_lines,
+                    &mut truncated,
+                    finished,
+                    was_trimmed,
+                );
+                offset += nl + 1;
+            } else {
+                if max_bytes > 0 {
+                    cur_line.extend_from_slice(rem);
+                    if cur_line.len() > cur_cap {
+                        let drop = cur_line.len() - cur_cap;
+                        cur_line.drain(..drop);
+                        cur_truncated = true;
+                    }
+                }
+                offset = buf.len();
+            }
+        }
+        br.consume(offset);
+    }
+
+    if !cur_line.is_empty() || (max_bytes == 0 && saw_any_byte && total_lines == 0) {
+        let finished = std::mem::take(&mut cur_line);
+        let was_trimmed = std::mem::replace(&mut cur_truncated, false);
+        push_line(
+            &mut ring,
+            &mut buffered_bytes,
+            &mut total_lines,
+            &mut truncated,
+            finished,
+            was_trimmed,
+        );
+    }
+
+    let mut text = String::with_capacity(buffered_bytes);
+    for line in &ring {
+        let s = std::str::from_utf8(line).context("original is not UTF-8")?;
+        text.push_str(s);
+    }
+
+    let start_line = if ring.is_empty() {
+        1
+    } else {
+        total_lines - ring.len() + 1
+    };
+
+    Ok(LineSlice {
+        text,
+        start_line,
+        truncated,
+    })
+}
+
+/// Select the first `count` lines of `text`, bounded to `max_bytes`.
+pub fn head_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
+    head_reader(text.as_bytes(), count, max_bytes)
+}
+
+/// Select the last `count` lines of `text`, bounded to `max_bytes`.
+pub fn tail_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
+    tail_reader(text.as_bytes(), count, max_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1118,5 +1442,110 @@ mod tests {
         assert_eq!(entries[1].format, nikyu_core::Format::Logs);
         assert_eq!(entries[1].original_bytes, input.len());
         assert!(entries[1].omitted_lines > 0);
+    }
+
+    #[test]
+    fn head_and_tail_handle_empty_overflow_crlf_and_byte_truncation() {
+        // Empty input
+        let h = head_lines("", 5, 1024).unwrap();
+        assert_eq!(
+            h,
+            LineSlice {
+                text: String::new(),
+                start_line: 1,
+                truncated: false
+            }
+        );
+        let t = tail_lines("", 5, 1024).unwrap();
+        assert_eq!(
+            t,
+            LineSlice {
+                text: String::new(),
+                start_line: 1,
+                truncated: false
+            }
+        );
+
+        // Zero count rejected
+        assert!(head_lines("a\n", 0, 1024).is_err());
+        assert!(tail_lines("a\n", 0, 1024).is_err());
+
+        // CRLF + no trailing newline + N > total_lines
+        let crlf = "one\r\ntwo\r\nthree";
+        let h_all = head_lines(crlf, 10, 1024).unwrap();
+        assert_eq!(h_all.text, crlf);
+        assert_eq!(h_all.start_line, 1);
+        assert!(!h_all.truncated);
+
+        let h_two = head_lines(crlf, 2, 1024).unwrap();
+        assert_eq!(h_two.text, "one\r\ntwo\r\n");
+        assert_eq!(h_two.start_line, 1);
+        assert!(!h_two.truncated);
+
+        let t_two = tail_lines(crlf, 2, 1024).unwrap();
+        assert_eq!(t_two.text, "two\r\nthree");
+        assert_eq!(t_two.start_line, 2);
+        assert!(!t_two.truncated);
+
+        let t_all = tail_lines(crlf, 10, 1024).unwrap();
+        assert_eq!(t_all.text, crlf);
+        assert_eq!(t_all.start_line, 1);
+        assert!(!t_all.truncated);
+
+        // Byte-limit truncation on UTF-8 boundary (multi-byte char 'é' is 2 bytes)
+        let utf8 = "café\nsecond\nthird\n";
+        let h_trunc = head_lines(utf8, 5, 4).unwrap();
+        assert!(h_trunc.truncated);
+        assert_eq!(h_trunc.text, "caf");
+        assert_eq!(h_trunc.start_line, 1);
+
+        let t_trunc = tail_lines("line1\nline2\nline3\nline4\n", 4, 12).unwrap();
+        assert!(t_trunc.truncated);
+        assert_eq!(t_trunc.text, "line3\nline4\n");
+        assert_eq!(t_trunc.start_line, 3);
+
+        // Single line longer than max_bytes in tail_reader stays bounded and valid UTF-8
+        let long_line = format!("{}ééé\n", "x".repeat(50));
+        let t_single = tail_lines(&long_line, 1, 6).unwrap();
+        assert!(t_single.truncated);
+        assert!(t_single.text.len() <= 6);
+        assert_eq!(t_single.text, "éé\n");
+        assert_eq!(t_single.start_line, 1);
+    }
+
+    #[test]
+    fn store_read_head_and_tail_verify_sha256_and_stream_correctly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "head-tail").unwrap();
+        let mut input = String::from("INFO line 01\nINFO line 02\n");
+        for _ in 0..58 {
+            input.push_str("INFO heartbeat ok\n");
+        }
+        input.push_str("ERROR final failure\n");
+        let id = handle();
+        let compacted = nikyu_core::compact(
+            &input,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &id,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&id, &input, &compacted).unwrap();
+
+        let h = store.read_head(&id, 2, 1024).unwrap();
+        assert_eq!(h.text, "INFO line 01\nINFO line 02\n");
+        assert_eq!(h.start_line, 1);
+        assert!(!h.truncated);
+
+        let t = store.read_tail(&id, 2, 1024).unwrap();
+        assert_eq!(t.text, "INFO heartbeat ok\nERROR final failure\n");
+        assert_eq!(t.start_line, 60);
+        assert!(!t.truncated);
+
+        // Corrupt archived .txt -> both read_head and read_tail fail SHA-256 check
+        let txt_path = store.dir.join(format!("{id}.txt"));
+        fs::write(&txt_path, input.replace("final", "tampered")).unwrap();
+        assert!(store.read_head(&id, 2, 1024).is_err());
+        assert!(store.read_tail(&id, 2, 1024).is_err());
     }
 }

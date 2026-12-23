@@ -1757,3 +1757,83 @@ fn cli_list_shows_handles_with_limit_and_json() {
     assert_eq!(log_entry["archived"], true);
     assert!(log_entry["omitted_lines"].as_u64().unwrap() > 0);
 }
+
+#[test]
+fn read_head_and_tail_support_streaming_truncation_grep_and_reject_conflicts() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::from("INFO item 01\nINFO item 02\n");
+    for _ in 0..48 {
+        input.push_str("INFO heartbeat ok\n");
+    }
+    input.push_str("ERROR final boom\n");
+    let log_path = root.path().join("app.log");
+    std::fs::write(&log_path, &input).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    let handle = parsed["source"].as_str().unwrap().to_owned();
+
+    // --head 2
+    let head = nikyu(root.path())
+        .args(["read", &handle, "--head", "2"])
+        .output()
+        .unwrap();
+    assert!(head.status.success());
+    assert_eq!(
+        String::from_utf8(head.stdout).unwrap(),
+        "INFO item 01\nINFO item 02\n"
+    );
+
+    // --tail 2
+    let tail = nikyu(root.path())
+        .args(["read", &handle, "--tail", "2"])
+        .output()
+        .unwrap();
+    assert!(tail.status.success());
+    assert_eq!(
+        String::from_utf8(tail.stdout).unwrap(),
+        "INFO heartbeat ok\nERROR final boom\n"
+    );
+
+    // --tail 3 --grep ERROR preserves original 1-based line number (51)
+    let tail_grep = nikyu(root.path())
+        .args(["read", &handle, "--tail", "3", "--grep", "ERROR"])
+        .output()
+        .unwrap();
+    assert!(tail_grep.status.success());
+    assert_eq!(
+        String::from_utf8(tail_grep.stdout).unwrap(),
+        "51:ERROR final boom\n"
+    );
+
+    // --head with small --max-bytes truncates cleanly and warns on stderr
+    let trunc = nikyu(root.path())
+        .args(["read", &handle, "--head", "10", "--max-bytes", "15"])
+        .output()
+        .unwrap();
+    assert!(trunc.status.success());
+    assert_eq!(trunc.stdout.len(), 15);
+    assert!(String::from_utf8_lossy(&trunc.stderr).contains("truncated"));
+
+    // Conflicts and zero values fail cleanly
+    for args in [
+        vec!["read", &handle, "--head", "0"],
+        vec!["read", &handle, "--tail", "0"],
+        vec!["read", &handle, "--head", "2", "--tail", "2"],
+        vec!["read", &handle, "--head", "2", "--lines", "1:5"],
+        vec!["read", &handle, "--tail", "2", "--lines", "1:5"],
+    ] {
+        let out = nikyu(root.path()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+    }
+}

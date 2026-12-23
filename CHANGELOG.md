@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `nikyu read --head N` / `--tail N` and MCP `nikyu_read` / `nikyu_file` `head_lines` / `tail_lines` parameters for streaming, memory-bounded recovery of leading or trailing lines with original 1-based line numbers (combinable with `grep`, verifying SHA-256 on stored handles).
+
 - New `unittest` format and `run` auto-detection for `python -m unittest` (`python`, `python3`, `py`, including leading interpreter flags and wrappers): omits verbose passing test lines (`... ok`) while preserving failures, errors, skips, expected failures, full tracebacks and summaries.
 
 - `nikyu list [--limit N] [--json]` (backed by `Store::list`) and MCP `nikyu_list` list active session handles newest first with size, format and archive metadata while safely ignoring corrupt or foreign files.
