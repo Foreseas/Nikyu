@@ -920,6 +920,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitWorktreeList => return Some(git_worktree_list_view(input, policy)),
         Format::GitRemote => return Some(git_remote_view(input, policy)),
         Format::GitShortlog => return Some(git_shortlog_view(input, policy)),
+        Format::GitLsTree => return Some(git_ls_tree_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -5910,6 +5911,182 @@ fn git_remote_view(input: &str, policy: &Policy) -> (String, usize) {
                 }
             }
             GitRemoteLine::PriorityEntry | GitRemoteLine::Empty | GitRemoteLine::Diagnostic => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitLsTreeLine {
+    Empty,
+    Diagnostic,
+    Entry,
+    Invalid,
+}
+
+#[inline]
+fn classify_git_ls_tree_line(line: &str) -> GitLsTreeLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitLsTreeLine::Empty;
+    }
+    if has_ctrl_except_tab(body) {
+        return GitLsTreeLine::Invalid;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitLsTreeLine::Diagnostic;
+    }
+    let Some(tab_pos) = body.iter().position(|&b| b == b'\t') else {
+        return GitLsTreeLine::Invalid;
+    };
+    let header = &body[..tab_pos];
+    let path = &body[tab_pos + 1..];
+    if path.is_empty() {
+        return GitLsTreeLine::Invalid;
+    }
+    // Standard format: <6-digit octal mode> (blob|tree|commit) <40|64 hex oid>[ <size>]	<path>
+    if header.len() < 7
+        || !header[..6].iter().all(|&b| (b'0'..=b'7').contains(&b))
+        || header[6] != b' '
+    {
+        return GitLsTreeLine::Invalid;
+    }
+    let rest = &header[7..];
+    let after_type = if let Some(after) = rest.strip_prefix(b"blob ") {
+        after
+    } else if let Some(after) = rest.strip_prefix(b"tree ") {
+        after
+    } else if let Some(after) = rest.strip_prefix(b"commit ") {
+        after
+    } else {
+        return GitLsTreeLine::Invalid;
+    };
+    let oid_len = after_type
+        .iter()
+        .take_while(|b| b.is_ascii_hexdigit())
+        .count();
+    if oid_len != 40 && oid_len != 64 {
+        return GitLsTreeLine::Invalid;
+    }
+    let tail = &after_type[oid_len..];
+    if tail.is_empty() {
+        return GitLsTreeLine::Entry;
+    }
+    if tail[0] != b' ' {
+        return GitLsTreeLine::Invalid;
+    }
+    let mut i = 1;
+    while i < tail.len() && tail[i] == b' ' {
+        i += 1;
+    }
+    let size_part = &tail[i..];
+    if size_part == b"-" || (!size_part.is_empty() && size_part.iter().all(|b| b.is_ascii_digit()))
+    {
+        GitLsTreeLine::Entry
+    } else {
+        GitLsTreeLine::Invalid
+    }
+}
+
+fn git_ls_tree_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_ls_tree_line(line) {
+            GitLsTreeLine::Invalid => return (input.to_owned(), 0),
+            GitLsTreeLine::Empty | GitLsTreeLine::Diagnostic => {}
+            GitLsTreeLine::Entry => {
+                total_entries += 1;
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_ls_tree_line(line) {
+            GitLsTreeLine::Entry if !has_policy || !policy.protects(idx + 1, line) => {
+                seen_omittable += 1;
+                if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                    out.push_str(line);
+                } else {
+                    omitted += 1;
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn git_ls_tree_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_ls_tree_line(line) {
+            GitLsTreeLine::Invalid => return (input.to_owned(), 0),
+            GitLsTreeLine::Entry => {
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    if flushed_after_tail {
+                        return git_ls_tree_view_two_pass(input, policy, has_policy);
+                    }
+                    if head_kept < HEAD_ROWS {
+                        head_kept += 1;
+                        out.push_str(line);
+                    } else if tail.push(line) {
+                        omitted += 1;
+                    }
+                } else {
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                }
+            }
+            GitLsTreeLine::Empty | GitLsTreeLine::Diagnostic => {
                 if tail.len > 0 {
                     tail.flush_to(&mut out);
                     flushed_after_tail = true;

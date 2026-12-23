@@ -1440,8 +1440,31 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("worktree") if is_git_worktree_list_compactable(&mut args) => Format::GitWorktreeList,
         Some("remote") if is_git_remote_verbose_compactable(&mut args) => Format::GitRemote,
         Some("shortlog") if is_git_shortlog_summary_compactable(&mut args) => Format::GitShortlog,
+        Some("ls-tree") if !has_git_ls_tree_raw_flag(&mut args) => Format::GitLsTree,
         _ => Format::Raw,
     }
+}
+
+fn has_git_ls_tree_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-z" | "--name-only" | "--name-status" | "--object-only" | "-h" | "--help" | "--format"
+        ) || arg.starts_with("--format=")
+        {
+            return true;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| matches!(b, b'z' | b'h'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_git_shortlog_summary_compactable<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3947,6 +3970,55 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_ls_tree_detection_and_option_guards() {
+        for command in [
+            &["git", "ls-tree", "HEAD"][..],
+            &["git", "ls-tree", "-r", "HEAD"][..],
+            &["git", "ls-tree", "-r", "-l", "HEAD"][..],
+            &["git", "ls-tree", "-rt", "--long", "HEAD", "src/"][..],
+            &["git", "ls-tree", "-r", "HEAD", "--", "--format=%(path)"][..],
+            &["git", "ls-tree", "-r", "HEAD", "--", "--name-only"][..],
+            &["git", "ls-tree", "-r", "HEAD", "--", "-h"][..],
+            &["git", "-C", "repo", "ls-tree", "-r", "HEAD"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "ls-tree",
+                "-r",
+                "HEAD",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitLsTree,
+                "expected GitLsTree for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "ls-tree", "-z", "HEAD"][..],
+            &["git", "ls-tree", "-rz", "HEAD"][..],
+            &["git", "ls-tree", "-zr", "HEAD"][..],
+            &["git", "ls-tree", "-h"][..],
+            &["git", "ls-tree", "-rh", "HEAD"][..],
+            &["git", "ls-tree", "--help"][..],
+            &["git", "ls-tree", "--name-only", "HEAD"][..],
+            &["git", "ls-tree", "--name-status", "HEAD"][..],
+            &["git", "ls-tree", "--object-only", "HEAD"][..],
+            &["git", "ls-tree", "--format=%(path)", "HEAD"][..],
+            &["git", "ls-tree", "--format", "%(path)", "HEAD"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 
