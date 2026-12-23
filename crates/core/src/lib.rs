@@ -53,6 +53,7 @@ pub enum Format {
     GitBranch,
     GitTag,
     GitStashList,
+    GitReflog,
 }
 
 impl Format {
@@ -92,6 +93,7 @@ impl Format {
         Self::GitBranch,
         Self::GitTag,
         Self::GitStashList,
+        Self::GitReflog,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -131,6 +133,7 @@ impl Format {
             Self::GitBranch => "git-branch",
             Self::GitTag => "git-tag",
             Self::GitStashList => "git-stash-list",
+            Self::GitReflog => "git-reflog",
         }
     }
 

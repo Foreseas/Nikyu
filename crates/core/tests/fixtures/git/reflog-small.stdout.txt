@@ -1,0 +1,6 @@
+49e3fb6 HEAD@{0}: commit: commit 6
+bf3d401 HEAD@{1}: commit: commit 5
+f441ca0 HEAD@{2}: commit: commit 4
+87e3958 HEAD@{3}: commit: commit 3
+672004c HEAD@{4}: commit: commit 2
+19609b9 HEAD@{5}: commit (initial): commit 1

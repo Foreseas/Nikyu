@@ -1433,8 +1433,54 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("branch") if !has_git_branch_raw_flag(&mut args) => Format::GitBranch,
         Some("tag") if !has_git_tag_raw_flag(&mut args) => Format::GitTag,
         Some("stash") if is_git_stash_list_compactable(&mut args) => Format::GitStashList,
+        Some("reflog") if is_git_reflog_compactable(&mut args) => Format::GitReflog,
         _ => Format::Raw,
     }
+}
+
+fn is_git_reflog_compactable<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut args = args.peekable();
+    match args.peek().copied() {
+        Some("expire" | "delete" | "exists" | "list" | "drop") => return false,
+        Some("show") => {
+            args.next();
+        }
+        _ => {}
+    }
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "-p" | "--patch"
+                | "--stat"
+                | "--numstat"
+                | "--shortstat"
+                | "--name-only"
+                | "--name-status"
+                | "--format"
+                | "--pretty"
+                | "-z"
+                | "--raw"
+                | "--full-diff"
+                | "-h"
+                | "--help"
+        ) || arg.starts_with("--format=")
+            || arg.starts_with("--pretty=")
+            || arg.starts_with("--stat=")
+            || arg.starts_with("--patch")
+        {
+            return false;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| matches!(b, b'p' | b'z' | b'h'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_git_stash_list_compactable<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
@@ -3795,6 +3841,69 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_reflog_detection_and_option_guards() {
+        for command in [
+            &["git", "reflog"][..],
+            &["git", "reflog", "show"],
+            &["git", "reflog", "show", "HEAD"],
+            &["git", "reflog", "main"],
+            &["git", "-C", "repo", "reflog"],
+            &["git", "--git-dir=.git", "reflog", "show"],
+            &["git", "--work-tree=.", "reflog"],
+            &["git", "--no-pager", "reflog"],
+            &["git", "reflog", "-n", "20"],
+            &["git", "reflog", "show", "--date=short"],
+            &["git", "reflog", "--", "-p"],
+            &["git", "reflog", "show", "--", "--stat"],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitReflog,
+                "expected GitReflog for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "reflog", "expire", "--all"][..],
+            &["git", "reflog", "delete", "HEAD@{0}"],
+            &["git", "reflog", "exists", "HEAD"],
+            &["git", "reflog", "list"],
+            &["git", "reflog", "drop", "HEAD"],
+            &["git", "reflog", "-p"],
+            &["git", "reflog", "--patch"],
+            &["git", "reflog", "--stat"],
+            &["git", "reflog", "--stat=80"],
+            &["git", "reflog", "--numstat"],
+            &["git", "reflog", "--shortstat"],
+            &["git", "reflog", "--name-only"],
+            &["git", "reflog", "--name-status"],
+            &["git", "reflog", "--format=%gd %gs"],
+            &["git", "reflog", "--format", "%gd %gs"],
+            &["git", "reflog", "--pretty=oneline"],
+            &["git", "reflog", "--pretty", "fuller"],
+            &["git", "reflog", "-z"],
+            &["git", "reflog", "--raw"],
+            &["git", "reflog", "--full-diff"],
+            &["git", "reflog", "-h"],
+            &["git", "reflog", "--help"],
+            &["git", "reflog", "-np"],
+            &["git", "reflog", "-nz"],
+            &["git", "reflog", "-nh"],
+            &["git", "reflog", "show", "-p"],
+            &["git", "reflog", "show", "--stat"],
+            &["git", "reflog", "show", "--format=%h %s"],
+            &["git", "reflog", "show", "--help"],
+            &["git", "reflog", "show", "-np"],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 
