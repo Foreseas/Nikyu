@@ -79,7 +79,7 @@ Use `--session NAME` consistently when sharing a session between commands. `NIKY
 | Token encoding | `--tokenizer` | | `cl100k_base` (also `o200k_base`, `estimate`) |
 | Original retention | `--ttl-seconds` | | 86400 (24 h) |
 | Session disk quota | `--quota-bytes` | | 134217728 (128 MiB) |
-| Output format (compact) | `--format` | | `raw` (also `cargo`, `pytest`, `vitest`, `logs`, `ruff`, `git-status`, `git-diff`, `git-log`, `trace`, `npm`, `pip`, `dotnet`, `pnpm`, `yarn`, `bun`, `tsc`, `eslint`, `mypy`, `go-test`, `node-test`, `unittest`, `cargo-tree`, `npm-ls`, `pnpm-ls`, `pip-list`, `pip-freeze`, `go-list`, `uv-tree`, `git-ls-files`, `git-branch`, `git-tag`, `git-stash-list`, `git-reflog`, `git-submodule-status`, `json`) |
+| Output format (compact) | `--format` | | `raw` (also `cargo`, `pytest`, `vitest`, `logs`, `ruff`, `git-status`, `git-diff`, `git-log`, `trace`, `npm`, `pip`, `dotnet`, `pnpm`, `yarn`, `bun`, `tsc`, `eslint`, `mypy`, `go-test`, `node-test`, `unittest`, `cargo-tree`, `npm-ls`, `pnpm-ls`, `pip-list`, `pip-freeze`, `go-list`, `uv-tree`, `git-ls-files`, `git-branch`, `git-tag`, `git-stash-list`, `git-reflog`, `git-submodule-status`, `git-worktree-list`, `json`) |
 | Keep matching lines | `--keep TEXT` | | none |
 | Token budget | `--max-tokens N` | | none |
 

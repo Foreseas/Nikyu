@@ -916,6 +916,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitStashList => return Some(git_stash_list_view(input, policy)),
         Format::GitReflog => return Some(git_reflog_view(input, policy)),
         Format::GitSubmoduleStatus => return Some(git_submodule_status_view(input, policy)),
+        Format::GitWorktreeList => return Some(git_worktree_list_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -5267,6 +5268,242 @@ fn git_submodule_status_view_two_pass(
     } else {
         (out, omitted)
     }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitWorktreeListLine {
+    Empty,
+    Diagnostic,
+    NormalEntry,
+    SpecialEntry,
+    Invalid,
+}
+
+#[inline]
+fn parse_worktree_path_and_sha(prefix: &[u8]) -> bool {
+    let Some(last_space) = prefix.iter().rposition(|&b| b == b' ') else {
+        return false;
+    };
+    let sha = &prefix[last_space + 1..];
+    if !(7..=64).contains(&sha.len()) || !sha.iter().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let path = prefix[..last_space].trim_ascii_end();
+    !path.is_empty() && path[0] != b' '
+}
+
+#[inline]
+fn classify_git_worktree_list_line(line: &str) -> GitWorktreeListLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitWorktreeListLine::Empty;
+    }
+    if has_ctrl_or_del(body) {
+        return GitWorktreeListLine::Invalid;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitWorktreeListLine::Diagnostic;
+    }
+    if body[0] == b' ' {
+        return GitWorktreeListLine::Invalid;
+    }
+
+    let mut rest = body;
+    let mut special = false;
+    for _ in 0..2 {
+        if let Some(stripped) = rest.strip_suffix(b" prunable") {
+            rest = stripped;
+            special = true;
+        } else if let Some(stripped) = rest.strip_suffix(b" locked") {
+            rest = stripped;
+            special = true;
+        } else {
+            break;
+        }
+    }
+
+    if let Some(prefix) = rest.strip_suffix(b" (bare)") {
+        let path = prefix.trim_ascii_end();
+        return if !path.is_empty() && path[0] != b' ' {
+            GitWorktreeListLine::SpecialEntry
+        } else {
+            GitWorktreeListLine::Invalid
+        };
+    }
+
+    if let Some(prefix) = rest
+        .strip_suffix(b" (detached HEAD)")
+        .or_else(|| rest.strip_suffix(b" (error)"))
+    {
+        return if parse_worktree_path_and_sha(prefix) {
+            GitWorktreeListLine::SpecialEntry
+        } else {
+            GitWorktreeListLine::Invalid
+        };
+    }
+
+    if let Some(before_close) = rest.strip_suffix(b"]")
+        && let Some(open_pos) = before_close.iter().rposition(|&b| b == b'[')
+        && open_pos >= 2
+        && before_close[open_pos - 1] == b' '
+    {
+        let branch = &before_close[open_pos + 1..];
+        if !branch.is_empty()
+            && !branch.iter().any(|&b| b == b' ' || b == b'[' || b == b']')
+            && parse_worktree_path_and_sha(&before_close[..open_pos - 1])
+        {
+            return if special {
+                GitWorktreeListLine::SpecialEntry
+            } else {
+                GitWorktreeListLine::NormalEntry
+            };
+        }
+    }
+
+    GitWorktreeListLine::Invalid
+}
+
+fn git_worktree_list_view_two_pass(
+    input: &str,
+    policy: &Policy,
+    has_policy: bool,
+) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+    let mut seen_first_entry = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_worktree_list_line(line) {
+            GitWorktreeListLine::Invalid => return (input.to_owned(), 0),
+            GitWorktreeListLine::Empty | GitWorktreeListLine::Diagnostic => {}
+            GitWorktreeListLine::SpecialEntry => {
+                total_entries += 1;
+                seen_first_entry = true;
+            }
+            GitWorktreeListLine::NormalEntry => {
+                total_entries += 1;
+                if !seen_first_entry {
+                    seen_first_entry = true;
+                } else if !has_policy || !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut seen_first = false;
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_worktree_list_line(line) {
+            GitWorktreeListLine::SpecialEntry => {
+                seen_first = true;
+                out.push_str(line);
+            }
+            GitWorktreeListLine::NormalEntry => {
+                if !seen_first {
+                    seen_first = true;
+                    out.push_str(line);
+                } else if !has_policy || !policy.protects(idx + 1, line) {
+                    seen_omittable += 1;
+                    if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                        out.push_str(line);
+                    } else {
+                        omitted += 1;
+                    }
+                } else {
+                    out.push_str(line);
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn git_worktree_list_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut seen_first_entry = false;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_worktree_list_line(line) {
+            GitWorktreeListLine::Invalid => return (input.to_owned(), 0),
+            GitWorktreeListLine::NormalEntry => {
+                if !seen_first_entry {
+                    seen_first_entry = true;
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                } else if !has_policy || !policy.protects(idx + 1, line) {
+                    if flushed_after_tail {
+                        return git_worktree_list_view_two_pass(input, policy, has_policy);
+                    }
+                    if head_kept < HEAD_ROWS {
+                        head_kept += 1;
+                        out.push_str(line);
+                    } else if tail.push(line) {
+                        omitted += 1;
+                    }
+                } else {
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                }
+            }
+            GitWorktreeListLine::SpecialEntry => {
+                seen_first_entry = true;
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+            GitWorktreeListLine::Empty | GitWorktreeListLine::Diagnostic => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
 }
 
 fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {

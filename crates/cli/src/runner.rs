@@ -1437,8 +1437,33 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("submodule") if is_git_submodule_status_compactable(&mut args) => {
             Format::GitSubmoduleStatus
         }
+        Some("worktree") if is_git_worktree_list_compactable(&mut args) => Format::GitWorktreeList,
         _ => Format::Raw,
     }
+}
+
+fn is_git_worktree_list_compactable<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    if args.next() != Some("list") {
+        return false;
+    }
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "--porcelain" | "-z" | "-v" | "--verbose" | "-h" | "--help"
+        ) {
+            return false;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| matches!(b, b'z' | b'v' | b'h'))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_git_submodule_status_compactable<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
@@ -3871,6 +3896,56 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_worktree_list_detection_and_option_guards() {
+        for command in [
+            &["git", "worktree", "list"][..],
+            &["git", "worktree", "list", "--", "-v"][..],
+            &["git", "worktree", "list", "--", "--porcelain"][..],
+            &["git", "-C", "repo", "worktree", "list"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "worktree",
+                "list",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitWorktreeList,
+                "expected GitWorktreeList for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "worktree"][..],
+            &["git", "worktree", "add", "../wt", "main"][..],
+            &["git", "worktree", "remove", "../wt"][..],
+            &["git", "worktree", "prune"][..],
+            &["git", "worktree", "move", "../wt", "../wt2"][..],
+            &["git", "worktree", "lock", "../wt"][..],
+            &["git", "worktree", "unlock", "../wt"][..],
+            &["git", "worktree", "repair"][..],
+            &["git", "worktree", "list", "--porcelain"][..],
+            &["git", "worktree", "list", "-z"][..],
+            &["git", "worktree", "list", "-v"][..],
+            &["git", "worktree", "list", "--verbose"][..],
+            &["git", "worktree", "list", "-h"][..],
+            &["git", "worktree", "list", "--help"][..],
+            &["git", "worktree", "list", "-vz"][..],
+            &["git", "worktree", "list", "-vh"][..],
+            &["git", "worktree", "-h"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 

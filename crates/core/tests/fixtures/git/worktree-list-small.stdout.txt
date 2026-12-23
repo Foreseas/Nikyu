@@ -1,0 +1,6 @@
+/tmp/repo       9f85d96 [main]
+/tmp/repo-wt-1  9f85d96 [feat/wt-1]
+/tmp/repo-wt-2  9f85d96 [feat/wt-2]
+/tmp/repo-wt-3  9f85d96 [feat/wt-3]
+/tmp/repo-wt-4  9f85d96 [feat/wt-4]
+/tmp/repo-wt-5  9f85d96 [feat/wt-5]
