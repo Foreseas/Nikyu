@@ -939,6 +939,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitRemote => return Some(git_remote_view(input, policy)),
         Format::GitShortlog => return Some(git_shortlog_view(input, policy)),
         Format::GitLsTree => return Some(git_ls_tree_view(input, policy)),
+        Format::GitShowRef => return Some(git_show_ref_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -5929,6 +5930,164 @@ fn git_remote_view(input: &str, policy: &Policy) -> (String, usize) {
                 }
             }
             GitRemoteLine::PriorityEntry | GitRemoteLine::Empty | GitRemoteLine::Diagnostic => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitShowRefLine {
+    Empty,
+    Diagnostic,
+    Important,
+    Entry,
+    Invalid,
+}
+
+#[inline]
+fn is_important_git_show_ref(refname: &[u8]) -> bool {
+    matches!(
+        refname,
+        b"HEAD"
+            | b"refs/heads/main"
+            | b"refs/heads/master"
+            | b"refs/heads/dev"
+            | b"refs/heads/develop"
+    )
+}
+
+#[inline]
+fn classify_git_show_ref_line(line: &str) -> GitShowRefLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitShowRefLine::Empty;
+    }
+    if has_ctrl_except_tab(body) || body.contains(&b'\t') {
+        return GitShowRefLine::Invalid;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitShowRefLine::Diagnostic;
+    }
+    let oid_len = body.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+    if oid_len != 40 && oid_len != 64 {
+        return GitShowRefLine::Invalid;
+    }
+    if body.get(oid_len) != Some(&b' ') {
+        return GitShowRefLine::Invalid;
+    }
+    let refname = &body[oid_len + 1..];
+    if refname.is_empty() || refname.iter().any(|b| b.is_ascii_whitespace()) {
+        return GitShowRefLine::Invalid;
+    }
+    if refname != b"HEAD" && !refname.starts_with(b"refs/") {
+        return GitShowRefLine::Invalid;
+    }
+    if is_important_git_show_ref(refname) {
+        GitShowRefLine::Important
+    } else {
+        GitShowRefLine::Entry
+    }
+}
+
+fn git_show_ref_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_show_ref_line(line) {
+            GitShowRefLine::Invalid => return (input.to_owned(), 0),
+            GitShowRefLine::Empty | GitShowRefLine::Diagnostic | GitShowRefLine::Important => {}
+            GitShowRefLine::Entry => {
+                total_entries += 1;
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_show_ref_line(line) {
+            GitShowRefLine::Entry if !has_policy || !policy.protects(idx + 1, line) => {
+                seen_omittable += 1;
+                if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                    out.push_str(line);
+                } else {
+                    omitted += 1;
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn git_show_ref_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_show_ref_line(line) {
+            GitShowRefLine::Invalid => return (input.to_owned(), 0),
+            GitShowRefLine::Entry => {
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    if flushed_after_tail {
+                        return git_show_ref_view_two_pass(input, policy, has_policy);
+                    }
+                    if head_kept < HEAD_ROWS {
+                        head_kept += 1;
+                        out.push_str(line);
+                    } else if tail.push(line) {
+                        omitted += 1;
+                    }
+                } else {
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                }
+            }
+            GitShowRefLine::Empty | GitShowRefLine::Diagnostic | GitShowRefLine::Important => {
                 if tail.len > 0 {
                     tail.flush_to(&mut out);
                     flushed_after_tail = true;

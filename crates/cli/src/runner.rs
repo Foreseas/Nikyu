@@ -1441,8 +1441,40 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("remote") if is_git_remote_verbose_compactable(&mut args) => Format::GitRemote,
         Some("shortlog") if is_git_shortlog_summary_compactable(&mut args) => Format::GitShortlog,
         Some("ls-tree") if !has_git_ls_tree_raw_flag(&mut args) => Format::GitLsTree,
+        Some("show-ref") if !has_git_show_ref_raw_flag(&mut args) => Format::GitShowRef,
         _ => Format::Raw,
     }
+}
+
+fn has_git_show_ref_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "--verify"
+                | "--exists"
+                | "-q"
+                | "--quiet"
+                | "--exclude-existing"
+                | "--hash"
+                | "-s"
+                | "-h"
+                | "--help"
+        ) || arg.starts_with("--exclude-existing=")
+            || arg.starts_with("--hash=")
+        {
+            return true;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| matches!(b, b'q' | b's' | b'h'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_git_ls_tree_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3970,6 +4002,59 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_show_ref_detection_and_option_guards() {
+        for command in [
+            &["git", "show-ref"][..],
+            &["git", "show-ref", "--heads"][..],
+            &["git", "show-ref", "--tags"][..],
+            &["git", "show-ref", "--head", "--dereference"][..],
+            &["git", "show-ref", "-d", "--heads"][..],
+            &["git", "show-ref", "--", "--verify"][..],
+            &["git", "show-ref", "--", "-q"][..],
+            &["git", "show-ref", "--", "-h"][..],
+            &["git", "-C", "repo", "show-ref", "--heads"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "show-ref",
+                "--head",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitShowRef,
+                "expected GitShowRef for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "show-ref", "--verify", "refs/heads/main"][..],
+            &["git", "show-ref", "--exists", "refs/heads/main"][..],
+            &["git", "show-ref", "-q", "refs/heads/main"][..],
+            &["git", "show-ref", "--quiet", "refs/heads/main"][..],
+            &["git", "show-ref", "--exclude-existing"][..],
+            &["git", "show-ref", "--exclude-existing=refs/heads/"][..],
+            &["git", "show-ref", "--hash"][..],
+            &["git", "show-ref", "--hash=7"][..],
+            &["git", "show-ref", "-s"][..],
+            &["git", "show-ref", "-h"][..],
+            &["git", "show-ref", "--help"][..],
+            &["git", "show-ref", "-dq"][..],
+            &["git", "show-ref", "-ds"][..],
+            &["git", "show-ref", "-dh"][..],
+            &["git", "show-ref", "-qs", "refs/heads/main"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 
