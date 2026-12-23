@@ -886,6 +886,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
     }
     match format {
         Format::Json => return Some(json_whitespace(input, policy)),
+        Format::Logs => return Some(logs_view(input, policy)),
         Format::GitDiff => return Some(git_view(input, policy, false)),
         Format::GitLog => return Some(git_view(input, policy, true)),
         Format::Trace => return Some(trace_view(input, policy)),
@@ -1625,14 +1626,16 @@ fn group_deprecations(
 
 /// One occurrence of a line repeated `run` times, then the count of the others.
 fn push_repeat(out: &mut String, raw: &str, run: usize) {
+    use std::fmt::Write as _;
     out.push_str(raw);
     if !raw.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(&format!(
-        "[nikyu: previous line repeated {} more times]\n",
+    let _ = writeln!(
+        out,
+        "[nikyu: previous line repeated {} more times]",
         run - 1
-    ));
+    );
 }
 
 /// One libtest block between its `running N tests` line and its `test result:` line.
@@ -2187,37 +2190,117 @@ fn push_frame(out: &mut String, input: &str, (start, _, bytes): (usize, usize, u
     omitted
 }
 
+fn logs_view(input: &str, policy: &Policy) -> (String, usize) {
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out: Option<String> = None;
+    let mut copy_start = 0usize;
+    let mut removed = 0usize;
+    let (mut pos, mut i) = (0usize, 0usize);
+
+    while pos < input.len() {
+        let raw = next_line(&input[pos..]);
+        let next_pos = pos + raw.len();
+
+        if (!has_policy || !policy.protects(i + 1, raw))
+            && input[next_pos..].starts_with(raw)
+            && !strip(raw).trim().is_empty()
+        {
+            let (run, bytes) = if !has_policy {
+                let mut run = 2usize;
+                let mut end = next_pos + raw.len();
+                while input[end..].starts_with(raw) {
+                    run += 1;
+                    end += raw.len();
+                }
+                (run, end - pos)
+            } else {
+                run_at(input, pos, i + 1, policy, |next| next == raw)
+            };
+            if run >= 3 {
+                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                if copy_start < pos {
+                    buf.push_str(&input[copy_start..pos]);
+                }
+                push_repeat(buf, raw, run);
+                removed += run - 1;
+                pos += bytes;
+                copy_start = pos;
+                i += run;
+                continue;
+            }
+        }
+        pos = next_pos;
+        i += 1;
+    }
+
+    match out {
+        None => (input.to_owned(), 0),
+        Some(mut buf) => {
+            if copy_start < input.len() {
+                buf.push_str(&input[copy_start..]);
+            }
+            (buf, removed)
+        }
+    }
+}
+
 fn json_whitespace(input: &str, policy: &Policy) -> (String, usize) {
     // Validate without converting numbers or round-tripping an object map.
     // Preserve numeric spelling, duplicate keys, key order, and string bytes.
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
     if serde_json::from_str::<serde::de::IgnoredAny>(input).is_err()
-        || input
-            .split_inclusive('\n')
-            .enumerate()
-            .any(|(i, line)| policy.protects(i + 1, line))
+        || (has_policy
+            && input
+                .split_inclusive('\n')
+                .enumerate()
+                .any(|(i, line)| policy.protects(i + 1, line)))
     {
         return (input.to_owned(), 0);
     }
-    let mut out = String::with_capacity(input.len());
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut removed = 0;
-    for c in input.chars() {
-        if in_string {
-            out.push(c);
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut chunk_start = 0usize;
+    let mut removed = 0usize;
+    let mut i = 0usize;
+
+    while i < len {
+        match bytes[i] {
+            b'"' => {
+                i += 1;
+                while i < len {
+                    let b = bytes[i];
+                    if b == b'\\' {
+                        i = (i + 2).min(len);
+                    } else if b == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
             }
-        } else if matches!(c, ' ' | '\t' | '\r' | '\n') {
-            removed += usize::from(c == '\n');
-        } else {
-            out.push(c);
-            in_string = c == '"';
+            b' ' | b'\t' | b'\r' | b'\n' => {
+                if chunk_start < i {
+                    out.push_str(&input[chunk_start..i]);
+                }
+                while i < len {
+                    match bytes[i] {
+                        b'\n' => {
+                            removed += 1;
+                            i += 1;
+                        }
+                        b' ' | b'\t' | b'\r' => i += 1,
+                        _ => break,
+                    }
+                }
+                chunk_start = i;
+            }
+            _ => i += 1,
         }
+    }
+    if chunk_start < len {
+        out.push_str(&input[chunk_start..len]);
     }
     (out, removed)
 }
