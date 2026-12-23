@@ -680,10 +680,10 @@ fn parse_pip_file(line: &str) -> Option<&str> {
 }
 /// Zero-regex parser for `^  File "([^"]+)", line \d+, in [^\r\n]+$`.
 fn parse_py_frame(line: &str) -> Option<&str> {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+    let rest = line.strip_prefix("  File \"")?;
+    if rest.bytes().any(|b| b == b'\r' || b == b'\n') {
         return None;
     }
-    let rest = line.strip_prefix("  File \"")?;
     let quote = rest.find('"')?;
     if quote == 0 {
         return None;
@@ -817,15 +817,15 @@ fn is_dotnet_library_after_at(after_at: &str) -> bool {
 
 /// Zero-regex parser for `^ *\d+: (?:0x[0-9a-f]+ - )?([^\s][^\r\n]*)$`.
 fn parse_rust_frame(line: &str) -> Option<&str> {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
-        return None;
-    }
     let s = line.trim_start_matches(' ');
-    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
-    if digits == 0 {
+    if !s.as_bytes().first().is_some_and(u8::is_ascii_digit) {
         return None;
     }
+    let digits = s.bytes().take_while(u8::is_ascii_digit).count();
     let mut rest = s[digits..].strip_prefix(": ")?;
+    if rest.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
     if let Some(hex_after) = rest.strip_prefix("0x") {
         let hex = hex_after
             .bytes()
@@ -2729,50 +2729,109 @@ fn frame_at(
 /// where user code calls in and where the error surfaced, around a counted marker.
 /// Python's `~~~^^^` caret lines and three or more identical consecutive lines are
 /// collapsed as well.
+#[inline]
+fn strip_line_fast(raw: &str, has_cr: bool) -> &str {
+    if !has_cr {
+        raw.strip_suffix('\n').unwrap_or(raw)
+    } else {
+        strip(raw)
+    }
+}
+
+#[inline]
+fn library_frame_parsed(
+    line: &str,
+    rest_after: &str,
+    py_path: Option<&str>,
+    has_cr: bool,
+) -> Option<Family> {
+    if let Some(path) = py_path {
+        return is_py_library(path).then_some(Family::Python);
+    }
+    let first = *line.as_bytes().first()?;
+    if first < 0x80 && !matches!(first, b' ' | b'\t' | b'\x0b' | b'\x0c' | b'0'..=b'9') {
+        return None;
+    }
+    if let Some(symbol) = parse_rust_frame(line) {
+        let runtime = RUST_LIBRARY.iter().any(|prefix| symbol.starts_with(prefix)) || {
+            !rest_after.is_empty() && {
+                let at = strip_line_fast(next_line(rest_after), has_cr);
+                is_rust_at(at) && is_rust_library_path(at)
+            }
+        };
+        return runtime.then_some(Family::Rust);
+    }
+    let after_at = strip_leading_ws(line)?.strip_prefix("at ")?;
+    if is_node_library_after_at(after_at) {
+        Some(Family::Node)
+    } else if is_jvm_library_after_at(after_at) {
+        Some(Family::Jvm)
+    } else if is_dotnet_library_after_at(after_at) {
+        Some(Family::DotNet)
+    } else {
+        None
+    }
+}
+
 fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
     use std::fmt::Write as _;
     let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
-    let mut out = String::with_capacity(input.len());
+    let has_cr = input.as_bytes().contains(&b'\r');
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    let mut out = String::new();
     let mut removed = 0;
     let mut copy_start: Option<usize> = None;
     let mut copy_end = 0usize;
     // Inside a Python frame: its `File` line and the indented source lines below it.
     let mut in_py_frame = false;
     let (mut pos, mut i) = (0, 0);
-    while pos < input.len() {
+    while pos < len {
         let raw = next_line(&input[pos..]);
-        let line = strip(raw);
+        let raw_len = raw.len();
+        let next_pos = pos + raw_len;
+        let line = strip_line_fast(raw, has_cr);
         let protected = has_policy && policy.protects(i + 1, raw);
         if !protected && in_py_frame && is_caret_line(line) {
+            if out.capacity() == 0 {
+                out.reserve(len);
+            }
             removed += 1;
-            pos += raw.len();
+            pos = next_pos;
             i += 1;
             continue;
         }
-        in_py_frame = parse_py_frame(line).is_some() || (in_py_frame && line.starts_with("    "));
-        if !protected && let Some(family) = library_frame(&input[pos..]) {
+        let py_path = parse_py_frame(line);
+        in_py_frame = py_path.is_some() || (in_py_frame && line.starts_with("    "));
+        if !protected
+            && let Some(family) = library_frame_parsed(line, &input[next_pos..], py_path, has_cr)
+        {
             // (start, lines, bytes) of the first and the last frame of the run.
             let mut frames = 0;
             let (mut scan, mut at) = (pos, i + 1);
             let mut first = (0, 0, 0);
             let mut last = (0, 0, 0);
             loop {
-                let (lines, bytes, held) = frame_at(input, scan, at, family, policy, has_policy);
+                let (lines, frame_bytes, held) =
+                    frame_at(input, scan, at, family, policy, has_policy);
                 if held {
                     break;
                 }
                 if frames == 0 {
-                    first = (scan, lines, bytes);
+                    first = (scan, lines, frame_bytes);
                 }
-                last = (scan, lines, bytes);
+                last = (scan, lines, frame_bytes);
                 frames += 1;
-                scan += bytes;
+                scan += frame_bytes;
                 at += lines;
-                if scan >= input.len() || library_frame(&input[scan..]) != Some(family) {
+                if scan >= len || library_frame(&input[scan..]) != Some(family) {
                     break;
                 }
             }
             if frames >= 4 {
+                if out.capacity() == 0 {
+                    out.reserve(len);
+                }
                 flush_copy(&mut out, input, &mut copy_start, copy_end);
                 removed += push_frame(&mut out, input, first);
                 let indent = &line[..line.len() - line.trim_start().len()];
@@ -2789,26 +2848,47 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
                 continue;
             }
         }
-        let next_pos = pos + raw.len();
-        if !protected && input[next_pos..].starts_with(raw) && !line.trim().is_empty() {
-            let (run, bytes) = if !has_policy {
-                let mut run = 2usize;
-                let mut end = next_pos + raw.len();
-                while input[end..].starts_with(raw) {
-                    run += 1;
-                    end += raw.len();
+        if !protected {
+            if !has_policy {
+                if next_pos + raw_len * 2 <= len
+                    && bytes[next_pos] == bytes[pos]
+                    && bytes[next_pos + raw_len] == bytes[pos]
+                    && &bytes[next_pos..next_pos + raw_len] == raw.as_bytes()
+                    && &bytes[next_pos + raw_len..next_pos + raw_len * 2] == raw.as_bytes()
+                    && !line.trim().is_empty()
+                {
+                    let mut run = 3usize;
+                    let mut end = next_pos + raw_len * 2;
+                    while end + raw_len <= len
+                        && bytes[end] == bytes[pos]
+                        && &bytes[end..end + raw_len] == raw.as_bytes()
+                    {
+                        run += 1;
+                        end += raw_len;
+                    }
+                    if out.capacity() == 0 {
+                        out.reserve(len);
+                    }
+                    flush_copy(&mut out, input, &mut copy_start, copy_end);
+                    push_repeat(&mut out, raw, run);
+                    removed += run - 1;
+                    pos = end;
+                    i += run;
+                    continue;
                 }
-                (run, end - pos)
-            } else {
-                run_at(input, pos, i + 1, policy, |next| next == raw)
-            };
-            if run >= 3 {
-                flush_copy(&mut out, input, &mut copy_start, copy_end);
-                push_repeat(&mut out, raw, run);
-                removed += run - 1;
-                pos += bytes;
-                i += run;
-                continue;
+            } else if input[next_pos..].starts_with(raw) && !line.trim().is_empty() {
+                let (run, run_bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
+                if run >= 3 {
+                    if out.capacity() == 0 {
+                        out.reserve(len);
+                    }
+                    flush_copy(&mut out, input, &mut copy_start, copy_end);
+                    push_repeat(&mut out, raw, run);
+                    removed += run - 1;
+                    pos += run_bytes;
+                    i += run;
+                    continue;
+                }
             }
         }
         emit_verbatim(
@@ -2821,6 +2901,9 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
         );
         pos = next_pos;
         i += 1;
+    }
+    if removed == 0 {
+        return (input.to_owned(), 0);
     }
     flush_copy(&mut out, input, &mut copy_start, copy_end);
     (out, removed)
@@ -2877,51 +2960,79 @@ fn push_frame(out: &mut String, input: &str, (start, _, bytes): (usize, usize, u
 
 fn logs_view(input: &str, policy: &Policy) -> (String, usize) {
     let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let bytes = input.as_bytes();
+    let len = bytes.len();
     let mut out: Option<String> = None;
     let mut copy_start = 0usize;
     let mut removed = 0usize;
     let (mut pos, mut i) = (0usize, 0usize);
 
-    while pos < input.len() {
-        let raw = next_line(&input[pos..]);
-        let next_pos = pos + raw.len();
+    if !has_policy {
+        while pos < len {
+            let raw = next_line(&input[pos..]);
+            let raw_len = raw.len();
+            let next_pos = pos + raw_len;
 
-        if (!has_policy || !policy.protects(i + 1, raw))
-            && input[next_pos..].starts_with(raw)
-            && !strip(raw).trim().is_empty()
-        {
-            let (run, bytes) = if !has_policy {
-                let mut run = 2usize;
-                let mut end = next_pos + raw.len();
-                while input[end..].starts_with(raw) {
+            if next_pos + raw_len * 2 <= len
+                && bytes[next_pos] == bytes[pos]
+                && bytes[next_pos + raw_len] == bytes[pos]
+                && &bytes[next_pos..next_pos + raw_len] == raw.as_bytes()
+                && &bytes[next_pos + raw_len..next_pos + raw_len * 2] == raw.as_bytes()
+                && !strip(raw).trim().is_empty()
+            {
+                let mut run = 3usize;
+                let mut end = next_pos + raw_len * 2;
+                while end + raw_len <= len
+                    && bytes[end] == bytes[pos]
+                    && &bytes[end..end + raw_len] == raw.as_bytes()
+                {
                     run += 1;
-                    end += raw.len();
+                    end += raw_len;
                 }
-                (run, end - pos)
-            } else {
-                run_at(input, pos, i + 1, policy, |next| next == raw)
-            };
-            if run >= 3 {
-                let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+                let buf = out.get_or_insert_with(|| String::with_capacity(len));
                 if copy_start < pos {
                     buf.push_str(&input[copy_start..pos]);
                 }
                 push_repeat(buf, raw, run);
                 removed += run - 1;
-                pos += bytes;
+                pos = end;
                 copy_start = pos;
-                i += run;
                 continue;
             }
+            pos = next_pos;
         }
-        pos = next_pos;
-        i += 1;
+    } else {
+        while pos < len {
+            let raw = next_line(&input[pos..]);
+            let next_pos = pos + raw.len();
+
+            if !policy.protects(i + 1, raw)
+                && input[next_pos..].starts_with(raw)
+                && !strip(raw).trim().is_empty()
+            {
+                let (run, run_bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
+                if run >= 3 {
+                    let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                    if copy_start < pos {
+                        buf.push_str(&input[copy_start..pos]);
+                    }
+                    push_repeat(buf, raw, run);
+                    removed += run - 1;
+                    pos += run_bytes;
+                    copy_start = pos;
+                    i += run;
+                    continue;
+                }
+            }
+            pos = next_pos;
+            i += 1;
+        }
     }
 
     match out {
         None => (input.to_owned(), 0),
         Some(mut buf) => {
-            if copy_start < input.len() {
+            if copy_start < len {
                 buf.push_str(&input[copy_start..]);
             }
             (buf, removed)
