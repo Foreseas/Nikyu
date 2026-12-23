@@ -182,11 +182,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Delete only expired records in the selected session.
+    /// Delete only expired records in the selected session (or across all sessions with --all-sessions).
     Prune {
         /// Preview expired records, orphans, and bytes that would be removed without deleting anything.
         #[arg(long)]
         dry_run: bool,
+        /// Prune expired records across all local sessions and remove empty inactive session directories.
+        #[arg(long)]
+        all_sessions: bool,
         /// Emit prune summary as JSON.
         #[arg(long)]
         json: bool,
@@ -1018,8 +1021,45 @@ fn execute(cli: Cli) -> Result<i32> {
                 )?;
             }
         }
-        Commands::Prune { dry_run, json } => {
-            if dry_run {
+        Commands::Prune {
+            dry_run,
+            all_sessions,
+            json,
+        } => {
+            if all_sessions {
+                let store = ctx.open_store()?;
+                let report = if dry_run {
+                    store
+                        .prune_all_sessions_dry_run()
+                        .map_err(|e| explain_busy(e, "prune preview unavailable; retry"))?
+                } else {
+                    store
+                        .prune_all_sessions()
+                        .map_err(|e| explain_busy(e, "nothing pruned; retry"))?
+                };
+                if json {
+                    out!("{}", serde_json::to_string(&report)?)?;
+                } else {
+                    let total = report.pruned_records + report.pruned_orphans;
+                    if dry_run {
+                        out!(
+                            "Would remove {total} expired entries ({} files, {} bytes) and {} empty sessions across {} sessions.",
+                            report.removed_files,
+                            report.freed_bytes,
+                            report.sessions_removed,
+                            report.sessions_scanned
+                        )?;
+                    } else {
+                        out!(
+                            "Removed {total} expired entries ({} files, {} bytes) and {} empty sessions across {} sessions.",
+                            report.removed_files,
+                            report.freed_bytes,
+                            report.sessions_removed,
+                            report.sessions_scanned
+                        )?;
+                    }
+                }
+            } else if dry_run {
                 let report = ctx
                     .open_store()?
                     .prune_dry_run()

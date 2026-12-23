@@ -65,6 +65,7 @@ struct VerifyArgs {}
 #[serde(deny_unknown_fields)]
 struct PruneArgs {
     dry_run: Option<bool>,
+    all_sessions: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -174,8 +175,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_verify","description":"Verify integrity of stored records and archived originals in this session without modifying, quarantining, or deleting any store files.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
-        {"name":"nikyu_prune","description":"Delete expired records and expired orphans in this session, returning a structured breakdown of removed files and reclaimed bytes. Set dry_run=true to preview what would be removed without modifying the store.",
-         "inputSchema":{"type":"object","properties":{"dry_run":{"type":"boolean","default":false}},"additionalProperties":false}},
+        {"name":"nikyu_prune","description":"Delete expired records and expired orphans in this session (or across all local sessions when all_sessions=true, also removing empty inactive session directories). Set dry_run=true to preview without modifying the store.",
+         "inputSchema":{"type":"object","properties":{"dry_run":{"type":"boolean","default":false},"all_sessions":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_doctor","description":"Run read-only local diagnostics for this Nikyu server and store (version, transform_version, store path, session, tokenizer, formats, limits).",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"nikyu_count","description":"Count local o200k_base tokens, bytes, and lines for a UTF-8 text string without writing to the store.",
@@ -507,17 +508,31 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
         "nikyu_prune" => {
             let args: PruneArgs = serde_json::from_value(args)?;
             let dry_run = args.dry_run.unwrap_or(false);
+            let all_sessions = args.all_sessions.unwrap_or(false);
             let store = ctx.open_store()?;
-            let report = if dry_run {
-                store.prune_dry_run().map_err(|e| {
-                    explain_busy(e, "prune preview unavailable; retry the tool call")
-                })?
+            if all_sessions {
+                let report = if dry_run {
+                    store.prune_all_sessions_dry_run().map_err(|e| {
+                        explain_busy(e, "prune preview unavailable; retry the tool call")
+                    })?
+                } else {
+                    store
+                        .prune_all_sessions()
+                        .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
+                };
+                serde_json::to_string(&report)?
             } else {
-                store
-                    .prune_report()
-                    .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
-            };
-            serde_json::to_string(&report)?
+                let report = if dry_run {
+                    store.prune_dry_run().map_err(|e| {
+                        explain_busy(e, "prune preview unavailable; retry the tool call")
+                    })?
+                } else {
+                    store
+                        .prune_report()
+                        .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
+                };
+                serde_json::to_string(&report)?
+            }
         }
         "nikyu_doctor" => {
             let _args: DoctorArgs = serde_json::from_value(args)?;
@@ -2145,6 +2160,7 @@ line7
             (9, "nikyu_verify", json!({"extra": 1})),
             (10, "nikyu_prune", json!({"dry_run": "yes"})),
             (11, "nikyu_prune", json!({"unknown": true})),
+            (12, "nikyu_prune", json!({"all_sessions": "yes"})),
         ] {
             let r = dispatch(
                 &ctx,
@@ -2155,6 +2171,91 @@ line7
             .unwrap();
             assert_eq!(r["result"]["isError"], true);
         }
+    }
+    #[test]
+    fn mcp_prune_all_sessions_dry_run_and_live() {
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+
+        let cur_ctx = Context {
+            store: store_dir.path().to_path_buf(),
+            session: "cur".into(),
+            tokenizer: Tokenizer::O200kBase,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let stale_ctx = Context {
+            store: store_dir.path().to_path_buf(),
+            session: "stale".into(),
+            tokenizer: Tokenizer::O200kBase,
+            ttl: 0,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let sample = "INFO line\n".repeat(20);
+        let h_cur = nikyu_store::handle();
+        let c_cur = nikyu_core::compact(
+            &sample,
+            Format::Logs,
+            Tokenizer::O200kBase,
+            &h_cur,
+            &Policy::default(),
+        );
+        cur_ctx
+            .open_store()
+            .unwrap()
+            .record(&h_cur, &sample, &c_cur)
+            .unwrap();
+
+        let h_stale = nikyu_store::handle();
+        let c_stale = nikyu_core::compact(
+            &sample,
+            Format::Logs,
+            Tokenizer::O200kBase,
+            &h_stale,
+            &Policy::default(),
+        );
+        stale_ctx
+            .open_store()
+            .unwrap()
+            .record(&h_stale, &sample, &c_stale)
+            .unwrap();
+
+        let mut init = true;
+        let dry = dispatch(
+            &cur_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nikyu_prune","arguments":{"all_sessions":true,"dry_run":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(dry["result"]["isError"], false);
+        let dry_report: Value =
+            serde_json::from_str(dry["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(dry_report["dry_run"], true);
+        assert_eq!(dry_report["sessions_scanned"], 2);
+        assert_eq!(dry_report["sessions_removed"], 1);
+        assert_eq!(dry_report["pruned_records"], 1);
+        assert!(store_dir.path().join("sessions").join("stale").exists());
+
+        let live = dispatch(
+            &cur_ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_prune","arguments":{"all_sessions":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(live["result"]["isError"], false);
+        let live_report: Value =
+            serde_json::from_str(live["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(live_report["dry_run"], false);
+        assert_eq!(live_report["sessions_scanned"], 2);
+        assert_eq!(live_report["sessions_removed"], 1);
+        assert_eq!(live_report["pruned_records"], 1);
+        assert!(!store_dir.path().join("sessions").join("stale").exists());
+        assert!(store_dir.path().join("sessions").join("cur").exists());
     }
 
     #[test]

@@ -2953,3 +2953,72 @@ fn sessions_cli_lists_sessions_in_text_and_json_readonly() {
     assert_eq!(one["expired_records"], 0);
     assert_eq!(one["total_bytes"], payload.len());
 }
+
+#[test]
+fn prune_all_sessions_cli_dry_run_and_live() {
+    let root = tempfile::tempdir().unwrap();
+    let log_path = root.path().join("sample.log");
+    let input = "INFO repeated log line\n".repeat(40);
+    std::fs::write(&log_path, &input).unwrap();
+
+    let out_main = nikyu(root.path())
+        .args(["--session", "main_s", "compact", "--format", "logs"])
+        .arg(&log_path)
+        .output()
+        .unwrap();
+    assert!(out_main.status.success());
+
+    let out_old = nikyu(root.path())
+        .args(["--session", "old_s", "compact", "--format", "logs"])
+        .arg(&log_path)
+        .output()
+        .unwrap();
+    assert!(out_old.status.success());
+    let old_handle = handles(&String::from_utf8(out_old.stdout).unwrap())[0].clone();
+
+    let old_dir = root.path().join(".nikyu").join("sessions").join("old_s");
+    assert!(old_dir.exists());
+    let old_meta_path = old_dir.join(format!("{old_handle}.json"));
+    let mut old_meta: Value =
+        serde_json::from_slice(&std::fs::read(&old_meta_path).unwrap()).unwrap();
+    old_meta["expires_at"] = json!(1);
+    std::fs::write(&old_meta_path, serde_json::to_vec(&old_meta).unwrap()).unwrap();
+
+    let dry = nikyu(root.path())
+        .args([
+            "--session",
+            "main_s",
+            "prune",
+            "--all-sessions",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    let dry_val: serde_json::Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_val["dry_run"], true);
+    assert_eq!(dry_val["sessions_scanned"], 2);
+    assert_eq!(dry_val["sessions_removed"], 1);
+    assert_eq!(dry_val["pruned_records"], 1);
+    assert!(old_dir.exists());
+
+    let live = nikyu(root.path())
+        .args(["--session", "main_s", "prune", "--all-sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(live.status.success());
+    let live_val: serde_json::Value = serde_json::from_slice(&live.stdout).unwrap();
+    assert_eq!(live_val["dry_run"], false);
+    assert_eq!(live_val["sessions_scanned"], 2);
+    assert_eq!(live_val["sessions_removed"], 1);
+    assert_eq!(live_val["pruned_records"], 1);
+    assert!(!old_dir.exists());
+    assert!(
+        root.path()
+            .join(".nikyu")
+            .join("sessions")
+            .join("main_s")
+            .exists()
+    );
+}

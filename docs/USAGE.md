@@ -65,6 +65,8 @@ nikyu verify --json
 nikyu rm HANDLE --json
 nikyu sessions --json
 nikyu prune --dry-run --json
+nikyu prune --all-sessions --dry-run --json
+nikyu prune --all-sessions
 nikyu prune
 ```
 

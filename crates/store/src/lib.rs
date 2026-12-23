@@ -271,6 +271,19 @@ pub struct PruneReport {
     pub entries: Vec<PruneEntry>,
 }
 
+/// Summary of expired/orphan entries and empty inactive sessions removed across
+/// all local sessions (or that would be removed in dry-run mode).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneAllReport {
+    pub dry_run: bool,
+    pub sessions_scanned: usize,
+    pub sessions_removed: usize,
+    pub pruned_records: usize,
+    pub pruned_orphans: usize,
+    pub removed_files: usize,
+    pub freed_bytes: u64,
+}
+
 /// Read-only summary of one local session directory, returned by [`Store::list_sessions`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SessionSummary {
@@ -311,6 +324,10 @@ pub fn handle() -> String {
 }
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn is_internal_session_file(name: &str) -> bool {
+    name == ".lock" || name == PRUNE_MARKER
 }
 
 fn valid_session_name(session: &str) -> bool {
@@ -1514,6 +1531,149 @@ impl Store {
                         handle: stem.map(str::to_owned),
                         detail: "archived source has no matching metadata record".into(),
                     });
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Preview expired records, expired orphans, bytes, and empty inactive
+    /// session directories that [`Store::prune_all_sessions`] would remove
+    /// across all local sessions, strictly read-only (0 disk mutations).
+    pub fn prune_all_sessions_dry_run(&self) -> Result<PruneAllReport> {
+        self.prune_all_sessions_inner(true)
+    }
+
+    /// Delete expired records and expired orphans across all local sessions and
+    /// remove empty inactive session directories (never removing the active
+    /// session directory or any active records).
+    pub fn prune_all_sessions(&self) -> Result<PruneAllReport> {
+        self.prune_all_sessions_inner(false)
+    }
+
+    fn prune_all_sessions_inner(&self, dry_run: bool) -> Result<PruneAllReport> {
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+        let current_session = file_name(&self.dir);
+
+        let mut sessions = Vec::new();
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            let session_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&session_path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let session_id = file_name(&session_path).to_owned();
+            if !valid_session_name(&session_id) {
+                continue;
+            }
+            sessions.push((session_id, session_path));
+        }
+        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut report = PruneAllReport {
+            dry_run,
+            ..PruneAllReport::default()
+        };
+
+        for (session_id, session_path) in sessions {
+            report.sessions_scanned += 1;
+            let sibling = Store {
+                dir: session_path.clone(),
+                ttl: self.ttl,
+                quota: self.quota,
+                lock_timeout: self.lock_timeout,
+                prune_interval: self.prune_interval,
+            };
+
+            let is_current = session_id == current_session;
+
+            if dry_run {
+                let session_report = sibling.prune_report_locked(true)?;
+                report.pruned_records += session_report.removed_records;
+                report.pruned_orphans += session_report.removed_orphans;
+                report.removed_files += session_report.removed_files;
+                report.freed_bytes = report
+                    .freed_bytes
+                    .saturating_add(session_report.reclaimed_bytes);
+
+                if !is_current {
+                    let would_remove: std::collections::HashSet<&str> = session_report
+                        .entries
+                        .iter()
+                        .map(|e| e.file.as_str())
+                        .collect();
+                    let mut all_removable = true;
+                    if let Ok(entries) = fs::read_dir(&session_path) {
+                        for item in entries {
+                            let Ok(item) = item else {
+                                all_removable = false;
+                                break;
+                            };
+                            let path = item.path();
+                            let name = file_name(&path);
+                            if !is_regular(&path)
+                                || (!is_internal_session_file(name) && !would_remove.contains(name))
+                            {
+                                all_removable = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        all_removable = false;
+                    }
+                    if all_removable {
+                        report.sessions_removed += 1;
+                    }
+                }
+            } else {
+                let lock = sibling.lock()?;
+                let session_report = sibling.prune_report_locked(false)?;
+                report.pruned_records += session_report.removed_records;
+                report.pruned_orphans += session_report.removed_orphans;
+                report.removed_files += session_report.removed_files;
+                report.freed_bytes = report
+                    .freed_bytes
+                    .saturating_add(session_report.reclaimed_bytes);
+
+                if !is_current {
+                    let mut internal_files = Vec::new();
+                    let mut only_internal = true;
+                    if let Ok(entries) = fs::read_dir(&session_path) {
+                        for item in entries {
+                            let Ok(item) = item else {
+                                only_internal = false;
+                                break;
+                            };
+                            let path = item.path();
+                            let name = file_name(&path);
+                            if is_regular(&path) && is_internal_session_file(name) {
+                                internal_files.push(path);
+                            } else {
+                                only_internal = false;
+                                break;
+                            }
+                        }
+                    } else {
+                        only_internal = false;
+                    }
+                    drop(lock);
+                    if only_internal {
+                        for file in internal_files {
+                            if is_regular(&file) {
+                                let _ = fs::remove_file(&file);
+                            }
+                        }
+                        if fs::remove_dir(&session_path).is_ok() {
+                            report.sessions_removed += 1;
+                        }
+                    }
                 }
             }
         }
@@ -3409,6 +3569,110 @@ INFO line 15
                 "bad handle {bad:?} gave: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn prune_all_sessions_dry_run_is_readonly_and_live_removes_only_expired_and_empty_inactive() {
+        let dir = tempfile::tempdir().unwrap();
+        let current = Store::open(dir.path(), "current").unwrap();
+        let mixed = Store::open(dir.path(), "mixed").unwrap();
+        let all_expired_inactive = Store::open(dir.path(), "stale").unwrap();
+        let _empty_inactive = Store::open(dir.path(), "empty_old").unwrap();
+
+        let cur_active_h = handle();
+        let cur_text = "INFO current active\n".repeat(15);
+        let cur_comp = nikyu_core::compact(
+            &cur_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &cur_active_h,
+            &nikyu_core::Policy::default(),
+        );
+        current.record(&cur_active_h, &cur_text, &cur_comp).unwrap();
+
+        let cur_exp_store = Store::open(dir.path(), "current")
+            .unwrap()
+            .with_limits(0, DEFAULT_QUOTA);
+        let cur_exp_h = handle();
+        let cur_exp_comp = nikyu_core::compact(
+            &cur_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &cur_exp_h,
+            &nikyu_core::Policy::default(),
+        );
+        cur_exp_store
+            .record(&cur_exp_h, &cur_text, &cur_exp_comp)
+            .unwrap();
+
+        let mix_active_h = handle();
+        let mix_comp = nikyu_core::compact(
+            &cur_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &mix_active_h,
+            &nikyu_core::Policy::default(),
+        );
+        mixed.record(&mix_active_h, &cur_text, &mix_comp).unwrap();
+
+        let mix_exp_store = Store::open(dir.path(), "mixed")
+            .unwrap()
+            .with_limits(0, DEFAULT_QUOTA);
+        let mix_exp_h = handle();
+        let mix_exp_comp = nikyu_core::compact(
+            &cur_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &mix_exp_h,
+            &nikyu_core::Policy::default(),
+        );
+        mix_exp_store
+            .record(&mix_exp_h, &cur_text, &mix_exp_comp)
+            .unwrap();
+
+        let stale_exp_store = all_expired_inactive.with_limits(0, DEFAULT_QUOTA);
+        let stale_h = handle();
+        let stale_comp = nikyu_core::compact(
+            &cur_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &stale_h,
+            &nikyu_core::Policy::default(),
+        );
+        stale_exp_store
+            .record(&stale_h, &cur_text, &stale_comp)
+            .unwrap();
+
+        let empty_lock = dir.path().join("sessions").join("empty_old").join(".lock");
+        assert!(!empty_lock.exists(), "empty_old should not have .lock yet");
+
+        let dry = current.prune_all_sessions_dry_run().unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.sessions_scanned, 4);
+        assert_eq!(dry.sessions_removed, 2);
+        assert_eq!(dry.pruned_records, 3);
+        assert_eq!(dry.removed_files, 6);
+        assert!(dry.freed_bytes > 0);
+        assert!(!empty_lock.exists(), "dry_run must not create .lock");
+        assert!(dir.path().join("sessions").join("stale").exists());
+        assert!(dir.path().join("sessions").join("empty_old").exists());
+
+        let live = current.prune_all_sessions().unwrap();
+        assert!(!live.dry_run);
+        assert_eq!(live.sessions_scanned, dry.sessions_scanned);
+        assert_eq!(live.sessions_removed, dry.sessions_removed);
+        assert_eq!(live.pruned_records, dry.pruned_records);
+        assert_eq!(live.removed_files, dry.removed_files);
+        assert_eq!(live.freed_bytes, dry.freed_bytes);
+
+        assert!(dir.path().join("sessions").join("current").exists());
+        assert!(dir.path().join("sessions").join("mixed").exists());
+        assert!(!dir.path().join("sessions").join("stale").exists());
+        assert!(!dir.path().join("sessions").join("empty_old").exists());
+        assert!(current.read(&cur_active_h).is_ok());
+        assert!(mixed.read(&mix_active_h).is_ok());
+        assert!(current.read(&cur_exp_h).is_err());
+        assert!(mixed.read(&mix_exp_h).is_err());
     }
 
     #[test]

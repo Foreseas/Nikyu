@@ -8,7 +8,7 @@ Run `nikyu mcp --root /absolute/project/path` in a host that supports stdio MCP.
 - `nikyu_list`: list handles in the current session, newest first, with size and format metadata (`limit`, default 20, `0` for all; optional `format` filter and `include_expired: true` to include unpruned expired handles).
 - `nikyu_stats`: inspect local recorded output metrics (pass `by_format: true` for a per-format breakdown).
 - `nikyu_verify`: verify integrity of stored records and archived originals in the current session without modifying, quarantining, or deleting any files.
-- `nikyu_prune`: delete expired records and expired orphans in the current session and return a structured breakdown of removed files and reclaimed bytes (pass `dry_run: true` to preview without deleting anything).
+- `nikyu_prune`: delete expired records and expired orphans in the current session and return a structured breakdown of removed files and reclaimed bytes (pass `dry_run: true` to preview without deleting anything; pass `all_sessions: true` to prune across all local sessions and remove empty inactive session directories).
 - `nikyu_doctor`: run read-only local diagnostics for the server and store (`version`, `transform_version`, store path/status, session, tokenizer, formats, limits).
 - `nikyu_count`: count local `o200k_base` tokens, bytes, and lines for a UTF-8 `text` string without writing to the store.
 - `nikyu_export`: stream an archived original (including payloads > 1 MiB) atomically to a file strictly within the configured `--root` (rejects traversal `..`, symlinks, and existing files unless `overwrite: true`), returning `{"handle", "path", "bytes"}` without flooding context.
