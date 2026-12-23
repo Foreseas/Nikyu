@@ -894,6 +894,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
     match format {
         Format::Json => return Some(json_whitespace(input, policy)),
         Format::Logs => return Some(logs_view(input, policy)),
+        Format::GitStatus => return Some(git_status_view(input, policy)),
         Format::GitDiff => return Some(git_view(input, policy, false)),
         Format::GitLog => return Some(git_view(input, policy, true)),
         Format::Trace => return Some(trace_view(input, policy)),
@@ -1147,8 +1148,6 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             (false, HashSet::new(), HashMap::new())
         };
     let is_test_runner = matches!(format, Format::Pytest | Format::Vitest);
-    let is_git_status_header = format == Format::GitStatus
-        && (input.starts_with("On branch ") || input.starts_with("HEAD detached "));
     let mut pip_metadata: HashSet<&str> = HashSet::new();
     let mut dotnet_seen: HashSet<&str> = HashSet::new();
     let mut dotnet_summary = false;
@@ -1232,9 +1231,6 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 }
                 Format::Cargo => is_test_ok(line),
                 Format::Bun => is_bun_pass(line),
-                Format::GitStatus => {
-                    is_git_status_header && line.starts_with("  (use \"git ") && line.ends_with(')')
-                }
                 Format::Pip => {
                     is_pip_progress(line)
                         || parse_pip_file(line).is_some_and(|file| pip_metadata.contains(file))
@@ -2164,6 +2160,70 @@ fn emit_verbatim(
     }
 }
 
+fn git_status_view(input: &str, policy: &Policy) -> (String, usize) {
+    if !input.starts_with("On branch ") && !input.starts_with("HEAD detached ") {
+        return (input.to_owned(), 0);
+    }
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
+    if !has_policy {
+        const NEEDLE: &str = "\n  (use \"git ";
+        let bytes = input.as_bytes();
+        let mut cursor = 0usize;
+        let mut emit_from = 0usize;
+        let mut removed = 0usize;
+        let mut out = String::new();
+        while let Some(rel) = input[cursor..].find(NEEDLE) {
+            let line_start = cursor + rel + 1;
+            let line_end = match bytes[line_start..].iter().position(|&b| b == b'\n') {
+                Some(off) => line_start + off + 1,
+                None => input.len(),
+            };
+            let body = strip_crlf_bytes(&bytes[line_start..line_end]);
+            if body.ends_with(b")") {
+                if removed == 0 {
+                    out.reserve(input.len());
+                }
+                out.push_str(&input[emit_from..line_start]);
+                emit_from = line_end;
+                removed += 1;
+            }
+            cursor = line_end.saturating_sub(1);
+            if line_end >= input.len() {
+                break;
+            }
+        }
+        if removed == 0 {
+            return (input.to_owned(), 0);
+        }
+        out.push_str(&input[emit_from..]);
+        return (out, removed);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut removed = 0usize;
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
+    let mut pos = 0usize;
+    for (idx, raw) in input.split_inclusive('\n').enumerate() {
+        let end = pos + raw.len();
+        let body = strip_crlf_bytes(raw.as_bytes());
+        if body.starts_with(b"  (use \"git ")
+            && body.ends_with(b")")
+            && !policy.protects(idx + 1, raw)
+        {
+            removed += 1;
+        } else {
+            emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, pos, end);
+        }
+        pos = end;
+    }
+    if removed == 0 {
+        return (input.to_owned(), 0);
+    }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
+    (out, removed)
+}
+
 fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
     let mut removed = 0;
@@ -2180,55 +2240,73 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
     let mut copy_end = 0usize;
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
+        if let GitState::Hunk { mut old, mut new } = state {
+            while pos < input.len() {
+                let start = pos;
+                let raw = next_line(&input[pos..]);
+                let raw_bytes = raw.as_bytes();
+                let protected = has_policy && policy.protects(i + 1, raw);
+                pos += raw.len();
+                i += 1;
+                match raw_bytes.first().copied() {
+                    Some(b' ' | b'\n') | None => {
+                        if old == 0 || new == 0 {
+                            return (input.to_owned(), 0);
+                        }
+                        old -= 1;
+                        new -= 1;
+                        context.push(start, raw.len(), protected);
+                    }
+                    Some(b'\r') if raw_bytes == b"\r\n" || raw_bytes == b"\r" => {
+                        if old == 0 || new == 0 {
+                            return (input.to_owned(), 0);
+                        }
+                        old -= 1;
+                        new -= 1;
+                        context.push(start, raw.len(), protected);
+                    }
+                    Some(marker @ (b'-' | b'+')) => {
+                        let left = if marker == b'-' { &mut old } else { &mut new };
+                        if *left == 0 {
+                            return (input.to_owned(), 0);
+                        }
+                        *left -= 1;
+                        if context.lines > 0 {
+                            flush_copy(&mut out, input, &mut copy_start, copy_end);
+                            removed += context.flush(&mut out, input, after_change, true);
+                        }
+                        after_change = true;
+                        emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
+                    }
+                    Some(b'\\') => {
+                        if context.lines > 0 {
+                            flush_copy(&mut out, input, &mut copy_start, copy_end);
+                            removed += context.flush(&mut out, input, after_change, true);
+                        }
+                        emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
+                    }
+                    _ => return (input.to_owned(), 0),
+                }
+                if old == 0 && new == 0 {
+                    if context.lines > 0 {
+                        flush_copy(&mut out, input, &mut copy_start, copy_end);
+                        removed += context.flush(&mut out, input, after_change, false);
+                    }
+                    state = GitState::Body;
+                    break;
+                }
+            }
+            if state != GitState::Body {
+                state = GitState::Hunk { old, new };
+            }
+            continue;
+        }
         let start = pos;
         let raw = next_line(&input[pos..]);
         let line = strip(raw);
         let protected = has_policy && policy.protects(i + 1, raw);
         pos += raw.len();
         i += 1;
-        if let GitState::Hunk { old, new } = &mut state {
-            match line.as_bytes().first() {
-                // An empty line is an unchanged empty line whose space was stripped.
-                None | Some(b' ') => {
-                    if *old == 0 || *new == 0 {
-                        return (input.to_owned(), 0);
-                    }
-                    *old -= 1;
-                    *new -= 1;
-                    context.push(start, raw.len(), protected);
-                }
-                Some(&marker @ (b'-' | b'+')) => {
-                    let left = if marker == b'-' { old } else { new };
-                    if *left == 0 {
-                        return (input.to_owned(), 0);
-                    }
-                    *left -= 1;
-                    if context.lines > 0 {
-                        flush_copy(&mut out, input, &mut copy_start, copy_end);
-                        removed += context.flush(&mut out, input, after_change, true);
-                    }
-                    after_change = true;
-                    emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
-                }
-                // "\ No newline at end of file" belongs to the line before it.
-                Some(b'\\') => {
-                    if context.lines > 0 {
-                        flush_copy(&mut out, input, &mut copy_start, copy_end);
-                        removed += context.flush(&mut out, input, after_change, true);
-                    }
-                    emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
-                }
-                _ => return (input.to_owned(), 0),
-            }
-            if state == (GitState::Hunk { old: 0, new: 0 }) {
-                if context.lines > 0 {
-                    flush_copy(&mut out, input, &mut copy_start, copy_end);
-                    removed += context.flush(&mut out, input, after_change, false);
-                }
-                state = GitState::Body;
-            }
-            continue;
-        }
         let held = minus.take();
         if line.starts_with("diff --git ") {
             if let Some((hs, he)) = held {
@@ -6195,32 +6273,60 @@ mod fast_path_tests {
     }
 }
 
-fn strip_uv_tree_connector(s: &str) -> Option<&str> {
-    s.strip_prefix("├── ").or_else(|| s.strip_prefix("└── "))
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum UvTreeLine {
+    Depth1,
+    DeepOmittable,
+    DeepDiagnostic,
+    Other,
 }
 
-/// True for a depth-1 `uv tree` / `uv pip tree` line (a direct dependency at column 0).
-fn is_uv_tree_depth1(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    strip_uv_tree_connector(trimmed).is_some()
-}
+#[inline]
+fn classify_uv_tree_line(line: &str) -> UvTreeLine {
+    const BRANCH_T: &[u8] = "├── ".as_bytes();
+    const BRANCH_L: &[u8] = "└── ".as_bytes();
+    const INDENT_BAR: &[u8] = "│   ".as_bytes();
+    const INDENT_SPC: &[u8] = b"    ";
 
-/// Returns the node payload after the tree connector for a depth >= 2
-/// `uv tree` / `uv pip tree` line (4-column UTF-8 box-drawing indents).
-fn uv_tree_deep_payload(line: &str) -> Option<&str> {
-    let mut rest = line.trim_end_matches(['\r', '\n']);
-    let mut indents = 0usize;
-    while let Some(next) = rest
-        .strip_prefix("│   ")
-        .or_else(|| rest.strip_prefix("    "))
-    {
-        rest = next;
-        indents += 1;
+    let body = strip_crlf_bytes(line.as_bytes());
+    match body.first().copied() {
+        Some(0xE2) => {
+            if body.starts_with(BRANCH_T) || body.starts_with(BRANCH_L) {
+                return UvTreeLine::Depth1;
+            }
+            if !body.starts_with(INDENT_BAR) {
+                return UvTreeLine::Other;
+            }
+        }
+        Some(b' ') => {
+            if !body.starts_with(INDENT_SPC) {
+                return UvTreeLine::Other;
+            }
+        }
+        _ => return UvTreeLine::Other,
     }
-    if indents >= 1 {
-        strip_uv_tree_connector(rest)
+
+    let mut rest = body;
+    loop {
+        if let Some(next) = rest.strip_prefix(INDENT_BAR) {
+            rest = next;
+        } else if let Some(next) = rest.strip_prefix(INDENT_SPC) {
+            rest = next;
+        } else {
+            break;
+        }
+    }
+    let payload = if let Some(p) = rest.strip_prefix(BRANCH_T) {
+        p
+    } else if let Some(p) = rest.strip_prefix(BRANCH_L) {
+        p
     } else {
-        None
+        return UvTreeLine::Other;
+    };
+    if payload.starts_with(b"error:") || payload.starts_with(b"warning:") {
+        UvTreeLine::DeepDiagnostic
+    } else {
+        UvTreeLine::DeepOmittable
     }
 }
 
@@ -6229,32 +6335,43 @@ fn uv_tree_deep_payload(line: &str) -> Option<&str> {
 /// transitive dependency lines at depth >= 2 in O(1) extra memory. Shallow trees
 /// (`--depth 1`) and error output pass through unchanged.
 fn uv_tree_view(input: &str, policy: &Policy) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
+    let mut out = String::with_capacity(input.len().min(64 * 1024));
     let mut omitted = 0usize;
     let mut in_tree = false;
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
+    let mut pos = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_uv_tree_depth1(line) {
-            in_tree = true;
-            out.push_str(line);
-        } else if in_tree && let Some(payload) = uv_tree_deep_payload(line) {
-            if policy.protects(idx + 1, line)
-                || payload.starts_with("error:")
-                || payload.starts_with("warning:")
-            {
-                out.push_str(line);
-            } else {
-                omitted += 1;
+        let end = pos + line.len();
+        match classify_uv_tree_line(line) {
+            UvTreeLine::Depth1 => {
+                in_tree = true;
+                emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, pos, end);
             }
-        } else {
-            in_tree = false;
-            out.push_str(line);
+            UvTreeLine::DeepOmittable if in_tree => {
+                if has_policy && policy.protects(idx + 1, line) {
+                    emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, pos, end);
+                } else {
+                    omitted += 1;
+                }
+            }
+            UvTreeLine::DeepDiagnostic if in_tree => {
+                emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, pos, end);
+            }
+            _ => {
+                in_tree = false;
+                emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, pos, end);
+            }
         }
+        pos = end;
     }
 
     if omitted == 0 {
         (input.to_owned(), 0)
     } else {
+        flush_copy(&mut out, input, &mut copy_start, copy_end);
         (out, omitted)
     }
 }
