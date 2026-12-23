@@ -678,7 +678,7 @@ fn detect_command(args: &[OsString]) -> Format {
         {
             Format::Yarn
         }
-        "bun" if first == Some("test") => Format::Bun,
+        "bun" if first == Some("test") && bun_test_prints_text(&rest) => Format::Bun,
         "vitest" if rest.iter().any(|s| s == "run") && vitest_prints_text(&rest) => Format::Vitest,
         "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
             Format::Ruff
@@ -719,6 +719,21 @@ fn detect_command(args: &[OsString]) -> Format {
         }
         _ => Format::Raw,
     }
+}
+
+/// Whether `bun test` prints its default console output rather than a structured or
+/// compact reporter (`--reporter=junit`, `--reporter dots`, `--reporter-outfile`).
+fn bun_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    rest.iter().enumerate().all(|(i, s)| match s.as_ref() {
+        "--reporter" => rest.get(i + 1).is_some_and(|r| r == "default"),
+        "--reporter-outfile" => false,
+        other => {
+            !other.starts_with("--reporter-outfile=")
+                && other
+                    .strip_prefix("--reporter=")
+                    .is_none_or(|r| r == "default")
+        }
+    })
 }
 
 /// Whether `eslint` prints its default stylish report: no `--format` or `-f`, or one that
@@ -1497,7 +1512,6 @@ pub fn run(
 
 /// Maximum number of extra spawn attempts after a transient `ExecutableFileBusy`.
 const SPAWN_BUSY_RETRIES: u32 = 5;
-
 /// Runs `spawn` and retries it with a short backoff while it fails with
 /// `ExecutableFileBusy` (`ETXTBSY` on Linux). That error means no process was
 /// started: another thread still holds a write handle to a freshly written
@@ -2093,6 +2107,17 @@ mod tests {
             (&["yarn", "dev"], Format::Raw),
             (&["bun", "test"], Format::Bun),
             (&["bun.exe", "test", "--bail"], Format::Bun),
+            (&["env", "CI=1", "bun", "test"], Format::Bun),
+            (&["timeout", "30", "bun", "test"], Format::Bun),
+            (&["sh", "-c", "bun test"], Format::Bun),
+            (&["bun", "test", "--reporter=junit"], Format::Raw),
+            (&["bun", "test", "--reporter", "junit"], Format::Raw),
+            (&["bun", "test", "--reporter=dots"], Format::Raw),
+            (
+                &["bun", "test", "--reporter-outfile", "report.xml"],
+                Format::Raw,
+            ),
+            (&["bun", "test", "--watch"], Format::Raw),
             (&["bun", "install"], Format::Raw),
             (&["bun", "run", "dev"], Format::Raw),
             (&["tsc"], Format::Tsc),

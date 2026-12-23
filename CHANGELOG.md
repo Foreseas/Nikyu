@@ -42,6 +42,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- `run` keeps `bun test` output raw when non-default or structured reporters are requested (`--reporter=junit`, `--reporter junit`, `--reporter=dots`, `--reporter-outfile`), and `Format::Bun` uses a zero-regex slice check backed by real `bun test` skip/todo and syntax-error fixtures.
+
 - `run` keeps machine-readable output raw for `git status --porcelain`, `git ... -z`, `cargo test -- --format json|terse`, and `vitest run -r json`.
 - `nikyu_store::lines` avoids integer overflow on extreme line ranges (such as `1:usize::MAX`), and `Store::stats` uses saturating arithmetic.
 - MCP stdio server ignores blank lines on stdin and treats `"arguments": null` in `tools/call` the same as an omitted object.

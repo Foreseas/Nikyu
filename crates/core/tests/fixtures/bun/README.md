@@ -5,3 +5,5 @@ Real output of bun 1.4.5 (`bun install`, `bun test`), captured on 2026-12-14 on 
 - `install-small.stdout.txt`, `install-legacy.stdout.txt`: `bun install` of the two projects of the pnpm fixtures. Every line is distinct, so they stay unchanged.
 - `test-pass.stdout.txt`: `bun test` with 25 passing tests in five files.
 - `test-fail.stdout.txt`: the same plus a file with two failing tests (error reports with source excerpts).
+- `test-skip-todo.txt`: real output of bun 1.4.4 (`bun test`) with 15 passing tests, 1 `(skip)`, 1 `(todo)` and 1 `(fail)` with error excerpt.
+- `test-syntax-error.txt`: real output of bun 1.4.4 (`bun test`) on a file with a syntax error (stays unchanged).

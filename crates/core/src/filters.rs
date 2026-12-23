@@ -95,7 +95,11 @@ static PNPM_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
 /// package, or `↓` and `↑` for downloads and uploads.
 static PNPM_BAR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[+\-↓↑]{10,}$").unwrap());
 /// Bun's console line of one passing test, `(pass) suite > name [0.05ms]`.
-static BUN_PASS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\(pass\) \S[^\r\n]*$").unwrap());
+fn is_bun_pass(line: &str) -> bool {
+    line.strip_prefix("(pass) ")
+        .and_then(|rest| rest.chars().next())
+        .is_some_and(|c| !c.is_whitespace())
+}
 /// A TypeScript diagnostic on one line: `src/a.ts(3,5): error TS2322: message`.
 static TSC_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^(\S[^\r\n]*?\(\d+,\d+\)): ((?:error|warning) TS\d+: \S[^\r\n]*)$").unwrap()
@@ -478,7 +482,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                     PNPM_PROGRESS.is_match(line) && last_progress != Some(pos)
                         || PNPM_BAR.is_match(line)
                 }
-                Format::Bun => BUN_PASS.is_match(line),
+                Format::Bun => is_bun_pass(line),
                 Format::GitStatus => {
                     // Only the exact standard advice syntax; paths and status are retained.
                     (input.starts_with("On branch ") || input.starts_with("HEAD detached "))

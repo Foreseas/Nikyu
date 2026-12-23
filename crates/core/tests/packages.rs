@@ -195,6 +195,26 @@ fn bun_omits_only_the_lines_of_passing_tests() {
 }
 
 #[test]
+fn bun_preserves_skips_todos_failures_and_syntax_errors() {
+    let mixed = fixture("bun/test-skip-todo.txt");
+    let res = view(&mixed, Format::Bun, &Policy::default());
+    let body = emitted(&res);
+    assert_eq!(res.report.omitted_lines, 15);
+    assert!(body.contains("(skip) math > skipped check"));
+    assert!(body.contains("(todo) math > todo check"));
+    assert!(body.contains("(fail) math > fails on mismatch [0.25ms]"));
+    assert!(body.contains("error: expect(received).toBe(expected)"));
+    assert!(body.contains("Expected: 5"));
+    assert!(body.contains("Received: 4"));
+    assert!(body.contains("Ran 18 tests across 1 file."));
+
+    let syntax = fixture("bun/test-syntax-error.txt");
+    let syn_res = view(&syntax, Format::Bun, &Policy::default());
+    assert!(!syn_res.report.changed);
+    assert_eq!(syn_res.content, syntax);
+}
+
+#[test]
 fn bun_failures_stay_complete() {
     let input = fixture("bun/test-fail.stdout.txt");
     let body = emitted(&view(&input, Format::Bun, &Policy::default()));

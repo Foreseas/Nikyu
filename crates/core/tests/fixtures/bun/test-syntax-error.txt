@@ -1,0 +1,17 @@
+bun test v1.4.4 (38afee6c8)
+
+broken.test.ts:
+
+# Unhandled error between tests
+-------------------------------
+2 | const x = (1 + ;
+                   ^
+error: Unexpected ;
+    at /work/proj-bun/broken.test.ts:2:16
+-------------------------------
+
+
+ 0 pass
+ 1 fail
+ 1 error
+Ran 1 test across 1 file. [4.00ms]

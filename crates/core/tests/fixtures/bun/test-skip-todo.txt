@@ -1,0 +1,41 @@
+bun test v1.4.4 (38afee6c8)
+
+mixed.test.ts:
+(pass) math > adds 1 [0.04ms]
+(pass) math > adds 2
+(pass) math > adds 3
+(pass) math > adds 4
+(pass) math > adds 5
+(pass) math > adds 6
+(pass) math > adds 7
+(pass) math > adds 8
+(pass) math > adds 9
+(pass) math > adds 10
+(pass) math > adds 11
+(pass) math > adds 12
+(pass) math > adds 13
+(pass) math > adds 14
+(pass) math > adds 15
+(skip) math > skipped check
+(todo) math > todo check
+11 |   });
+12 |   test.todo("todo check", () => {
+13 |     expect(1).toBe(2);
+14 |   });
+15 |   it("fails on mismatch", () => {
+16 |     expect(2 + 2).toBe(5);
+                       ^
+error: expect(received).toBe(expected)
+
+Expected: 5
+Received: 4
+
+      at <anonymous> (/work/proj-bun/mixed.test.ts:16:19)
+(fail) math > fails on mismatch [0.25ms]
+
+ 15 pass
+ 1 skip
+ 1 todo
+ 1 fail
+ 16 expect() calls
+Ran 18 tests across 1 file. [14.00ms]
