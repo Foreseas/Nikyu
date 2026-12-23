@@ -174,6 +174,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::Unittest => return Some(unittest_view(input, policy)),
         Format::CargoTree => return Some(cargo_tree_view(input, policy)),
         Format::NpmLs => return Some(npm_ls_view(input, policy)),
+        Format::PnpmLs => return Some(pnpm_ls_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -1986,6 +1987,51 @@ fn is_npm_ls_problem(payload: &str) -> bool {
         || payload.starts_with("npm ERR!")
         || payload.starts_with("npm warn")
         || payload.starts_with("npm WARN")
+}
+
+/// True when a depth >= 2 `pnpm ls` node carries a dependency problem, error,
+/// or warning that must stay visible.
+fn is_pnpm_ls_problem(payload: &str) -> bool {
+    is_npm_ls_problem(payload)
+        || payload.contains("ERR_PNPM_")
+        || payload.starts_with("ERROR")
+        || payload.starts_with("WARN")
+        || payload.starts_with("\u{2009}ERROR")
+        || payload.starts_with("\u{2009}WARN")
+}
+
+/// `pnpm ls` / `pnpm list`: keep project and workspace headers, dependency
+/// section headers (`dependencies:`, `devDependencies:`,
+/// `optionalDependencies:`, `peerDependencies:`), direct (depth-1)
+/// dependencies, package count summaries, and any depth >= 2 problem, warning,
+/// or error lines; omit clean transitive dependency lines at depth >= 2.
+/// Shallow trees (`--depth 0`) and non-tree output pass through unchanged.
+fn pnpm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut in_tree = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_npm_ls_depth1(line) {
+            in_tree = true;
+            out.push_str(line);
+        } else if in_tree {
+            if let Some(payload) = npm_ls_deep_payload(line) {
+                if is_pnpm_ls_problem(payload) || policy.protects(idx + 1, line) {
+                    out.push_str(line);
+                } else {
+                    omitted += 1;
+                }
+            } else {
+                in_tree = false;
+                out.push_str(line);
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    (out, omitted)
 }
 
 /// `npm ls` / `npm list`: keep root package headers, direct (depth-1)

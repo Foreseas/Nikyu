@@ -5,6 +5,7 @@ All notable changes to this project are documented in this file. The format is b
 ## [Unreleased]
 
 ### Added
+- New `pnpm-ls` format (`--format pnpm-ls`) and `run` auto-detection for `pnpm ls` / `pnpm list` (including leading global flags such as `-C`/`--dir`/`--filter`/`-r`, while keeping `--json`, `-P`/`--parseable`, `--long`, `--depth`, and `--only-projects` raw): preserves project/workspace headers, section headers, direct dependencies, and problem/warning/error lines while omitting clean transitive depth >= 2 nodes in O(1) extra memory.
 - `nikyu list --format <FORMAT>` and `--expired` flags, MCP `nikyu_list` `format` and `include_expired` parameters, and `Store::list_with` / `ListOptions` with `StoredEntry::expired` so callers can filter handles by format and inspect unpruned expired records.
 
 - New `npm-ls` format and `run` auto-detection for `npm ls` / `npm list` (supporting Unicode and `--unicode=false` ASCII while keeping `--json`, `-p`/`--parseable`, `-l`/`--long`, `--depth`, and `ll`/`la` raw): preserves root headers, direct (depth-1) dependencies, deep dependency problem lines (`UNMET`, `invalid:`, `extraneous:`, `missing:`), and `npm error`/`npm warn` lines while omitting clean depth >= 2 transitive subtrees.

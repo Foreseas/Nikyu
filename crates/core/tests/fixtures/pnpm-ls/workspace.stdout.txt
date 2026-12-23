@@ -1,0 +1,42 @@
+Legend: production dependency, optional only, dev only
+
+@acme/api@1.0.0 /tmp/pnpm-demo/ws/packages/api
+│
+│   dependencies:
+└─┬ @acme/auth@file:../pkgs/auth
+  ├─┬ @acme/cache@file:../pkgs/cache
+  │ ├─┬ @acme/config@file:../pkgs/config
+  │ │ ├─┬ @acme/logger@file:../pkgs/logger
+  │ │ │ ├── @acme/core@file:../pkgs/core
+  │ │ │ └─┬ @acme/utils@file:../pkgs/utils
+  │ │ │   └── @acme/core@file:../pkgs/core
+  │ │ └─┬ @acme/schema@file:../pkgs/schema
+  │ │   ├─┬ @acme/parser@file:../pkgs/parser
+  │ │   │ ├── @acme/core@file:../pkgs/core
+  │ │   │ ├── @acme/logger@file:../pkgs/logger [deduped]
+  │ │   │ └── @acme/utils@file:../pkgs/utils [deduped]
+  │ │   └── @acme/utils@file:../pkgs/utils [deduped]
+  │ ├─┬ @acme/crypto@file:../pkgs/crypto
+  │ │ ├── @acme/logger@file:../pkgs/logger [deduped]
+  │ │ └── @acme/utils@file:../pkgs/utils [deduped]
+  │ └── @acme/logger@file:../pkgs/logger [deduped]
+  ├── @acme/config@file:../pkgs/config [deduped]
+  ├── @acme/crypto@file:../pkgs/crypto [deduped]
+  └─┬ @acme/http@file:../pkgs/http
+    ├── @acme/cache@file:../pkgs/cache [deduped]
+    ├── @acme/crypto@file:../pkgs/crypto [deduped]
+    ├─┬ @acme/metrics@file:../pkgs/metrics
+    │ ├── @acme/config@file:../pkgs/config [deduped]
+    │ ├── @acme/logger@file:../pkgs/logger [deduped]
+    │ └── @acme/utils@file:../pkgs/utils [deduped]
+    └── @acme/parser@file:../pkgs/parser [deduped]
+
+@acme/web@1.0.0 /tmp/pnpm-demo/ws/packages/web
+│
+│   dependencies:
+└─┬ @acme/router@file:../pkgs/router
+  ├── @acme/http@file:../pkgs/http [deduped]
+  ├── @acme/metrics@file:../pkgs/metrics [deduped]
+  └── @acme/schema@file:../pkgs/schema [deduped]
+
+31 packages in 3 projects

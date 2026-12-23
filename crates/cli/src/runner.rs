@@ -647,7 +647,7 @@ fn detect_command(args: &[OsString]) -> Format {
         "mypy" if mypy_prints_text(&rest) => Format::Mypy,
         "eslint" if eslint_prints_stylish(&rest) => Format::Eslint,
         "pnpm"
-            if first.is_some_and(|s| {
+            if pnpm_subcommand(&rest).is_some_and(|s| {
                 matches!(
                     s,
                     "install"
@@ -667,6 +667,12 @@ fn detect_command(args: &[OsString]) -> Format {
             }) =>
         {
             Format::Pnpm
+        }
+        "pnpm"
+            if pnpm_subcommand(&rest).is_some_and(|s| matches!(s, "ls" | "list"))
+                && pnpm_ls_is_default_view(&rest) =>
+        {
+            Format::PnpmLs
         }
         "yarn"
             if first.is_none_or(|s| {
@@ -784,6 +790,52 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--message-format", |format| {
         !format.is_empty() && format.split(',').all(|token| !token.starts_with("json"))
     }) && every_option_value(rest, "--format", |format| format == "pretty")
+}
+
+/// First subcommand word of `pnpm`, skipping leading global flags such as
+/// `-C DIR`, `--dir DIR`, `-F FILTER`, `--filter FILTER`, `-r`, or `--loglevel LEVEL`.
+fn pnpm_subcommand<'a>(rest: &'a [std::borrow::Cow<'a, str>]) -> Option<&'a str> {
+    let mut skip_next = false;
+    for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let s = arg.as_ref();
+        if matches!(
+            s,
+            "-C" | "--dir" | "-F" | "--filter" | "--loglevel" | "--store-dir" | "--config"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        return Some(s);
+    }
+    None
+}
+
+/// Whether `pnpm ls` / `pnpm list` prints its default tree view rather than
+/// machine-readable (`--json`, `-P`/`--parseable`), long (`--long`),
+/// explicit-depth (`--depth`), or project-only (`--only-projects`) output.
+fn pnpm_ls_is_default_view(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    for arg in rest {
+        let s = arg.as_ref();
+        if matches!(
+            s,
+            "--json" | "-P" | "--parseable" | "--long" | "--depth" | "--only-projects"
+        ) || s.starts_with("--json=")
+            || s.starts_with("--parseable=")
+            || s.starts_with("--long=")
+            || s.starts_with("--depth=")
+            || s.starts_with("--only-projects=")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// First subcommand word of `npm`, skipping leading value-taking global flags
@@ -2175,7 +2227,8 @@ mod tests {
             (&["pnpm.cmd", "add", "left-pad"], Format::Pnpm),
             (&["pnpm", "--silent", "update"], Format::Pnpm),
             (&["pnpm", "dlx", "create-app"], Format::Raw),
-            (&["pnpm", "list"], Format::Raw),
+            (&["pnpm", "list"], Format::PnpmLs),
+            (&["pnpm", "why", "react"], Format::Raw),
             (&["yarn"], Format::Yarn),
             (&["yarn", "install", "--frozen-lockfile"], Format::Yarn),
             (&["yarn.cmd", "add", "left-pad"], Format::Yarn),
@@ -2956,6 +3009,28 @@ mod tests {
             (&["npm", "ls", "--depth", "1"], Format::Raw),
             (&["npm", "ls", "--depth=2"], Format::Raw),
             (&["npm", "ll", "--all"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_pnpm_ls_and_guards_structured_and_depth_flags() {
+        for (command, expected) in [
+            (&["pnpm", "ls"][..], Format::PnpmLs),
+            (&["pnpm", "list"], Format::PnpmLs),
+            (&["pnpm", "-r", "ls"], Format::PnpmLs),
+            (&["pnpm", "-C", "/tmp/app", "ls"], Format::PnpmLs),
+            (&["pnpm", "--dir", "/tmp/app", "list"], Format::PnpmLs),
+            (&["pnpm", "--filter", "@acme/web", "ls"], Format::PnpmLs),
+            (&["pnpm", "ls", "--json"], Format::Raw),
+            (&["pnpm", "ls", "--json=true"], Format::Raw),
+            (&["pnpm", "ls", "-P"], Format::Raw),
+            (&["pnpm", "ls", "--parseable"], Format::Raw),
+            (&["pnpm", "ls", "--long"], Format::Raw),
+            (&["pnpm", "ls", "--depth", "1"], Format::Raw),
+            (&["pnpm", "ls", "--depth=Infinity"], Format::Raw),
+            (&["pnpm", "ls", "--only-projects"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

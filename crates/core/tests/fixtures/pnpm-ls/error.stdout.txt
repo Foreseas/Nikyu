@@ -1,0 +1,2 @@
+ ERROR  ENOENT: no such file or directory, lstat '/tmp/pnpm-demo/does-not-exist'
+For help, run: pnpm help list

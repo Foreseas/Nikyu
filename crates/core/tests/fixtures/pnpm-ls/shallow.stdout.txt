@@ -1,0 +1,18 @@
+Legend: production dependency, optional only, dev only
+
+acme-service@1.0.0 /tmp/pnpm-demo/app
+│
+│   dependencies:
+├── @acme/auth@file:../pkgs/auth
+├── @acme/cache@file:../pkgs/cache
+├── @acme/http@file:../pkgs/http
+├── @acme/router@file:../pkgs/router
+│
+│   devDependencies:
+├── @acme/metrics@file:../pkgs/metrics
+├── @acme/schema@file:../pkgs/schema
+│
+│   optionalDependencies:
+└── @acme/crypto@file:../pkgs/crypto
+
+7 packages
