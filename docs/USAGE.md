@@ -58,6 +58,7 @@ nikyu read HANDLE --grep "ERROR" -o errors.log --force
 
 # Inspect handle metadata, list active handles, and check local metrics.
 nikyu info HANDLE --json
+nikyu info HANDLE --all-sessions --json
 nikyu list --format cargo --expired
 nikyu list --all-sessions --format logs --limit 10 --json
 nikyu stats --by-format

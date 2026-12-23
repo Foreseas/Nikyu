@@ -3490,3 +3490,88 @@ fn list_all_sessions_combines_sessions_and_filters_readonly() {
 
     assert!(corrupt.exists());
 }
+
+#[test]
+fn info_all_sessions_finds_foreign_handle_read_only_and_supports_json() {
+    let root = tempfile::tempdir().unwrap();
+    let logs = "INFO line\n".repeat(40);
+
+    // Compact one handle in session "beta".
+    let compacted = nikyu(root.path())
+        .args([
+            "--session",
+            "beta",
+            "compact",
+            "--format",
+            "logs",
+            "--json",
+            "-",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        compacted
+            .stdin
+            .as_ref()
+            .unwrap()
+            .write_all(logs.as_bytes())
+            .unwrap();
+    }
+    let out = compacted.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let payload: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let handle = payload["source"].as_str().unwrap().to_owned();
+
+    // Default info from session "alpha" does not find beta's handle.
+    let single = nikyu(root.path())
+        .args(["--session", "alpha", "info", &handle])
+        .output()
+        .unwrap();
+    assert!(!single.status.success());
+
+    // info --all-sessions --json from session "alpha" finds beta's handle with session_id.
+    let cross_json = nikyu(root.path())
+        .args([
+            "--session",
+            "alpha",
+            "info",
+            &handle,
+            "--all-sessions",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(cross_json.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&cross_json.stdout).unwrap();
+    assert_eq!(report["session_id"], "beta");
+    assert_eq!(report["handle"], handle);
+    assert_eq!(report["status"], "active");
+    assert_eq!(report["source_lines"], 40);
+
+    // Text output prints Session: beta and Handle: ...
+    let cross_text = nikyu(root.path())
+        .args(["--session", "alpha", "info", &handle, "--all-sessions"])
+        .output()
+        .unwrap();
+    assert!(cross_text.status.success());
+    let text = String::from_utf8_lossy(&cross_text.stdout);
+    assert!(text.contains("Session: beta"));
+    assert!(text.contains(&format!("Handle: {handle}")));
+
+    // Missing handle fails cleanly.
+    let missing = nikyu(root.path())
+        .args([
+            "--session",
+            "alpha",
+            "info",
+            "ffffffffffffffffffffffffffffffff",
+            "--all-sessions",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing.status.success());
+}

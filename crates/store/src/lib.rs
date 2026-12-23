@@ -89,6 +89,15 @@ pub struct Record {
     pub report: Report,
 }
 
+/// Detailed metadata for one stored handle together with its owning session ID,
+/// returned by [`Store::info_all_sessions`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionHandleInfo {
+    pub session_id: String,
+    #[serde(flatten)]
+    pub info: HandleInfo,
+}
+
 /// Detailed metadata for one stored handle, returned by [`Store::info`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HandleInfo {
@@ -981,21 +990,14 @@ impl Store {
         Ok((record, file))
     }
 
-    /// Inspect metadata for a single handle without loading the archived payload into memory.
-    ///
-    /// Returns both active and still-unpruned expired records (distinguished by
-    /// [`HandleInfo::status`] being `"active"` or `"expired"`).
-    pub fn info(&self, id: &str) -> Result<HandleInfo> {
-        ensure!(valid_handle(id), "invalid source handle");
-        let _lock = self.lock()?;
-        let record = self.load_record_locked(id)?;
-        let status = if record.expires_at > now() {
+    fn build_handle_info(session_dir: &Path, id: &str, record: Record, current: u64) -> HandleInfo {
+        let status = if record.expires_at > current {
             "active"
         } else {
             "expired"
         }
         .to_owned();
-        let source_path = self.dir.join(format!("{id}.txt"));
+        let source_path = session_dir.join(format!("{id}.txt"));
         let source_present = is_regular(&source_path);
         let source_lines = if record.archived && source_present {
             count_file_lines(&source_path).ok()
@@ -1003,7 +1005,7 @@ impl Store {
             None
         };
         let saved_tokens = record.report.saved_tokens();
-        Ok(HandleInfo {
+        HandleInfo {
             handle: record.handle,
             status,
             created_at: record.created_at,
@@ -1023,7 +1025,77 @@ impl Store {
             emitted_tokens: record.report.emitted_tokens,
             saved_tokens,
             omitted_lines: record.report.omitted_lines,
-        })
+        }
+    }
+
+    /// Inspect metadata for a single handle without loading the archived payload into memory.
+    ///
+    /// Returns both active and still-unpruned expired records (distinguished by
+    /// [`HandleInfo::status`] being `"active"` or `"expired"`).
+    pub fn info(&self, id: &str) -> Result<HandleInfo> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let record = self.load_record_locked(id)?;
+        Ok(Self::build_handle_info(&self.dir, id, record, now()))
+    }
+
+    /// Inspect metadata for a single handle across all local sessions without acquiring
+    /// locks, quarantining files, or modifying any store data.
+    ///
+    /// Checks the active session first, then all remaining valid local sessions in
+    /// deterministic lexicographical order.
+    pub fn info_all_sessions(&self, id: &str) -> Result<SessionHandleInfo> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let current = now();
+        let active_session = file_name(&self.dir).to_owned();
+
+        let active_meta = self.dir.join(format!("{id}.json"));
+        if is_regular(&active_meta)
+            && let Ok(Loaded::Record(record)) = self.load_path(&active_meta)
+        {
+            return Ok(SessionHandleInfo {
+                session_id: active_session,
+                info: Self::build_handle_info(&self.dir, id, record, current),
+            });
+        }
+
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+
+        let mut sessions: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            let session_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&session_path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let session_id = file_name(&session_path);
+            if !valid_session_name(session_id) || session_id == active_session {
+                continue;
+            }
+            sessions.push((session_id.to_owned(), session_path));
+        }
+        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+
+        for (session_id, session_path) in sessions {
+            let meta_path = session_path.join(format!("{id}.json"));
+            if !is_regular(&meta_path) {
+                continue;
+            }
+            if let Ok(Loaded::Record(record)) = self.load_path(&meta_path) {
+                return Ok(SessionHandleInfo {
+                    session_id,
+                    info: Self::build_handle_info(&session_path, id, record, current),
+                });
+            }
+        }
+
+        bail!("handle not found in any local session")
     }
 
     pub fn read(&self, id: &str) -> Result<String> {
@@ -4637,5 +4709,74 @@ INFO line 15
         assert_eq!(before_beta, after_beta);
         assert!(bad_src.exists());
         assert!(orphan_path.exists());
+    }
+    #[test]
+    fn info_all_sessions_finds_handle_across_sessions_read_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let alpha = Store::open(dir.path(), "alpha").unwrap();
+        let beta = Store::open(dir.path(), "beta").unwrap();
+
+        let logs = "INFO line\n".repeat(40);
+        let h_alpha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let res_a = nikyu_core::compact(
+            &logs,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            h_alpha,
+            &nikyu_core::Policy::default(),
+        );
+        alpha.record(h_alpha, &logs, &res_a).unwrap();
+
+        let h_beta = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let res_b = nikyu_core::compact(
+            &logs,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            h_beta,
+            &nikyu_core::Policy::default(),
+        );
+        beta.record(h_beta, &logs, &res_b).unwrap();
+
+        // Corrupt file in beta must not be quarantined or touched by read-only lookup.
+        let beta_dir = dir.path().join("sessions").join("beta");
+        let corrupt = beta_dir.join("cccccccccccccccccccccccccccccccc.json");
+        fs::write(&corrupt, b"{broken").unwrap();
+
+        let mut before_beta: Vec<String> = fs::read_dir(&beta_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        before_beta.sort();
+
+        // Own-session lookup succeeds with active session_id.
+        let own = alpha.info_all_sessions(h_alpha).unwrap();
+        assert_eq!(own.session_id, "alpha");
+        assert_eq!(own.info.handle, h_alpha);
+        assert_eq!(own.info.status, "active");
+        assert_eq!(own.info.source_lines, Some(40));
+
+        // Cross-session lookup from alpha finds beta's handle with full metadata.
+        let foreign = alpha.info_all_sessions(h_beta).unwrap();
+        assert_eq!(foreign.session_id, "beta");
+        assert_eq!(foreign.info.handle, h_beta);
+        assert_eq!(foreign.info.status, "active");
+        assert_eq!(foreign.info.format, nikyu_core::Format::Logs);
+        assert_eq!(foreign.info.source_lines, Some(40));
+        assert!(foreign.info.source_present);
+
+        // Missing handle and invalid handle return clean errors.
+        let missing = alpha.info_all_sessions("dddddddddddddddddddddddddddddddd");
+        assert!(missing.is_err());
+        let invalid = alpha.info_all_sessions("not-a-handle");
+        assert!(invalid.is_err());
+
+        // Strictly read-only: beta directory untouched (no lock file, no quarantine).
+        let mut after_beta: Vec<String> = fs::read_dir(&beta_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        after_beta.sort();
+        assert_eq!(before_beta, after_beta);
+        assert!(corrupt.exists());
     }
 }

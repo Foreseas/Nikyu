@@ -135,6 +135,9 @@ enum Commands {
     /// Show metadata for one stored handle without dumping its payload.
     Info {
         handle: String,
+        /// Search across all local sessions (read-only, no locks).
+        #[arg(long)]
+        all_sessions: bool,
         /// Emit metadata as JSON.
         #[arg(long)]
         json: bool,
@@ -769,55 +772,29 @@ fn execute(cli: Cli) -> Result<i32> {
                 )?;
             }
         }
-        Commands::Info { handle, json } => {
-            let info = ctx
-                .open_store()?
-                .info(&handle)
-                .map_err(|e| explain_busy(e, "handle metadata unavailable; retry"))?;
-            if json {
-                out!("{}", serde_json::to_string(&info)?)?;
-            } else {
-                out!("Handle: {}", info.handle)?;
-                out!("Status: {}", info.status)?;
-                out!(
-                    "Format: {} | Changed: {}",
-                    info.format.as_str(),
-                    info.changed
-                )?;
-                out!(
-                    "Archived: {} | Source present: {}",
-                    if info.archived { "yes" } else { "no" },
-                    if info.source_present { "yes" } else { "no" }
-                )?;
-                if let Some(lines) = info.source_lines {
-                    out!(
-                        "Original: {} bytes ({lines} lines) | Emitted: {} bytes | Omitted lines: {}",
-                        info.original_bytes,
-                        info.emitted_bytes,
-                        info.omitted_lines
-                    )?;
+        Commands::Info {
+            handle,
+            all_sessions,
+            json,
+        } => {
+            if all_sessions {
+                let found = ctx.open_store()?.info_all_sessions(&handle)?;
+                if json {
+                    out!("{}", serde_json::to_string(&found)?)?;
                 } else {
-                    out!(
-                        "Original: {} bytes | Emitted: {} bytes | Omitted lines: {}",
-                        info.original_bytes,
-                        info.emitted_bytes,
-                        info.omitted_lines
-                    )?;
+                    out!("Session: {}", found.session_id)?;
+                    print_handle_info(&found.info)?;
                 }
-                out!(
-                    "Tokens ({:?}/{}): {} -> {} ({} saved)",
-                    info.tokenizer,
-                    info.count_kind,
-                    info.original_tokens,
-                    info.emitted_tokens,
-                    info.saved_tokens
-                )?;
-                out!("SHA-256: {}", info.sha256)?;
-                out!(
-                    "Created: {} | Expires: {}",
-                    info.created_at,
-                    info.expires_at
-                )?;
+            } else {
+                let info = ctx
+                    .open_store()?
+                    .info(&handle)
+                    .map_err(|e| explain_busy(e, "handle metadata unavailable; retry"))?;
+                if json {
+                    out!("{}", serde_json::to_string(&info)?)?;
+                } else {
+                    print_handle_info(&info)?;
+                }
             }
         }
         Commands::List {
@@ -1402,4 +1379,49 @@ fn main() {
             std::process::exit(2);
         }
     }
+}
+
+fn print_handle_info(info: &nikyu_store::HandleInfo) -> Result<()> {
+    out!("Handle: {}", info.handle)?;
+    out!("Status: {}", info.status)?;
+    out!(
+        "Format: {} | Changed: {}",
+        info.format.as_str(),
+        info.changed
+    )?;
+    out!(
+        "Archived: {} | Source present: {}",
+        if info.archived { "yes" } else { "no" },
+        if info.source_present { "yes" } else { "no" }
+    )?;
+    if let Some(lines) = info.source_lines {
+        out!(
+            "Original: {} bytes ({lines} lines) | Emitted: {} bytes | Omitted lines: {}",
+            info.original_bytes,
+            info.emitted_bytes,
+            info.omitted_lines
+        )?;
+    } else {
+        out!(
+            "Original: {} bytes | Emitted: {} bytes | Omitted lines: {}",
+            info.original_bytes,
+            info.emitted_bytes,
+            info.omitted_lines
+        )?;
+    }
+    out!(
+        "Tokens ({:?}/{}): {} -> {} ({} saved)",
+        info.tokenizer,
+        info.count_kind,
+        info.original_tokens,
+        info.emitted_tokens,
+        info.saved_tokens
+    )?;
+    out!("SHA-256: {}", info.sha256)?;
+    out!(
+        "Created: {} | Expires: {}",
+        info.created_at,
+        info.expires_at
+    )?;
+    Ok(())
 }
