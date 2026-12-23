@@ -200,7 +200,7 @@ fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
     let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
     let file = exchange(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
     );
@@ -413,7 +413,7 @@ fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
     assert_eq!(responses[3]["id"], 4);
     assert_eq!(
         responses[3]["result"]["tools"].as_array().unwrap().len(),
-        10
+        11
     );
 }
 
@@ -2752,4 +2752,127 @@ fn read_output_streams_large_payload_and_guards_existing_files_symlinks_and_corr
         leftovers.is_empty(),
         "temp files left behind: {leftovers:?}"
     );
+}
+#[test]
+fn cli_rm_deletes_single_handle_and_validates_errors() {
+    let store = tempfile::tempdir().unwrap();
+    let sample = "INFO step\n".repeat(40);
+
+    // Compact two inputs
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+            .args([
+                "--store",
+                store.path().to_str().unwrap(),
+                "--session",
+                "rm-cli",
+                "compact",
+                "-",
+                "--format",
+                "logs",
+                "--json",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(sample.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        handles.push(body["source"].as_str().unwrap().to_owned());
+    }
+
+    // Delete first handle with --json
+    let rm_json = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "rm-cli",
+            "rm",
+            &handles[0],
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_json.status.success());
+    let rep: serde_json::Value = serde_json::from_slice(&rm_json.stdout).unwrap();
+    assert_eq!(rep["handle"], handles[0]);
+    assert_eq!(rep["deleted"], true);
+    assert!(rep["freed_bytes"].as_u64().unwrap() > 0);
+
+    // Deleting same handle again fails with non-zero exit
+    let rm_again = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "rm-cli",
+            "rm",
+            &handles[0],
+        ])
+        .output()
+        .unwrap();
+    assert!(!rm_again.status.success());
+    assert!(
+        String::from_utf8_lossy(&rm_again.stderr).contains("not found"),
+        "expected not found stderr, got: {}",
+        String::from_utf8_lossy(&rm_again.stderr)
+    );
+
+    // Delete second handle via alias delete in human mode
+    let rm_human = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "rm-cli",
+            "delete",
+            &handles[1],
+        ])
+        .output()
+        .unwrap();
+    assert!(rm_human.status.success());
+    let stdout = String::from_utf8_lossy(&rm_human.stdout);
+    assert!(stdout.contains(&handles[1]));
+    assert!(stdout.contains("bytes freed"));
+
+    // Invalid handle fails cleanly
+    let rm_bad = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "rm-cli",
+            "rm",
+            "../bad",
+        ])
+        .output()
+        .unwrap();
+    assert!(!rm_bad.status.success());
+
+    // Store verify is clean
+    let verify = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "rm-cli",
+            "verify",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(verify.status.success());
+    let v: serde_json::Value = serde_json::from_slice(&verify.stdout).unwrap();
+    assert!(v["issues"].as_array().unwrap().is_empty());
+    assert_eq!(v["checked_records"], 0);
+    assert_eq!(v["orphan_files"], 0);
 }

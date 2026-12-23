@@ -271,6 +271,14 @@ pub struct PruneReport {
     pub entries: Vec<PruneEntry>,
 }
 
+/// Summary of a single handle removed by [`Store::delete`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteReport {
+    pub handle: String,
+    pub deleted: bool,
+    pub freed_bytes: u64,
+}
+
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
@@ -1160,6 +1168,56 @@ impl Store {
                 .then_with(|| a.format.as_str().cmp(b.format.as_str()))
         });
         Ok(StatsWithFormats { stats, by_format })
+    }
+
+    /// Delete a single handle (its metadata and archived original, if present)
+    /// from the session. Returns an error if the handle is invalid or does not exist.
+    pub fn delete(&self, id: &str) -> Result<DeleteReport> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+
+        let meta_path = self.dir.join(format!("{id}.json"));
+        let meta = match fs::symlink_metadata(&meta_path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                bail!("source handle not found: {id}");
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ensure!(
+            meta.is_file() && !meta.file_type().is_symlink(),
+            "refusing to delete non-regular metadata file"
+        );
+        let meta_bytes = meta.len();
+
+        let source_path = self.dir.join(format!("{id}.txt"));
+        let source_bytes = match fs::symlink_metadata(&source_path) {
+            Ok(src_meta) => {
+                ensure!(
+                    src_meta.is_file() && !src_meta.file_type().is_symlink(),
+                    "refusing to delete non-regular source file"
+                );
+                Some(src_meta.len())
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+
+        let mut freed_bytes = 0u64;
+        if let Some(src_bytes) = source_bytes {
+            fs::remove_file(&source_path)
+                .with_context(|| format!("removing archived source for handle {id}"))?;
+            freed_bytes = freed_bytes.saturating_add(src_bytes);
+        }
+        fs::remove_file(&meta_path)
+            .with_context(|| format!("removing metadata for handle {id}"))?;
+        freed_bytes = freed_bytes.saturating_add(meta_bytes);
+
+        Ok(DeleteReport {
+            handle: id.to_owned(),
+            deleted: true,
+            freed_bytes,
+        })
     }
 
     pub fn prune(&self) -> Result<usize> {
@@ -3145,5 +3203,104 @@ INFO line 15
         // Active record remains intact
         assert!(active_store.dir.join(format!("{h_active}.json")).exists());
         assert!(active_store.dir.join(format!("{h_active}.txt")).exists());
+    }
+    #[test]
+    fn store_delete_removes_single_handle_and_keeps_store_consistent() {
+        use nikyu_core::{Format, Policy, Tokenizer, compact};
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "del").unwrap();
+
+        let h1 = handle();
+        let h2 = handle();
+        let h3 = handle();
+
+        let src1 = "INFO repeated line\n".repeat(40);
+        let c1 = compact(
+            &src1,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h1,
+            &Policy::default(),
+        );
+        store.record(&h1, &src1, &c1).unwrap();
+
+        let src2 = "keep me\n".repeat(20);
+        let c2 = compact(
+            &src2,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h2,
+            &Policy::default(),
+        );
+        store.record(&h2, &src2, &c2).unwrap();
+
+        // Passthrough (unarchived) record
+        let src3 = "small\n";
+        let c3 = compact(
+            src3,
+            Format::Raw,
+            Tokenizer::Estimate,
+            &h3,
+            &Policy::default(),
+        );
+        store.record(&h3, src3, &c3).unwrap();
+
+        let expected_h1_bytes = fs::symlink_metadata(store.dir.join(format!("{h1}.json")))
+            .unwrap()
+            .len()
+            + fs::symlink_metadata(store.dir.join(format!("{h1}.txt")))
+                .unwrap()
+                .len();
+
+        let rep = store.delete(&h1).unwrap();
+        assert_eq!(rep.handle, h1);
+        assert!(rep.deleted);
+        assert_eq!(rep.freed_bytes, expected_h1_bytes);
+        assert!(!store.dir.join(format!("{h1}.json")).exists());
+        assert!(!store.dir.join(format!("{h1}.txt")).exists());
+
+        // Subsequent info/read/delete on h1 fail
+        assert!(store.info(&h1).is_err());
+        assert!(store.read(&h1).is_err());
+        let err = store.delete(&h1).unwrap_err();
+        assert!(
+            err.to_string().contains("not found"),
+            "unexpected err: {err:#}"
+        );
+
+        // Delete unarchived record h3 (no .txt file)
+        let rep3 = store.delete(&h3).unwrap();
+        assert_eq!(rep3.handle, h3);
+        assert!(rep3.deleted);
+        assert!(rep3.freed_bytes > 0);
+        assert!(!store.dir.join(format!("{h3}.json")).exists());
+
+        // Other handle h2, list, stats, and verify remain 100% consistent
+        assert_eq!(store.read(&h2).unwrap(), src2);
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].handle, h2);
+        let stats = store.stats().unwrap();
+        assert_eq!(stats.records, 1);
+        let verify = store.verify().unwrap();
+        assert!(verify.is_clean(), "verify failed: {verify:?}");
+        assert_eq!(verify.checked_records, 1);
+        assert_eq!(verify.orphan_files, 0);
+
+        // Invalid / path-traversal handles are rejected
+        for bad in [
+            "",
+            "../etc/passwd",
+            "../../secret",
+            "short",
+            "0123456789ABCDEF0123456789ABCDEF",
+            "0123456789abcdef0123456789abcde/",
+        ] {
+            let err = store.delete(bad).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid source handle"),
+                "bad handle {bad:?} gave: {err:#}"
+            );
+        }
     }
 }

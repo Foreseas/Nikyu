@@ -79,6 +79,12 @@ struct CountArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DeleteArgs {
+    handle: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ExportArgs {
     handle: String,
     path: String,
@@ -171,7 +177,9 @@ fn tools() -> Value {
         {"name":"nikyu_count","description":"Count local o200k_base tokens, bytes, and lines for a UTF-8 text string without writing to the store.",
          "inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
         {"name":"nikyu_export","description":"Stream an archived original (including payloads > 1 MiB) atomically to a file strictly within the configured MCP root without flooding context.",
-         "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"overwrite":{"type":"boolean","default":false}},"required":["handle","path"],"additionalProperties":false}}
+         "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"overwrite":{"type":"boolean","default":false}},"required":["handle","path"],"additionalProperties":false}},
+        {"name":"nikyu_delete","description":"Delete a single stored Nikyu handle (metadata and archived original) from this session.",
+         "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1}},"required":["handle"],"additionalProperties":false}}
     ]})
 }
 
@@ -540,6 +548,15 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                 "encoding": "o200k_base",
             }))?
         }
+        "nikyu_delete" => {
+            let args: DeleteArgs = serde_json::from_value(args)?;
+            ensure!(!args.handle.is_empty(), "handle must not be empty");
+            let report = ctx
+                .open_store()?
+                .delete(&args.handle)
+                .map_err(|e| explain_busy(e, "delete unavailable; retry the tool call"))?;
+            serde_json::to_string(&report)?
+        }
         "nikyu_export" => {
             let args: ExportArgs = serde_json::from_value(args)?;
             ensure!(!args.handle.is_empty(), "handle must not be empty");
@@ -708,6 +725,7 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
                     | "nikyu_doctor"
                     | "nikyu_count"
                     | "nikyu_export"
+                    | "nikyu_delete"
             ) {
                 return Some(error(id, -32602, "unknown tool"));
             }
@@ -1916,7 +1934,7 @@ line7
         let root_path = root.path().canonicalize().unwrap();
         let mut init = true;
 
-        // tools/list advertises all 10 tools
+        // tools/list advertises all 11 tools
         let listed = dispatch(
             &ctx,
             &root_path,
@@ -1925,7 +1943,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let verify_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_verify")
@@ -2142,7 +2160,7 @@ line7
         let root_path = root.path().canonicalize().unwrap();
         let mut init = true;
 
-        // tools/list advertises 10 tools including nikyu_doctor, nikyu_count, and nikyu_export
+        // tools/list advertises 11 tools including nikyu_doctor, nikyu_count, nikyu_export, and nikyu_delete
         let listed = dispatch(
             &ctx,
             &root_path,
@@ -2151,7 +2169,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let doctor_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_doctor")
@@ -2306,7 +2324,7 @@ line7
 
         let mut init = true;
 
-        // 1. tools/list advertises 10 tools including nikyu_export
+        // 1. tools/list advertises 11 tools including nikyu_export
         let listed = dispatch(
             &ctx,
             &root_path,
@@ -2315,7 +2333,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 10);
+        assert_eq!(tools.len(), 11);
         let export_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_export")
@@ -2551,5 +2569,171 @@ line7
             leftovers.is_empty(),
             "corrupt export must leave neither destination nor temp files, found: {leftovers:?}"
         );
+    }
+    #[test]
+    fn nikyu_delete_removes_handle_validates_inputs_and_keeps_verify_clean() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join("store");
+        let root = dir.path().join("root");
+        fs::create_dir_all(&root).unwrap();
+        let ctx = Context {
+            store: store_dir,
+            session: "mcp-del".to_string(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 50 * 1024 * 1024,
+            lock_timeout: std::time::Duration::from_secs(2),
+        };
+        let mut init = true;
+
+        // 1. tools/list advertises 11 tools including nikyu_delete
+        let list_resp = dispatch(
+            &ctx,
+            &root,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 11);
+        assert!(tools.iter().any(|t| t["name"] == "nikyu_delete"));
+
+        // Seed two handles
+        let payload = "INFO repeated line\n".repeat(40);
+        let store = ctx.open_store().unwrap();
+        let h1 = nikyu_store::handle();
+        let c1 = nikyu_core::compact(
+            &payload,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h1,
+            &Policy::default(),
+        );
+        store.record(&h1, &payload, &c1).unwrap();
+        let h2 = nikyu_store::handle();
+        let c2 = nikyu_core::compact(
+            &payload,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h2,
+            &Policy::default(),
+        );
+        store.record(&h2, &payload, &c2).unwrap();
+
+        // 2. Delete h1 via nikyu_delete
+        let del_resp = dispatch(
+            &ctx,
+            &root,
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{"name":"nikyu_delete","arguments":{"handle": h1}}
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_ne!(del_resp["result"]["isError"], true);
+        let del_body: Value =
+            serde_json::from_str(del_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(del_body["handle"], h1);
+        assert_eq!(del_body["deleted"], true);
+        assert!(del_body["freed_bytes"].as_u64().unwrap() > 0);
+
+        // 3. Subsequent nikyu_info, nikyu_read, and nikyu_delete on h1 return isError: true
+        for (id, tool) in [(3, "nikyu_info"), (4, "nikyu_read"), (5, "nikyu_delete")] {
+            let r = dispatch(
+                &ctx,
+                &root,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "method":"tools/call",
+                    "params":{"name":tool,"arguments":{"handle": h1}}
+                }),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(
+                r["result"]["isError"], true,
+                "{tool} should error on deleted handle"
+            );
+        }
+
+        // 4. nikyu_verify reports ok: true and h2 remains readable
+        let verify_resp = dispatch(
+            &ctx,
+            &root,
+            json!({
+                "jsonrpc":"2.0",
+                "id":6,
+                "method":"tools/call",
+                "params":{"name":"nikyu_verify","arguments":{}}
+            }),
+            &mut init,
+        )
+        .unwrap();
+        let verify_body: Value = serde_json::from_str(
+            verify_resp["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(verify_body["issues"].as_array().unwrap().is_empty());
+        assert_eq!(verify_body["checked_records"], 1);
+        assert_eq!(verify_body["orphan_files"], 0);
+
+        let read_h2 = dispatch(
+            &ctx,
+            &root,
+            json!({
+                "jsonrpc":"2.0",
+                "id":7,
+                "method":"tools/call",
+                "params":{"name":"nikyu_read","arguments":{"handle": h2}}
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_ne!(read_h2["result"]["isError"], true);
+        assert_eq!(read_h2["result"]["content"][0]["text"], payload);
+
+        // 5. Validation: unknown field, wrong type, empty/traversal handle -> isError: true
+        for (id, args) in [
+            (8, json!({"handle": h2, "extra": true})),
+            (9, json!({"handle": 123})),
+            (10, json!({"handle": ""})),
+            (11, json!({"handle": "../etc/passwd"})),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "method":"tools/call",
+                    "params":{"name":"nikyu_delete","arguments": args}
+                }),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["result"]["isError"], true, "id={id} should be isError");
+        }
+
+        // 6. Non-object arguments -> JSON-RPC -32602
+        let non_obj = dispatch(
+            &ctx,
+            &root,
+            json!({
+                "jsonrpc":"2.0",
+                "id":12,
+                "method":"tools/call",
+                "params":{"name":"nikyu_delete","arguments":["bad"]}
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(non_obj["error"]["code"], -32602);
     }
 }

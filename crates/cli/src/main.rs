@@ -168,6 +168,14 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Delete a single stored handle (metadata and archived original) from the session.
+    #[command(visible_alias = "delete")]
+    Rm {
+        handle: String,
+        /// Emit delete summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete only expired records in the selected session.
     Prune {
         /// Preview expired records, orphans, and bytes that would be removed without deleting anything.
@@ -949,6 +957,21 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             if !report.is_clean() {
                 return Ok(1);
+            }
+        }
+        Commands::Rm { handle, json } => {
+            let report = ctx
+                .open_store()?
+                .delete(&handle)
+                .map_err(|e| explain_busy(e, "handle deletion unavailable; retry"))?;
+            if json {
+                out!("{}", serde_json::to_string(&report)?)?;
+            } else {
+                out!(
+                    "Deleted {} ({} bytes freed).",
+                    report.handle,
+                    report.freed_bytes
+                )?;
             }
         }
         Commands::Prune { dry_run, json } => {
