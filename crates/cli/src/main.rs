@@ -156,8 +156,21 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Verify integrity of stored records and archived originals without modifying the store.
+    Verify {
+        /// Emit verification report as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete only expired records in the selected session.
-    Prune,
+    Prune {
+        /// Preview expired records, orphans, and bytes that would be removed without deleting anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit prune summary as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Check store access, selected encoding, and supported capabilities.
     Doctor {
         /// Emit diagnostics as JSON.
@@ -742,12 +755,73 @@ fn execute(cli: Cli) -> Result<i32> {
                 )?;
             }
         }
-        Commands::Prune => {
-            let removed = ctx
+        Commands::Verify { json } => {
+            let report = ctx
                 .open_store()?
-                .prune()
-                .map_err(|e| explain_busy(e, "nothing pruned; retry"))?;
-            out!("Removed {removed} expired records.")?;
+                .verify()
+                .map_err(|e| explain_busy(e, "store verification unavailable; retry"))?;
+            if json {
+                out!("{}", serde_json::to_string(&report)?)?;
+            } else {
+                out!(
+                    "Checked: {} records ({} active, {} expired, {} corrupt, {} skipped)",
+                    report.checked_records,
+                    report.valid_active,
+                    report.valid_expired,
+                    report.corrupt_records,
+                    report.skipped_records
+                )?;
+                out!(
+                    "Orphans: {} | Quarantined: {}",
+                    report.orphan_files,
+                    report.quarantined_files
+                )?;
+                if report.is_clean() {
+                    out!("Store integrity OK.")?;
+                } else {
+                    for issue in &report.issues {
+                        out!(
+                            "  [{}] {}: {}",
+                            issue.kind.as_str(),
+                            issue.file,
+                            issue.detail
+                        )?;
+                    }
+                }
+            }
+            if !report.is_clean() {
+                return Ok(1);
+            }
+        }
+        Commands::Prune { dry_run, json } => {
+            if dry_run {
+                let report = ctx
+                    .open_store()?
+                    .prune_dry_run()
+                    .map_err(|e| explain_busy(e, "prune preview unavailable; retry"))?;
+                if json {
+                    out!("{}", serde_json::to_string(&report)?)?;
+                } else {
+                    let total = report.removed_records + report.removed_orphans;
+                    out!(
+                        "Would remove {total} expired entries ({} files, {} bytes).",
+                        report.removed_files,
+                        report.reclaimed_bytes
+                    )?;
+                }
+            } else if json {
+                let report = ctx
+                    .open_store()?
+                    .prune_report()
+                    .map_err(|e| explain_busy(e, "nothing pruned; retry"))?;
+                out!("{}", serde_json::to_string(&report)?)?;
+            } else {
+                let removed = ctx
+                    .open_store()?
+                    .prune()
+                    .map_err(|e| explain_busy(e, "nothing pruned; retry"))?;
+                out!("Removed {removed} expired records.")?;
+            }
         }
         Commands::Doctor { json } => {
             ctx.open_store()?

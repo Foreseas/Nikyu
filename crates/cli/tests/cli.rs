@@ -2493,3 +2493,113 @@ fn read_whole_source_bounded_rejects_oversized_and_verifies_sha256() {
         String::from_utf8_lossy(&corrupted.stderr)
     );
 }
+
+#[test]
+fn verify_and_prune_dry_run_cli_behavior() {
+    let root = tempfile::tempdir().unwrap();
+    let log_path = root.path().join("verify.log");
+    let mut input = String::new();
+    for _ in 0..50 {
+        input.push_str("INFO steady heartbeat payload\n");
+    }
+    std::fs::write(&log_path, &input).unwrap();
+
+    // Compact an active record
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    let handle = parsed["source"].as_str().unwrap().to_owned();
+
+    // Clean store -> verify exits 0 and emits valid JSON report
+    let clean = nikyu(root.path())
+        .args(["verify", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(clean.status.code(), Some(0));
+    let report: Value = serde_json::from_slice(&clean.stdout).unwrap();
+    assert_eq!(report["checked_records"], 1);
+    assert_eq!(report["valid_active"], 1);
+    assert_eq!(report["corrupt_records"], 0);
+    assert_eq!(report["issues"].as_array().unwrap().len(), 0);
+
+    // Compact a second record and mark it expired on disk
+    let expired = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(expired.status.success());
+    let exp_parsed: Value = serde_json::from_slice(&expired.stdout).unwrap();
+    let exp_handle = exp_parsed["source"].as_str().unwrap().to_owned();
+    let session_dir = std::fs::read_dir(root.path().join(".nikyu/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let exp_meta_path = session_dir.join(format!("{exp_handle}.json"));
+    let mut exp_meta: Value =
+        serde_json::from_slice(&std::fs::read(&exp_meta_path).unwrap()).unwrap();
+    exp_meta["expires_at"] = json!(1);
+    std::fs::write(&exp_meta_path, serde_json::to_vec(&exp_meta).unwrap()).unwrap();
+
+    // prune --dry-run --json previews removal without deleting anything
+    let dry = nikyu(root.path())
+        .args(["prune", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(dry.status.code(), Some(0));
+    let dry_report: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert_eq!(dry_report["dry_run"], true);
+    assert_eq!(dry_report["removed_records"], 1);
+    assert_eq!(dry_report["removed_files"], 2);
+    assert!(dry_report["reclaimed_bytes"].as_u64().unwrap() > 0);
+
+    // Expired handle still exists after dry-run
+    let still_there = nikyu(root.path())
+        .args(["info", &exp_handle, "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(still_there.status.code(), Some(0));
+
+    // Corrupt active record's archived source and add a stale staging file
+    std::fs::write(session_dir.join(format!("{handle}.txt")), "corrupted\n").unwrap();
+    std::fs::write(session_dir.join("staging-broken"), "partial").unwrap();
+
+    // verify exits 1 on corruption/orphans and does not modify files
+    let bad = nikyu(root.path())
+        .args(["verify", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad.status.code(), Some(1));
+    let bad_report: Value = serde_json::from_slice(&bad.stdout).unwrap();
+    assert_eq!(bad_report["corrupt_records"], 1);
+    assert_eq!(bad_report["orphan_files"], 1);
+    assert!(session_dir.join(format!("{handle}.txt")).exists());
+    assert!(session_dir.join("staging-broken").exists());
+
+    // Actual prune --json removes the expired record
+    let pruned = nikyu(root.path())
+        .args(["prune", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(pruned.status.code(), Some(0));
+    let prune_report: Value = serde_json::from_slice(&pruned.stdout).unwrap();
+    assert_eq!(prune_report["dry_run"], false);
+    assert_eq!(prune_report["removed_records"], 1);
+    assert_eq!(prune_report["removed_files"], 2);
+}

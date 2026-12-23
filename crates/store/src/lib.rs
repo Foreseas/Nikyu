@@ -178,6 +178,99 @@ pub struct StatsWithFormats {
     pub by_format: Vec<FormatStats>,
 }
 
+/// Classification of one integrity or cleanliness issue found by [`Store::verify`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifyIssueKind {
+    CorruptMetadata,
+    UnsupportedMetadata,
+    MissingSource,
+    SourceTooLarge,
+    Sha256Mismatch,
+    SourceReadError,
+    OrphanSource,
+    StaleStaging,
+    QuarantinedFile,
+    NonRegularEntry,
+}
+
+impl VerifyIssueKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::CorruptMetadata => "corrupt_metadata",
+            Self::UnsupportedMetadata => "unsupported_metadata",
+            Self::MissingSource => "missing_source",
+            Self::SourceTooLarge => "source_too_large",
+            Self::Sha256Mismatch => "sha256_mismatch",
+            Self::SourceReadError => "source_read_error",
+            Self::OrphanSource => "orphan_source",
+            Self::StaleStaging => "stale_staging",
+            Self::QuarantinedFile => "quarantined_file",
+            Self::NonRegularEntry => "non_regular_entry",
+        }
+    }
+}
+
+/// One problem discovered by [`Store::verify`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyIssue {
+    pub kind: VerifyIssueKind,
+    pub file: String,
+    pub handle: Option<String>,
+    pub detail: String,
+}
+
+/// Read-only integrity report returned by [`Store::verify`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub checked_records: usize,
+    pub valid_active: usize,
+    pub valid_expired: usize,
+    pub corrupt_records: usize,
+    pub skipped_records: usize,
+    pub orphan_files: usize,
+    pub quarantined_files: usize,
+    pub issues: Vec<VerifyIssue>,
+}
+
+impl VerifyReport {
+    /// True when no corrupt/damaged records, missing/mismatched sources,
+    /// orphan/staging files, or quarantined files were found.
+    pub fn is_clean(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
+/// Classification of one file targeted by [`Store::prune_dry_run`] or [`Store::prune_report`].
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PruneEntryKind {
+    ExpiredMetadata,
+    ExpiredSource,
+    OrphanSource,
+    StaleStaging,
+    QuarantinedFile,
+}
+
+/// One file targeted by [`Store::prune_dry_run`] or [`Store::prune_report`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneEntry {
+    pub file: String,
+    pub kind: PruneEntryKind,
+    pub bytes: u64,
+}
+
+/// Summary of expired/orphan entries removed (or that would be removed in dry-run mode).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PruneReport {
+    pub dry_run: bool,
+    pub removed_records: usize,
+    pub removed_orphans: usize,
+    pub removed_files: usize,
+    pub reclaimed_bytes: u64,
+    pub entries: Vec<PruneEntry>,
+}
+
 #[derive(Debug)]
 pub struct Store {
     dir: PathBuf,
@@ -1048,6 +1141,339 @@ impl Store {
         self.prune_locked(PruneMode::Explicit)
     }
 
+    /// Stream-verify every stored record and archived original in O(1) memory
+    /// without modifying, quarantining, or deleting any file in the store.
+    pub fn verify(&self) -> Result<VerifyReport> {
+        let _lock = self.lock()?;
+        let mut dir_entries: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(&self.dir)? {
+            let path = entry?.path();
+            dir_entries.push((file_name(&path).to_owned(), path));
+        }
+        dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let now = now();
+        let mut report = VerifyReport::default();
+
+        for (name, path) in &dir_entries {
+            if name == ".lock" || name == PRUNE_MARKER {
+                continue;
+            }
+            if is_quarantined(name) {
+                report.quarantined_files += 1;
+                report.issues.push(VerifyIssue {
+                    kind: VerifyIssueKind::QuarantinedFile,
+                    file: name.clone(),
+                    handle: None,
+                    detail: "quarantined corrupt store file".into(),
+                });
+                continue;
+            }
+            if name.starts_with("staging-") {
+                report.orphan_files += 1;
+                report.issues.push(VerifyIssue {
+                    kind: VerifyIssueKind::StaleStaging,
+                    file: name.clone(),
+                    handle: None,
+                    detail: "leftover staging file".into(),
+                });
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str());
+            let ext = path.extension().and_then(|s| s.to_str());
+
+            if ext == Some("json") && stem.is_some_and(valid_handle) {
+                let handle = stem.unwrap().to_owned();
+                report.checked_records += 1;
+                if !is_regular(path) {
+                    report.corrupt_records += 1;
+                    report.issues.push(VerifyIssue {
+                        kind: VerifyIssueKind::NonRegularEntry,
+                        file: name.clone(),
+                        handle: Some(handle),
+                        detail: "metadata path is not a regular file".into(),
+                    });
+                    continue;
+                }
+                match self.load_path(path)? {
+                    Loaded::Corrupt(reason) => {
+                        report.corrupt_records += 1;
+                        report.issues.push(VerifyIssue {
+                            kind: VerifyIssueKind::CorruptMetadata,
+                            file: name.clone(),
+                            handle: Some(handle),
+                            detail: reason,
+                        });
+                    }
+                    Loaded::Skipped(reason) => {
+                        report.skipped_records += 1;
+                        report.issues.push(VerifyIssue {
+                            kind: VerifyIssueKind::UnsupportedMetadata,
+                            file: name.clone(),
+                            handle: Some(handle),
+                            detail: reason,
+                        });
+                    }
+                    Loaded::Record(record) => {
+                        if record.archived {
+                            let source = self.dir.join(format!("{}.txt", record.handle));
+                            let source_name = format!("{}.txt", record.handle);
+                            match fs::symlink_metadata(&source) {
+                                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                                    report.corrupt_records += 1;
+                                    report.issues.push(VerifyIssue {
+                                        kind: VerifyIssueKind::MissingSource,
+                                        file: source_name,
+                                        handle: Some(handle),
+                                        detail: "archived source file is missing".into(),
+                                    });
+                                    continue;
+                                }
+                                Err(e) => {
+                                    report.corrupt_records += 1;
+                                    report.issues.push(VerifyIssue {
+                                        kind: VerifyIssueKind::SourceReadError,
+                                        file: source_name,
+                                        handle: Some(handle),
+                                        detail: e.to_string(),
+                                    });
+                                    continue;
+                                }
+                                Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
+                                    report.corrupt_records += 1;
+                                    report.issues.push(VerifyIssue {
+                                        kind: VerifyIssueKind::NonRegularEntry,
+                                        file: source_name,
+                                        handle: Some(handle),
+                                        detail: "archived source is not a regular file".into(),
+                                    });
+                                    continue;
+                                }
+                                Ok(meta) if meta.len() > MAX_SOURCE_BYTES => {
+                                    report.corrupt_records += 1;
+                                    report.issues.push(VerifyIssue {
+                                        kind: VerifyIssueKind::SourceTooLarge,
+                                        file: source_name,
+                                        handle: Some(handle),
+                                        detail: format!(
+                                            "archived source exceeds {} byte limit",
+                                            MAX_SOURCE_BYTES
+                                        ),
+                                    });
+                                    continue;
+                                }
+                                Ok(_) => match stream_verify_sha256(&source, &record.sha256) {
+                                    Ok(()) => (),
+                                    Err(SourceVerifyError::TooLarge) => {
+                                        report.corrupt_records += 1;
+                                        report.issues.push(VerifyIssue {
+                                            kind: VerifyIssueKind::SourceTooLarge,
+                                            file: source_name,
+                                            handle: Some(handle),
+                                            detail: format!(
+                                                "archived source exceeds {} byte limit",
+                                                MAX_SOURCE_BYTES
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                    Err(SourceVerifyError::DigestMismatch { actual }) => {
+                                        report.corrupt_records += 1;
+                                        report.issues.push(VerifyIssue {
+                                            kind: VerifyIssueKind::Sha256Mismatch,
+                                            file: source_name,
+                                            handle: Some(handle),
+                                            detail: format!(
+                                                "expected SHA-256 {}, got {actual}",
+                                                record.sha256
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                    Err(SourceVerifyError::Io(e)) => {
+                                        report.corrupt_records += 1;
+                                        report.issues.push(VerifyIssue {
+                                            kind: VerifyIssueKind::SourceReadError,
+                                            file: source_name,
+                                            handle: Some(handle),
+                                            detail: e.to_string(),
+                                        });
+                                        continue;
+                                    }
+                                },
+                            }
+                        }
+                        if record.expires_at <= now {
+                            report.valid_expired += 1;
+                        } else {
+                            report.valid_active += 1;
+                        }
+                    }
+                }
+                continue;
+            }
+
+            if ext == Some("txt") && stem.is_some_and(valid_handle) {
+                let json_path = path.with_extension("json");
+                if fs::symlink_metadata(&json_path).is_err() {
+                    report.orphan_files += 1;
+                    report.issues.push(VerifyIssue {
+                        kind: VerifyIssueKind::OrphanSource,
+                        file: name.clone(),
+                        handle: stem.map(str::to_owned),
+                        detail: "archived source has no matching metadata record".into(),
+                    });
+                }
+            }
+        }
+
+        Ok(report)
+    }
+
+    /// Preview expired records, expired orphans, and bytes that [`Store::prune`]
+    /// would remove, without modifying, quarantining, or deleting any file.
+    pub fn prune_dry_run(&self) -> Result<PruneReport> {
+        let _lock = self.lock()?;
+        self.prune_report_locked(true)
+    }
+
+    /// Delete expired records and expired orphans in the session, returning a
+    /// structured breakdown of removed files and reclaimed bytes.
+    pub fn prune_report(&self) -> Result<PruneReport> {
+        let _lock = self.lock()?;
+        self.prune_report_locked(false)
+    }
+
+    fn prune_report_locked(&self, dry_run: bool) -> Result<PruneReport> {
+        let mut report = PruneReport {
+            dry_run,
+            ..PruneReport::default()
+        };
+        let mut failures: Vec<String> = Vec::new();
+        let now = now();
+
+        let mut paths = self.paths()?;
+        paths.sort_by(|a, b| file_name(a).cmp(file_name(b)));
+
+        for path in paths {
+            let record = if dry_run {
+                match self.load_path(&path) {
+                    Ok(Loaded::Record(record)) => record,
+                    Ok(Loaded::Corrupt(_) | Loaded::Skipped(_)) => continue,
+                    Err(e) => {
+                        failures.push(format!("{}: {e:#}", file_name(&path)));
+                        continue;
+                    }
+                }
+            } else {
+                match self.load_locked(&path, true) {
+                    Ok(Some(record)) => record,
+                    Ok(None) => continue,
+                    Err(e) => {
+                        failures.push(format!("{}: {e:#}", file_name(&path)));
+                        continue;
+                    }
+                }
+            };
+            if record.expires_at <= now {
+                let meta_bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+                if !dry_run && let Err(e) = fs::remove_file(&path) {
+                    failures.push(format!("{}: {e}", file_name(&path)));
+                    continue;
+                }
+                report.removed_records += 1;
+                report.removed_files += 1;
+                report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(meta_bytes);
+                report.entries.push(PruneEntry {
+                    file: file_name(&path).to_owned(),
+                    kind: PruneEntryKind::ExpiredMetadata,
+                    bytes: meta_bytes,
+                });
+
+                let source = path.with_extension("txt");
+                if is_regular(&source) {
+                    let source_bytes = fs::symlink_metadata(&source).map(|m| m.len()).unwrap_or(0);
+                    if !dry_run && let Err(e) = fs::remove_file(&source) {
+                        failures.push(format!("{}: {e}", file_name(&source)));
+                    } else {
+                        report.removed_files += 1;
+                        report.reclaimed_bytes =
+                            report.reclaimed_bytes.saturating_add(source_bytes);
+                        report.entries.push(PruneEntry {
+                            file: file_name(&source).to_owned(),
+                            kind: PruneEntryKind::ExpiredSource,
+                            bytes: source_bytes,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut dir_entries: Vec<PathBuf> = fs::read_dir(&self.dir)?
+            .collect::<io::Result<Vec<_>>>()?
+            .into_iter()
+            .map(|e| e.path())
+            .collect();
+        dir_entries.sort_by(|a, b| file_name(a).cmp(file_name(b)));
+
+        for path in dir_entries {
+            let name = file_name(&path);
+            let blob = path.extension().is_some_and(|s| s == "txt")
+                && path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(valid_handle)
+                && fs::symlink_metadata(path.with_extension("json")).is_err();
+            let kind = if blob {
+                Some(PruneEntryKind::OrphanSource)
+            } else if name.starts_with("staging-") {
+                Some(PruneEntryKind::StaleStaging)
+            } else if is_quarantined(name) {
+                Some(PruneEntryKind::QuarantinedFile)
+            } else {
+                None
+            };
+            if let Some(kind) = kind
+                && is_regular(&path)
+            {
+                let age = match age_seconds(&path, name) {
+                    Ok(age) => age,
+                    Err(e) => {
+                        failures.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                };
+                if age >= self.ttl {
+                    let bytes = fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if !dry_run && let Err(e) = fs::remove_file(&path) {
+                        failures.push(format!("{name}: {e}"));
+                        continue;
+                    }
+                    report.removed_orphans += 1;
+                    report.removed_files += 1;
+                    report.reclaimed_bytes = report.reclaimed_bytes.saturating_add(bytes);
+                    report.entries.push(PruneEntry {
+                        file: name.to_owned(),
+                        kind,
+                        bytes,
+                    });
+                }
+            }
+        }
+
+        if failures.is_empty() {
+            if !dry_run {
+                self.mark_pruned();
+            }
+            return Ok(report);
+        }
+        bail!(
+            "could not prune {} expired store file(s): {}",
+            failures.len(),
+            failures.join("; ")
+        );
+    }
+
     fn prune_locked(&self, mode: PruneMode) -> Result<usize> {
         self.prune_with(mode, |path| fs::remove_file(path))
     }
@@ -1253,6 +1679,39 @@ pub struct LineSlice {
     pub start_line: usize,
     /// True when the slice was capped by `max_bytes`.
     pub truncated: bool,
+}
+
+enum SourceVerifyError {
+    TooLarge,
+    DigestMismatch { actual: String },
+    Io(io::Error),
+}
+
+/// Stream a source file through SHA-256 in fixed 64 KiB chunks (O(1) memory).
+fn stream_verify_sha256(
+    path: &Path,
+    expected_sha256: &str,
+) -> std::result::Result<(), SourceVerifyError> {
+    let mut file = File::open(path).map_err(SourceVerifyError::Io)?;
+    let mut hasher = Sha256::new();
+    let mut scratch = [0u8; 64 * 1024];
+    let mut seen: u64 = 0;
+    loop {
+        let n = file.read(&mut scratch).map_err(SourceVerifyError::Io)?;
+        if n == 0 {
+            break;
+        }
+        seen = seen.saturating_add(n as u64);
+        if seen > MAX_SOURCE_BYTES {
+            return Err(SourceVerifyError::TooLarge);
+        }
+        hasher.update(&scratch[..n]);
+    }
+    let actual = format!("{:x}", hasher.finalize());
+    if actual != expected_sha256 {
+        return Err(SourceVerifyError::DigestMismatch { actual });
+    }
+    Ok(())
 }
 
 struct HashingReader<R> {
@@ -2389,5 +2848,234 @@ mod tests {
             err.to_string().contains("SHA-256"),
             "expected SHA-256 error, got: {err}"
         );
+    }
+
+    #[test]
+    fn verify_clean_store_classifies_active_and_expired_without_modifying_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_store = Store::open(dir.path(), "verify-clean").unwrap();
+        let h_active = handle();
+        let active_text = "INFO line 1
+INFO line 2
+INFO line 3
+INFO line 4
+INFO line 5
+INFO line 6
+INFO line 7
+INFO line 8
+INFO line 9
+INFO line 10
+INFO line 11
+INFO line 12
+INFO line 13
+INFO line 14
+INFO line 15
+";
+        let active_compacted = nikyu_core::compact(
+            active_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_active,
+            &nikyu_core::Policy::default(),
+        );
+        active_store
+            .record(&h_active, active_text, &active_compacted)
+            .unwrap();
+
+        let expired_store = Store::open(dir.path(), "verify-clean")
+            .unwrap()
+            .with_limits(0, DEFAULT_QUOTA);
+        let h_expired = handle();
+        let expired_text = "short text
+";
+        let expired_compacted = nikyu_core::compact(
+            expired_text,
+            nikyu_core::Format::Raw,
+            nikyu_core::Tokenizer::Estimate,
+            &h_expired,
+            &nikyu_core::Policy::default(),
+        );
+        expired_store
+            .record(&h_expired, expired_text, &expired_compacted)
+            .unwrap();
+
+        let report = active_store.verify().unwrap();
+        assert!(report.is_clean());
+        assert_eq!(report.checked_records, 2);
+        assert_eq!(report.valid_active, 1);
+        assert_eq!(report.valid_expired, 1);
+        assert_eq!(report.corrupt_records, 0);
+        assert_eq!(report.skipped_records, 0);
+        assert_eq!(report.orphan_files, 0);
+        assert_eq!(report.quarantined_files, 0);
+        assert!(report.issues.is_empty());
+    }
+
+    #[test]
+    fn verify_detects_corruption_and_orphans_without_modifying_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "verify-issues").unwrap();
+
+        // 1. Valid archived record whose .txt gets corrupted (SHA-256 mismatch)
+        let h_mismatch = handle();
+        let text = "INFO heartbeat
+"
+        .repeat(40);
+        let compacted = nikyu_core::compact(
+            &text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_mismatch,
+            &nikyu_core::Policy::default(),
+        );
+        assert!(compacted.report.changed);
+        store.record(&h_mismatch, &text, &compacted).unwrap();
+        fs::write(
+            store.dir.join(format!("{h_mismatch}.txt")),
+            "tampered
+",
+        )
+        .unwrap();
+
+        // 2. Valid archived record whose .txt is deleted (missing source)
+        let h_missing = handle();
+        let compacted2 = nikyu_core::compact(
+            &text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_missing,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h_missing, &text, &compacted2).unwrap();
+        fs::remove_file(store.dir.join(format!("{h_missing}.txt"))).unwrap();
+
+        // 3. Corrupt metadata JSON
+        let h_corrupt = handle();
+        let corrupt_json = store.dir.join(format!("{h_corrupt}.json"));
+        fs::write(&corrupt_json, "{not valid json").unwrap();
+
+        // 4. Orphan .txt without .json
+        let h_orphan = handle();
+        fs::write(
+            store.dir.join(format!("{h_orphan}.txt")),
+            "orphan payload
+",
+        )
+        .unwrap();
+
+        // 5. Leftover staging file and quarantined file
+        fs::write(store.dir.join("staging-leftover"), "temp").unwrap();
+        fs::write(
+            store.dir.join(format!("{}.json.corrupt-100", handle())),
+            "{}",
+        )
+        .unwrap();
+
+        let before: Vec<String> = {
+            let mut names: Vec<String> = fs::read_dir(&store.dir)
+                .unwrap()
+                .map(|e| file_name(&e.unwrap().path()).to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+
+        let report = store.verify().unwrap();
+        assert!(!report.is_clean());
+        assert_eq!(report.checked_records, 3);
+        assert_eq!(report.valid_active, 0);
+        assert_eq!(report.corrupt_records, 3);
+        assert_eq!(report.orphan_files, 2);
+        assert_eq!(report.quarantined_files, 1);
+
+        let kinds: Vec<VerifyIssueKind> = report.issues.iter().map(|i| i.kind).collect();
+        assert!(kinds.contains(&VerifyIssueKind::Sha256Mismatch));
+        assert!(kinds.contains(&VerifyIssueKind::MissingSource));
+        assert!(kinds.contains(&VerifyIssueKind::CorruptMetadata));
+        assert!(kinds.contains(&VerifyIssueKind::OrphanSource));
+        assert!(kinds.contains(&VerifyIssueKind::StaleStaging));
+        assert!(kinds.contains(&VerifyIssueKind::QuarantinedFile));
+
+        // Verify read-only guarantee: directory contents are completely untouched
+        // (corrupt metadata was NOT quarantined, orphans were NOT deleted).
+        assert!(corrupt_json.exists());
+        let after: Vec<String> = {
+            let mut names: Vec<String> = fs::read_dir(&store.dir)
+                .unwrap()
+                .map(|e| file_name(&e.unwrap().path()).to_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn prune_dry_run_matches_actual_prune_without_deleting_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let active_store = Store::open(dir.path(), "prune-dry").unwrap();
+        let text = "INFO heartbeat
+"
+        .repeat(40);
+
+        // One active record
+        let h_active = handle();
+        let c_active = nikyu_core::compact(
+            &text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_active,
+            &nikyu_core::Policy::default(),
+        );
+        active_store.record(&h_active, &text, &c_active).unwrap();
+
+        // One expired archived record (ttl = 0)
+        let expired_store = Store::open(dir.path(), "prune-dry")
+            .unwrap()
+            .with_limits(0, DEFAULT_QUOTA);
+        let h_expired = handle();
+        let c_expired = nikyu_core::compact(
+            &text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_expired,
+            &nikyu_core::Policy::default(),
+        );
+        expired_store.record(&h_expired, &text, &c_expired).unwrap();
+
+        // One orphan .txt (expired under ttl=0)
+        let h_orphan = handle();
+        let orphan_path = expired_store.dir.join(format!("{h_orphan}.txt"));
+        fs::write(
+            &orphan_path,
+            "orphan data
+",
+        )
+        .unwrap();
+
+        let dry = expired_store.prune_dry_run().unwrap();
+        assert!(dry.dry_run);
+        assert_eq!(dry.removed_records, 1);
+        assert_eq!(dry.removed_orphans, 1);
+        assert_eq!(dry.removed_files, 3); // expired .json + expired .txt + orphan .txt
+        assert!(dry.reclaimed_bytes > 0);
+        // Nothing was deleted
+        assert!(expired_store.dir.join(format!("{h_expired}.json")).exists());
+        assert!(expired_store.dir.join(format!("{h_expired}.txt")).exists());
+        assert!(orphan_path.exists());
+
+        // Real prune_report matches dry-run counts and reclaimed bytes exactly
+        let real = expired_store.prune_report().unwrap();
+        assert!(!real.dry_run);
+        assert_eq!(real.removed_records, dry.removed_records);
+        assert_eq!(real.removed_orphans, dry.removed_orphans);
+        assert_eq!(real.removed_files, dry.removed_files);
+        assert_eq!(real.reclaimed_bytes, dry.reclaimed_bytes);
+        assert!(!expired_store.dir.join(format!("{h_expired}.json")).exists());
+        assert!(!expired_store.dir.join(format!("{h_expired}.txt")).exists());
+        assert!(!orphan_path.exists());
+        // Active record remains intact
+        assert!(active_store.dir.join(format!("{h_active}.json")).exists());
+        assert!(active_store.dir.join(format!("{h_active}.txt")).exists());
     }
 }

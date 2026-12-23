@@ -58,6 +58,8 @@ nikyu info HANDLE --json
 nikyu list --format cargo --expired
 nikyu stats --by-format
 nikyu doctor --json
+nikyu verify --json
+nikyu prune --dry-run --json
 nikyu prune
 ```
 
