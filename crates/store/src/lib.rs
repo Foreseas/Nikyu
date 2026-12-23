@@ -178,6 +178,24 @@ pub struct StatsWithFormats {
     pub by_format: Vec<FormatStats>,
 }
 
+/// Aggregated local stats across all sessions, returned by [`Store::stats_all_sessions`].
+#[derive(Debug, Default, Serialize)]
+pub struct AllSessionsStats {
+    pub sessions_scanned: usize,
+    #[serde(flatten)]
+    pub stats: Stats,
+}
+
+/// Aggregated local stats across all sessions together with per-format totals,
+/// returned by [`Store::stats_all_sessions_detailed`].
+#[derive(Debug, Default, Serialize)]
+pub struct AllSessionsDetailedStats {
+    pub sessions_scanned: usize,
+    #[serde(flatten)]
+    pub stats: Stats,
+    pub by_format: Vec<FormatStats>,
+}
+
 /// Classification of one integrity or cleanliness issue found by [`Store::verify`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1234,6 +1252,81 @@ impl Store {
         Ok(self.stats_detailed()?.by_format)
     }
 
+    fn accumulate_stats_record(
+        stats: &mut Stats,
+        formats: &mut std::collections::BTreeMap<&'static str, FormatStats>,
+        record: &Record,
+    ) {
+        let saved_tokens = record.report.saved_tokens();
+        let saved_bytes = record
+            .report
+            .original_bytes
+            .saturating_sub(record.report.emitted_bytes);
+
+        stats.records += 1;
+        stats.compactions += usize::from(record.report.changed);
+        stats.original_bytes = stats
+            .original_bytes
+            .saturating_add(record.report.original_bytes);
+        stats.emitted_bytes = stats
+            .emitted_bytes
+            .saturating_add(record.report.emitted_bytes);
+        let label = format!("{:?}/{}", record.report.tokenizer, record.report.count_kind);
+        let totals = stats.by_encoding.entry(label.clone()).or_default();
+        totals.original_tokens = totals
+            .original_tokens
+            .saturating_add(record.report.original_tokens);
+        totals.emitted_tokens = totals
+            .emitted_tokens
+            .saturating_add(record.report.emitted_tokens);
+        totals.saved_tokens = totals.saved_tokens.saturating_add(saved_tokens);
+
+        let fmt_entry = formats
+            .entry(record.report.format.as_str())
+            .or_insert_with(|| FormatStats {
+                format: record.report.format,
+                ..FormatStats::default()
+            });
+        fmt_entry.records += 1;
+        fmt_entry.compactions += usize::from(record.report.changed);
+        fmt_entry.original_bytes = fmt_entry
+            .original_bytes
+            .saturating_add(record.report.original_bytes);
+        fmt_entry.emitted_bytes = fmt_entry
+            .emitted_bytes
+            .saturating_add(record.report.emitted_bytes);
+        fmt_entry.saved_bytes = fmt_entry.saved_bytes.saturating_add(saved_bytes);
+        fmt_entry.original_tokens = fmt_entry
+            .original_tokens
+            .saturating_add(record.report.original_tokens);
+        fmt_entry.emitted_tokens = fmt_entry
+            .emitted_tokens
+            .saturating_add(record.report.emitted_tokens);
+        fmt_entry.saved_tokens = fmt_entry.saved_tokens.saturating_add(saved_tokens);
+        let fmt_enc = fmt_entry.by_encoding.entry(label).or_default();
+        fmt_enc.original_tokens = fmt_enc
+            .original_tokens
+            .saturating_add(record.report.original_tokens);
+        fmt_enc.emitted_tokens = fmt_enc
+            .emitted_tokens
+            .saturating_add(record.report.emitted_tokens);
+        fmt_enc.saved_tokens = fmt_enc.saved_tokens.saturating_add(saved_tokens);
+    }
+
+    fn sort_format_stats(
+        formats: std::collections::BTreeMap<&'static str, FormatStats>,
+    ) -> Vec<FormatStats> {
+        let mut by_format: Vec<FormatStats> = formats.into_values().collect();
+        by_format.sort_by(|a, b| {
+            b.saved_tokens
+                .cmp(&a.saved_tokens)
+                .then_with(|| b.saved_bytes.cmp(&a.saved_bytes))
+                .then_with(|| b.original_bytes.cmp(&a.original_bytes))
+                .then_with(|| a.format.as_str().cmp(b.format.as_str()))
+        });
+        by_format
+    }
+
     /// Return overall session stats together with per-format totals in a single locked pass.
     pub fn stats_detailed(&self) -> Result<StatsWithFormats> {
         let _lock = self.lock()?;
@@ -1248,70 +1341,79 @@ impl Store {
             if record.expires_at <= current {
                 continue;
             }
-            let saved_tokens = record.report.saved_tokens();
-            let saved_bytes = record
-                .report
-                .original_bytes
-                .saturating_sub(record.report.emitted_bytes);
-
-            stats.records += 1;
-            stats.compactions += usize::from(record.report.changed);
-            stats.original_bytes = stats
-                .original_bytes
-                .saturating_add(record.report.original_bytes);
-            stats.emitted_bytes = stats
-                .emitted_bytes
-                .saturating_add(record.report.emitted_bytes);
-            let label = format!("{:?}/{}", record.report.tokenizer, record.report.count_kind);
-            let totals = stats.by_encoding.entry(label.clone()).or_default();
-            totals.original_tokens = totals
-                .original_tokens
-                .saturating_add(record.report.original_tokens);
-            totals.emitted_tokens = totals
-                .emitted_tokens
-                .saturating_add(record.report.emitted_tokens);
-            totals.saved_tokens = totals.saved_tokens.saturating_add(saved_tokens);
-
-            let fmt_entry = formats
-                .entry(record.report.format.as_str())
-                .or_insert_with(|| FormatStats {
-                    format: record.report.format,
-                    ..FormatStats::default()
-                });
-            fmt_entry.records += 1;
-            fmt_entry.compactions += usize::from(record.report.changed);
-            fmt_entry.original_bytes = fmt_entry
-                .original_bytes
-                .saturating_add(record.report.original_bytes);
-            fmt_entry.emitted_bytes = fmt_entry
-                .emitted_bytes
-                .saturating_add(record.report.emitted_bytes);
-            fmt_entry.saved_bytes = fmt_entry.saved_bytes.saturating_add(saved_bytes);
-            fmt_entry.original_tokens = fmt_entry
-                .original_tokens
-                .saturating_add(record.report.original_tokens);
-            fmt_entry.emitted_tokens = fmt_entry
-                .emitted_tokens
-                .saturating_add(record.report.emitted_tokens);
-            fmt_entry.saved_tokens = fmt_entry.saved_tokens.saturating_add(saved_tokens);
-            let fmt_enc = fmt_entry.by_encoding.entry(label).or_default();
-            fmt_enc.original_tokens = fmt_enc
-                .original_tokens
-                .saturating_add(record.report.original_tokens);
-            fmt_enc.emitted_tokens = fmt_enc
-                .emitted_tokens
-                .saturating_add(record.report.emitted_tokens);
-            fmt_enc.saved_tokens = fmt_enc.saved_tokens.saturating_add(saved_tokens);
+            Self::accumulate_stats_record(&mut stats, &mut formats, &record);
         }
-        let mut by_format: Vec<FormatStats> = formats.into_values().collect();
-        by_format.sort_by(|a, b| {
-            b.saved_tokens
-                .cmp(&a.saved_tokens)
-                .then_with(|| b.saved_bytes.cmp(&a.saved_bytes))
-                .then_with(|| b.original_bytes.cmp(&a.original_bytes))
-                .then_with(|| a.format.as_str().cmp(b.format.as_str()))
-        });
+        let by_format = Self::sort_format_stats(formats);
         Ok(StatsWithFormats { stats, by_format })
+    }
+
+    /// Aggregate active recorded output stats across all local sessions without
+    /// acquiring locks, quarantining files, or modifying any store data.
+    pub fn stats_all_sessions(&self) -> Result<AllSessionsStats> {
+        let detailed = self.stats_all_sessions_detailed()?;
+        Ok(AllSessionsStats {
+            sessions_scanned: detailed.sessions_scanned,
+            stats: detailed.stats,
+        })
+    }
+
+    /// Aggregate active recorded output stats and per-format totals across all
+    /// local sessions without acquiring locks, quarantining files, or modifying
+    /// any store data.
+    pub fn stats_all_sessions_detailed(&self) -> Result<AllSessionsDetailedStats> {
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+        let current_time = now();
+
+        let mut sessions_scanned = 0usize;
+        let mut stats = Stats::default();
+        let mut formats: std::collections::BTreeMap<&'static str, FormatStats> =
+            std::collections::BTreeMap::new();
+
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            let session_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&session_path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let session_id = file_name(&session_path);
+            if !valid_session_name(session_id) {
+                continue;
+            }
+            sessions_scanned += 1;
+
+            if let Ok(entries) = fs::read_dir(&session_path) {
+                for item in entries.flatten() {
+                    let path = item.path();
+                    let stem = path.file_stem().and_then(|v| v.to_str());
+                    let ext = path.extension().and_then(|v| v.to_str());
+                    if ext != Some("json") || !stem.is_some_and(valid_handle) {
+                        continue;
+                    }
+                    if !is_regular(&path) {
+                        continue;
+                    }
+                    if let Ok(Loaded::Record(record)) = self.load_path(&path) {
+                        if record.expires_at <= current_time {
+                            continue;
+                        }
+                        Self::accumulate_stats_record(&mut stats, &mut formats, &record);
+                    }
+                }
+            }
+        }
+
+        let by_format = Self::sort_format_stats(formats);
+        Ok(AllSessionsDetailedStats {
+            sessions_scanned,
+            stats,
+            by_format,
+        })
     }
 
     /// Delete a single handle (its metadata and archived original, if present)
@@ -3995,5 +4097,119 @@ INFO line 15
         assert!(report.freed_bytes > text1.len() as u64);
         assert!(!stale_dir.exists());
         assert_eq!(active.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn stats_all_sessions_aggregates_active_records_readonly_and_skips_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let s_alpha = Store::open(dir.path(), "alpha").unwrap();
+        let s_beta = Store::open(dir.path(), "beta").unwrap();
+        let _s_empty = Store::open(dir.path(), "empty_sess").unwrap();
+
+        let logs_payload = "2026-01-01T00:00:00Z INFO worker event\n".repeat(60);
+        let h_a1 = handle();
+        let c_a1 = nikyu_core::compact(
+            &logs_payload,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_a1,
+            &nikyu_core::Policy::default(),
+        );
+        assert!(c_a1.report.changed);
+        s_alpha.record(&h_a1, &logs_payload, &c_a1).unwrap();
+
+        // Expired record in alpha must be skipped.
+        let h_a_exp = handle();
+        let mut s_alpha_exp = Store::open(dir.path(), "alpha").unwrap();
+        s_alpha_exp.ttl = 0;
+        let c_a_exp = nikyu_core::compact(
+            &logs_payload,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_a_exp,
+            &nikyu_core::Policy::default(),
+        );
+        s_alpha_exp
+            .record(&h_a_exp, &logs_payload, &c_a_exp)
+            .unwrap();
+
+        // Corrupt metadata in alpha must NOT be quarantined (strictly read-only).
+        let corrupt_path = dir
+            .path()
+            .join("sessions")
+            .join("alpha")
+            .join(format!("{}.json", handle()));
+        fs::write(&corrupt_path, "{broken json").unwrap();
+
+        // Active record with different format in beta.
+        let json_payload = format!(
+            "{{\n  \"items\": [{}]\n}}\n",
+            (0..80)
+                .map(|i| format!("  {i}"))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        );
+        let h_b1 = handle();
+        let c_b1 = nikyu_core::compact(
+            &json_payload,
+            nikyu_core::Format::Json,
+            nikyu_core::Tokenizer::Estimate,
+            &h_b1,
+            &nikyu_core::Policy::default(),
+        );
+        assert!(c_b1.report.changed);
+        s_beta.record(&h_b1, &json_payload, &c_b1).unwrap();
+
+        // Unchanged raw record in beta.
+        let raw_payload = "short raw output\n";
+        let h_b2 = handle();
+        let c_b2 = nikyu_core::compact(
+            raw_payload,
+            nikyu_core::Format::Raw,
+            nikyu_core::Tokenizer::Estimate,
+            &h_b2,
+            &nikyu_core::Policy::default(),
+        );
+        assert!(!c_b2.report.changed);
+        s_beta.record(&h_b2, raw_payload, &c_b2).unwrap();
+
+        // Invalid session dir name is ignored.
+        fs::create_dir(dir.path().join("sessions").join("bad name!")).unwrap();
+
+        let summary = s_beta.stats_all_sessions().unwrap();
+        assert_eq!(summary.sessions_scanned, 3);
+        assert_eq!(summary.stats.records, 3);
+        assert_eq!(summary.stats.compactions, 2);
+        assert_eq!(
+            summary.stats.original_bytes,
+            c_a1.report.original_bytes + c_b1.report.original_bytes + c_b2.report.original_bytes
+        );
+
+        let detailed = s_beta.stats_all_sessions_detailed().unwrap();
+        assert_eq!(detailed.sessions_scanned, 3);
+        assert_eq!(detailed.stats.records, 3);
+        assert_eq!(detailed.stats.compactions, 2);
+        assert_eq!(detailed.by_format.len(), 3);
+        assert!(
+            detailed.by_format[0].saved_tokens >= detailed.by_format[1].saved_tokens
+                && detailed.by_format[1].saved_tokens >= detailed.by_format[2].saved_tokens
+        );
+
+        // Verify strictly read-only: corrupt file untouched, no quarantine dir created, expired record still present.
+        assert!(corrupt_path.exists());
+        assert!(
+            !dir.path()
+                .join("sessions")
+                .join("alpha")
+                .join("quarantine")
+                .exists()
+        );
+        assert!(
+            dir.path()
+                .join("sessions")
+                .join("alpha")
+                .join(format!("{h_a_exp}.json"))
+                .exists()
+        );
     }
 }

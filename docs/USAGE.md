@@ -60,6 +60,7 @@ nikyu read HANDLE --grep "ERROR" -o errors.log --force
 nikyu info HANDLE --json
 nikyu list --format cargo --expired
 nikyu stats --by-format
+nikyu stats --all-sessions --by-format --json
 nikyu doctor --json
 nikyu verify --json
 nikyu rm HANDLE --json

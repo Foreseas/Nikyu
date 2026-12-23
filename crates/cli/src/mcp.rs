@@ -55,6 +55,7 @@ struct ListArgs {
 #[serde(deny_unknown_fields)]
 struct StatsArgs {
     by_format: Option<bool>,
+    all_sessions: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -177,8 +178,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1}},"required":["handle"],"additionalProperties":false}},
         {"name":"nikyu_list","description":"List Nikyu handles in this session, newest first, with size and format metadata. Optionally filter by format, set include_expired=true to include unpruned expired handles, and use limit=0 for all entries (default 20).",
          "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":20},"format":{"type":"string","enum":Format::all_names()},"include_expired":{"type":"boolean","default":false}},"additionalProperties":false}},
-        {"name":"nikyu_stats","description":"Local recorded output token counts. Set by_format=true to include per-format totals. Excludes API framing, caching, recovery calls, and unrecorded passthrough; these are not billing savings.",
-         "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false}},"additionalProperties":false}},
+        {"name":"nikyu_stats","description":"Local recorded output token counts. Set by_format=true to include per-format totals and all_sessions=true to aggregate across all local sessions (read-only). Excludes API framing, caching, recovery calls, and unrecorded passthrough; these are not billing savings.",
+         "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false},"all_sessions":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_verify","description":"Verify integrity of stored records and archived originals in this session without modifying, quarantining, or deleting any store files.",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"nikyu_prune","description":"Delete expired records and expired orphans in this session (or across all local sessions when all_sessions=true, also removing empty inactive session directories). Set dry_run=true to preview without modifying the store.",
@@ -496,14 +497,29 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
         }
         "nikyu_stats" => {
             let args: StatsArgs = serde_json::from_value(args)?;
-            let detailed = ctx
-                .open_store()?
-                .stats_detailed()
-                .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
-            if args.by_format.unwrap_or(false) {
-                serde_json::to_string(&detailed)?
+            let store = ctx.open_store()?;
+            if args.all_sessions.unwrap_or(false) {
+                let detailed = store
+                    .stats_all_sessions_detailed()
+                    .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
+                if args.by_format.unwrap_or(false) {
+                    serde_json::to_string(&detailed)?
+                } else {
+                    let summary = nikyu_store::AllSessionsStats {
+                        sessions_scanned: detailed.sessions_scanned,
+                        stats: detailed.stats,
+                    };
+                    serde_json::to_string(&summary)?
+                }
             } else {
-                serde_json::to_string(&detailed.stats)?
+                let detailed = store
+                    .stats_detailed()
+                    .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
+                if args.by_format.unwrap_or(false) {
+                    serde_json::to_string(&detailed)?
+                } else {
+                    serde_json::to_string(&detailed.stats)?
+                }
             }
         }
         "nikyu_verify" => {
@@ -2984,5 +3000,152 @@ line7
         )
         .unwrap();
         assert_eq!(non_obj["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn mcp_stats_all_sessions_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store");
+
+        let s_one = nikyu_store::Store::open(&store_path, "sess_a").unwrap();
+        let s_two = nikyu_store::Store::open(&store_path, "sess_b").unwrap();
+
+        let logs_payload = "2026-01-01T00:00:00Z INFO event\n".repeat(50);
+        let h1 = nikyu_store::handle();
+        let c1 = nikyu_core::compact(
+            &logs_payload,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h1,
+            &Policy::default(),
+        );
+        s_one.record(&h1, &logs_payload, &c1).unwrap();
+
+        // Expired record in sess_a should be ignored.
+        let h_exp = nikyu_store::handle();
+        let exp_ctx = Context {
+            store: store_path.clone(),
+            session: "sess_a".into(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 0,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let c_exp = nikyu_core::compact(
+            &logs_payload,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h_exp,
+            &Policy::default(),
+        );
+        exp_ctx
+            .open_store()
+            .unwrap()
+            .record(&h_exp, &logs_payload, &c_exp)
+            .unwrap();
+
+        let json_payload = format!(
+            "{{\n  \"nums\": [{}]\n}}\n",
+            (0..60)
+                .map(|i| format!("  {i}"))
+                .collect::<Vec<_>>()
+                .join(",\n")
+        );
+        let h2 = nikyu_store::handle();
+        let c2 = nikyu_core::compact(
+            &json_payload,
+            Format::Json,
+            Tokenizer::Estimate,
+            &h2,
+            &Policy::default(),
+        );
+        s_two.record(&h2, &json_payload, &c2).unwrap();
+
+        let ctx = Context {
+            store: store_path,
+            session: "sess_b".into(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let mut init = true;
+
+        // tools/list stays at 13 tools and advertises all_sessions on nikyu_stats.
+        let listed = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 13);
+        let stats_tool = tools.iter().find(|t| t["name"] == "nikyu_stats").unwrap();
+        assert_eq!(
+            stats_tool["inputSchema"]["properties"]["all_sessions"]["type"],
+            "boolean"
+        );
+
+        // Default {} remains single-session (sess_b only) without sessions_scanned.
+        let single = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_stats","arguments":{}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(single["result"]["isError"], false);
+        let single_json: Value =
+            serde_json::from_str(single["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert!(single_json.get("sessions_scanned").is_none());
+        assert_eq!(single_json["records"], 1);
+
+        // all_sessions: true aggregates sess_a + sess_b without by_format.
+        let all = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_stats","arguments":{"all_sessions":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(all["result"]["isError"], false);
+        let all_json: Value =
+            serde_json::from_str(all["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(all_json["sessions_scanned"], 2);
+        assert_eq!(all_json["records"], 2);
+        assert_eq!(all_json["compactions"], 2);
+        assert!(all_json.get("by_format").is_none());
+
+        // all_sessions: true + by_format: true includes per-format totals across sessions.
+        let all_fmt = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_stats","arguments":{"all_sessions":true,"by_format":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(all_fmt["result"]["isError"], false);
+        let all_fmt_json: Value =
+            serde_json::from_str(all_fmt["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(all_fmt_json["sessions_scanned"], 2);
+        assert_eq!(all_fmt_json["records"], 2);
+        assert_eq!(all_fmt_json["by_format"].as_array().unwrap().len(), 2);
+
+        // Wrong type and unknown field return isError: true.
+        for (id, bad_args) in [
+            (5, json!({"all_sessions": "yes"})),
+            (6, json!({"all_sessions": true, "extra": 1})),
+        ] {
+            let err = dispatch(
+                &ctx,
+                dir.path(),
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"nikyu_stats","arguments":bad_args}}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(err["result"]["isError"], true);
+        }
     }
 }

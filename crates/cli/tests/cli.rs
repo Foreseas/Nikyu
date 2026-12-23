@@ -3174,3 +3174,121 @@ fn cli_sessions_rm_and_mcp_delete_session() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[test]
+fn stats_all_sessions_cli_text_by_format_and_json() {
+    let store = tempfile::tempdir().unwrap();
+    let logs_payload = "2026-01-01T00:00:00Z INFO line\n".repeat(50);
+    let json_payload = format!(
+        "{{\n  \"vals\": [{}]\n}}\n",
+        (0..60)
+            .map(|i| format!("  {i}"))
+            .collect::<Vec<_>>()
+            .join(",\n")
+    );
+
+    for (sess, fmt, payload) in [
+        ("sess-a", "logs", logs_payload.as_str()),
+        ("sess-b", "json", json_payload.as_str()),
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+            .args([
+                "--store",
+                store.path().to_str().unwrap(),
+                "--session",
+                sess,
+                "compact",
+                "--format",
+                fmt,
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+    }
+
+    // Default stats stays single-session.
+    let single = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "sess-a",
+            "stats",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(single.status.success());
+    let single_json: serde_json::Value = serde_json::from_slice(&single.stdout).unwrap();
+    assert!(single_json.get("sessions_scanned").is_none());
+    assert_eq!(single_json["records"], 1);
+
+    // --all-sessions --by-format text output.
+    let text = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "sess-a",
+            "stats",
+            "--all-sessions",
+            "--by-format",
+        ])
+        .output()
+        .unwrap();
+    assert!(text.status.success());
+    let stdout = String::from_utf8(text.stdout).unwrap();
+    assert!(stdout.contains("Sessions scanned: 2 | Recorded outputs: 2 | Compacted: 2"));
+    assert!(stdout.contains("By format:"));
+    assert!(stdout.contains("logs:"));
+    assert!(stdout.contains("json:"));
+
+    // --all-sessions --json (without --by-format).
+    let json_only = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "sess-a",
+            "stats",
+            "--all-sessions",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_only.status.success());
+    let j1: serde_json::Value = serde_json::from_slice(&json_only.stdout).unwrap();
+    assert_eq!(j1["sessions_scanned"], 2);
+    assert_eq!(j1["records"], 2);
+    assert!(j1.get("by_format").is_none());
+
+    // --all-sessions --by-format --json.
+    let json_fmt = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "sess-a",
+            "stats",
+            "--all-sessions",
+            "--by-format",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_fmt.status.success());
+    let j2: serde_json::Value = serde_json::from_slice(&json_fmt.stdout).unwrap();
+    assert_eq!(j2["sessions_scanned"], 2);
+    assert_eq!(j2["records"], 2);
+    assert_eq!(j2["by_format"].as_array().unwrap().len(), 2);
+}

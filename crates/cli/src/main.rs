@@ -159,6 +159,9 @@ enum Commands {
         /// Break down recorded outputs and savings by format.
         #[arg(long)]
         by_format: bool,
+        /// Aggregate active recorded totals across all local sessions (read-only).
+        #[arg(long)]
+        all_sessions: bool,
         #[arg(long)]
         json: bool,
     },
@@ -897,54 +900,113 @@ fn execute(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Commands::Stats { by_format, json } => {
-            let detailed = ctx
-                .open_store()?
-                .stats_detailed()
-                .map_err(|e| explain_busy(e, "stats unavailable; retry"))?;
-            if json {
-                if by_format {
-                    out!("{}", serde_json::to_string(&detailed)?)?;
-                } else {
-                    out!("{}", serde_json::to_string(&detailed.stats)?)?;
-                }
-            } else {
-                let stats = &detailed.stats;
-                out!(
-                    "Recorded outputs: {} | Compacted: {}",
-                    stats.records,
-                    stats.compactions
-                )?;
-                for (encoding, totals) in &stats.by_encoding {
-                    out!(
-                        "{encoding}: {} -> {} text tokens ({} saved)",
-                        totals.original_tokens,
-                        totals.emitted_tokens,
-                        totals.saved_tokens
-                    )?;
-                }
-                if by_format {
-                    if detailed.by_format.is_empty() {
-                        out!("By format: (none)")?;
+        Commands::Stats {
+            by_format,
+            all_sessions,
+            json,
+        } => {
+            let store = ctx.open_store()?;
+            if all_sessions {
+                let detailed = store
+                    .stats_all_sessions_detailed()
+                    .map_err(|e| explain_busy(e, "stats unavailable; retry"))?;
+                if json {
+                    if by_format {
+                        out!("{}", serde_json::to_string(&detailed)?)?;
                     } else {
-                        out!("By format:")?;
-                        for entry in &detailed.by_format {
-                            out!(
-                                "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
-                                entry.format.as_str(),
-                                entry.records,
-                                entry.compactions,
-                                entry.original_bytes,
-                                entry.emitted_bytes,
-                                entry.saved_bytes,
-                                entry.saved_tokens
-                            )?;
+                        let summary = nikyu_store::AllSessionsStats {
+                            sessions_scanned: detailed.sessions_scanned,
+                            stats: detailed.stats,
+                        };
+                        out!("{}", serde_json::to_string(&summary)?)?;
+                    }
+                } else {
+                    let stats = &detailed.stats;
+                    out!(
+                        "Sessions scanned: {} | Recorded outputs: {} | Compacted: {}",
+                        detailed.sessions_scanned,
+                        stats.records,
+                        stats.compactions
+                    )?;
+                    for (encoding, totals) in &stats.by_encoding {
+                        out!(
+                            "{encoding}: {} -> {} text tokens ({} saved)",
+                            totals.original_tokens,
+                            totals.emitted_tokens,
+                            totals.saved_tokens
+                        )?;
+                    }
+                    if by_format {
+                        if detailed.by_format.is_empty() {
+                            out!("By format: (none)")?;
+                        } else {
+                            out!("By format:")?;
+                            for entry in &detailed.by_format {
+                                out!(
+                                    "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
+                                    entry.format.as_str(),
+                                    entry.records,
+                                    entry.compactions,
+                                    entry.original_bytes,
+                                    entry.emitted_bytes,
+                                    entry.saved_bytes,
+                                    entry.saved_tokens
+                                )?;
+                            }
                         }
                     }
+                    out!(
+                        "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
+                    )?;
                 }
-                out!(
-                    "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
-                )?;
+            } else {
+                let detailed = store
+                    .stats_detailed()
+                    .map_err(|e| explain_busy(e, "stats unavailable; retry"))?;
+                if json {
+                    if by_format {
+                        out!("{}", serde_json::to_string(&detailed)?)?;
+                    } else {
+                        out!("{}", serde_json::to_string(&detailed.stats)?)?;
+                    }
+                } else {
+                    let stats = &detailed.stats;
+                    out!(
+                        "Recorded outputs: {} | Compacted: {}",
+                        stats.records,
+                        stats.compactions
+                    )?;
+                    for (encoding, totals) in &stats.by_encoding {
+                        out!(
+                            "{encoding}: {} -> {} text tokens ({} saved)",
+                            totals.original_tokens,
+                            totals.emitted_tokens,
+                            totals.saved_tokens
+                        )?;
+                    }
+                    if by_format {
+                        if detailed.by_format.is_empty() {
+                            out!("By format: (none)")?;
+                        } else {
+                            out!("By format:")?;
+                            for entry in &detailed.by_format {
+                                out!(
+                                    "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
+                                    entry.format.as_str(),
+                                    entry.records,
+                                    entry.compactions,
+                                    entry.original_bytes,
+                                    entry.emitted_bytes,
+                                    entry.saved_bytes,
+                                    entry.saved_tokens
+                                )?;
+                            }
+                        }
+                    }
+                    out!(
+                        "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
+                    )?;
+                }
             }
         }
         Commands::Verify { json } => {
