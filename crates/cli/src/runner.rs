@@ -623,6 +623,9 @@ fn detect_command(args: &[OsString]) -> Format {
     if is_pip_list(&name, &rest) {
         return Format::PipList;
     }
+    if is_pip_freeze(&name, &rest) {
+        return Format::PipFreeze;
+    }
     if runs_python_module(&name, &rest, "mypy") {
         return if mypy_prints_text(&rest) {
             Format::Mypy
@@ -1154,6 +1157,81 @@ fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
                     && after_pip[pos].as_ref() == "list"
                 {
                     return pip_list_is_columns_view(&after_pip[pos + 1..]);
+                }
+            }
+            break;
+        }
+    }
+    false
+}
+
+/// Whether `pip freeze` / `uv pip freeze` arguments keep the default plain pin list
+/// (`-r`/`--requirement` diff-style output and help/version flags stay raw).
+fn pip_freeze_is_plain_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
+    for arg in args.iter().map(AsRef::as_ref) {
+        if matches!(
+            arg,
+            "-r" | "--requirement" | "-h" | "--help" | "-V" | "--version"
+        ) || arg.starts_with("--requirement=")
+        {
+            return false;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].bytes().any(|b| matches!(b, b'r' | b'h' | b'V'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `pip freeze`, `pip3 freeze`, `python -m pip freeze`, or `uv pip freeze`.
+fn is_pip_freeze(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    if versioned(name, "pip") {
+        if let Some(pos) = rest.iter().position(|s| !s.starts_with('-'))
+            && rest[pos].as_ref() == "freeze"
+        {
+            return pip_freeze_is_plain_view(&rest[pos + 1..]);
+        }
+        return false;
+    }
+    if runs_python_module(name, rest, "pip") {
+        if let Some(pip_pos) = rest
+            .iter()
+            .position(|s| s.as_ref() == "pip" || s.as_ref() == "-mpip")
+        {
+            let after_pip = &rest[pip_pos + 1..];
+            if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
+                && after_pip[pos].as_ref() == "freeze"
+            {
+                return pip_freeze_is_plain_view(&after_pip[pos + 1..]);
+            }
+        }
+        return false;
+    }
+    if name == "uv" {
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = rest[i].as_ref();
+            if matches!(
+                arg,
+                "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if arg == "pip" {
+                let after_pip = &rest[i + 1..];
+                if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
+                    && after_pip[pos].as_ref() == "freeze"
+                {
+                    return pip_freeze_is_plain_view(&after_pip[pos + 1..]);
                 }
             }
             break;
@@ -3160,6 +3238,40 @@ mod tests {
             (&["uv", "pip", "list", "--format", "json"], Format::Raw),
             (&["uv", "pip", "list", "--outdated"], Format::Raw),
             (&["uv", "pip", "list", "-v"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_pip_freeze_and_guards_requirement_and_help_flags() {
+        for (command, expected) in [
+            (&["pip", "freeze"][..], Format::PipFreeze),
+            (&["pip3", "freeze"], Format::PipFreeze),
+            (&["pip", "freeze", "--all"], Format::PipFreeze),
+            (&["python", "-m", "pip", "freeze"], Format::PipFreeze),
+            (&["python3", "-m", "pip", "freeze"], Format::PipFreeze),
+            (&["py", "-m", "pip", "freeze"], Format::PipFreeze),
+            (&["uv", "pip", "freeze"], Format::PipFreeze),
+            (&["uv", "pip", "freeze", "--system"], Format::PipFreeze),
+            (
+                &["uv", "--directory", "/app", "pip", "freeze"],
+                Format::PipFreeze,
+            ),
+            (&["uv", "run", "pip", "freeze"], Format::PipFreeze),
+            // Requirement-diff and help/version flags stay raw
+            (&["pip", "freeze", "-r", "requirements.txt"], Format::Raw),
+            (
+                &["pip", "freeze", "--requirement", "requirements.txt"],
+                Format::Raw,
+            ),
+            (
+                &["pip", "freeze", "--requirement=requirements.txt"],
+                Format::Raw,
+            ),
+            (&["pip", "freeze", "--help"], Format::Raw),
+            (&["uv", "pip", "freeze", "-h"], Format::Raw),
+            (&["python3", "-m", "pip", "freeze", "-V"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

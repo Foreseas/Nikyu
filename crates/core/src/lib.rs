@@ -46,6 +46,7 @@ pub enum Format {
     NpmLs,
     PnpmLs,
     PipList,
+    PipFreeze,
 }
 
 impl Format {
@@ -78,6 +79,7 @@ impl Format {
         Self::NpmLs,
         Self::PnpmLs,
         Self::PipList,
+        Self::PipFreeze,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -110,6 +112,7 @@ impl Format {
             Self::NpmLs => "npm-ls",
             Self::PnpmLs => "pnpm-ls",
             Self::PipList => "pip-list",
+            Self::PipFreeze => "pip-freeze",
         }
     }
 

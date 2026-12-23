@@ -1120,6 +1120,8 @@ fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
         ("pnpm-ls", "pnpm-ls/workspace.stdout.txt"),
         ("pip-list", "pip-list/columns.stdout.txt"),
         ("pip-list", "pip-list/uv.stdout.txt"),
+        ("pip-freeze", "pip-freeze/freeze.stdout.txt"),
+        ("pip-freeze", "pip-freeze/uv.stdout.txt"),
     ] {
         let path = format!("{fixtures}/{name}");
         let original = std::fs::read(&path).unwrap();

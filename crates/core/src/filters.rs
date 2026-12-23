@@ -899,6 +899,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::NpmLs => return Some(npm_ls_view(input, policy)),
         Format::PnpmLs => return Some(pnpm_ls_view(input, policy)),
         Format::PipList => return Some(pip_list_view(input, policy)),
+        Format::PipFreeze => return Some(pip_freeze_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -2985,6 +2986,98 @@ fn pip_list_view(input: &str, policy: &Policy) -> (String, usize) {
         (out, omitted)
     }
 }
+
+/// True when `raw` is a clean pinned `pip freeze` line (`pkg==version`) without
+/// editable flags (`-e`), VCS/direct URLs (`@`), environment markers (`;`), or comments.
+fn is_clean_pip_freeze_pin(raw: &str) -> bool {
+    let line = strip(raw);
+    if line.is_empty()
+        || line.as_bytes()[0].is_ascii_whitespace()
+        || matches!(line.as_bytes()[0], b'#' | b'-')
+    {
+        return false;
+    }
+    if line
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b';' | b'#'))
+    {
+        return false;
+    }
+    let Some((pkg, ver)) = line.split_once("==") else {
+        return false;
+    };
+    if pkg.is_empty() || ver.is_empty() || ver.contains("==") {
+        return false;
+    }
+    if !pkg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return false;
+    }
+    ver.bytes().any(|b| b.is_ascii_digit())
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!'))
+}
+
+/// `pip freeze` / `python -m pip freeze` / `uv pip freeze`:
+/// keeps the first 8 and last 4 clean `pkg==version` pins, every editable (`-e`/`--editable`),
+/// VCS/direct URL (`@`), comment, protected `--keep` line, and any warning/error/notice;
+/// omits clean middle pins in O(1) extra memory. Small lists (<= 12 clean pins) and
+/// non-freeze output pass through unchanged.
+fn pip_freeze_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail: std::collections::VecDeque<&str> =
+        std::collections::VecDeque::with_capacity(TAIL_ROWS);
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_clean_pip_freeze_pin(line) && !policy.protects(idx + 1, line) {
+            if head_kept < HEAD_ROWS {
+                head_kept += 1;
+                out.push_str(line);
+            } else {
+                if tail.len() == TAIL_ROWS {
+                    tail.pop_front();
+                    omitted += 1;
+                }
+                tail.push_back(line);
+            }
+            continue;
+        }
+        let trimmed = strip(line);
+        let is_special_pkg = trimmed.starts_with("-e ")
+            || trimmed.starts_with("--editable ")
+            || trimmed.starts_with("--editable=")
+            || trimmed.contains(" @ ")
+            || (is_clean_pip_freeze_pin(line) && policy.protects(idx + 1, line));
+        if is_special_pkg && omitted > 0 {
+            omitted += tail.len();
+            tail.clear();
+        } else {
+            for buffered in tail.drain(..) {
+                out.push_str(buffered);
+            }
+        }
+        out.push_str(line);
+    }
+
+    for buffered in tail.drain(..) {
+        out.push_str(buffered);
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
 /// Zero-regex slice parser for single-line tsc diagnostics.
 fn parse_tsc_diagnostic(line: &str) -> Option<(&str, &str)> {
     if line.bytes().any(|b| b == b'\r' || b == b'\n')

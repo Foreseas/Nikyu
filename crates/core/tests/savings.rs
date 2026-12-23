@@ -22,7 +22,7 @@ fn view(input: &str, format: Format) -> Compacted {
 }
 
 /// (fixture, format, least percentage of tokens that must be saved; 0 = output unchanged)
-const FIXTURES: [(&str, Format, usize); 42] = [
+const FIXTURES: [(&str, Format, usize); 46] = [
     ("pnpm/install-small.stdout.txt", Format::Pnpm, 40),
     ("pnpm/install-legacy-v12.stdout.txt", Format::Pnpm, 75),
     ("pnpm/install-legacy-v9.stdout.txt", Format::Pnpm, 60),
@@ -65,6 +65,10 @@ const FIXTURES: [(&str, Format, usize); 42] = [
     ("pip-list/uv.stdout.txt", Format::PipList, 45),
     ("pip-list/small.stdout.txt", Format::PipList, 0),
     ("pip-list/error.stderr.txt", Format::PipList, 0),
+    ("pip-freeze/freeze.stdout.txt", Format::PipFreeze, 70),
+    ("pip-freeze/uv.stdout.txt", Format::PipFreeze, 45),
+    ("pip-freeze/small.stdout.txt", Format::PipFreeze, 0),
+    ("pip-freeze/error.stderr.txt", Format::PipFreeze, 0),
 ];
 
 #[test]
