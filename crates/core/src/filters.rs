@@ -3283,33 +3283,56 @@ fn unittest_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
-fn is_cargo_tree_connector(s: &str) -> bool {
-    s.starts_with("├── ") || s.starts_with("└── ") || s.starts_with("|-- ") || s.starts_with("`-- ")
+#[inline]
+fn trim_line_end_bytes(mut b: &[u8]) -> &[u8] {
+    while let Some(&last) = b.last() {
+        if last == b'\n' || last == b'\r' {
+            b = &b[..b.len() - 1];
+        } else {
+            break;
+        }
+    }
+    b
 }
 
-/// True for a depth-1 `cargo tree` line (a direct dependency at column 0).
-fn is_cargo_tree_depth1(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    is_cargo_tree_connector(trimmed)
+#[inline]
+fn is_cargo_tree_connector_bytes(b: &[u8]) -> bool {
+    match b.first().copied() {
+        Some(0xE2) => {
+            b.len() >= 10
+                && (b[..10] == *b"\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80 "
+                    || b[..10] == *b"\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 ")
+        }
+        Some(b'|') => b.starts_with(b"|-- "),
+        Some(0x60) => b.starts_with(b"\x60-- "),
+        _ => false,
+    }
 }
 
-/// True for a depth >= 2 `cargo tree` line (transitive dependency or nested
-/// `[build-dependencies]` / `[dev-dependencies]` section header).
-fn is_cargo_tree_deep(line: &str) -> bool {
-    let mut rest = line.trim_end_matches(['\r', '\n']);
+#[inline]
+fn is_cargo_tree_deep_bytes(mut rest: &[u8]) -> bool {
     let mut indents = 0usize;
-    while let Some(next) = rest
-        .strip_prefix("│   ")
-        .or_else(|| rest.strip_prefix("|   "))
-        .or_else(|| rest.strip_prefix("    "))
-    {
-        rest = next;
-        indents += 1;
+    loop {
+        match rest.first().copied() {
+            Some(0xE2) if rest.starts_with(b"\xe2\x94\x82   ") => {
+                rest = &rest[6..];
+                indents += 1;
+            }
+            Some(b'|') if rest.starts_with(b"|   ") => {
+                rest = &rest[4..];
+                indents += 1;
+            }
+            Some(b' ') if rest.starts_with(b"    ") => {
+                rest = &rest[4..];
+                indents += 1;
+            }
+            _ => break,
+        }
     }
     indents >= 1
-        && (is_cargo_tree_connector(rest)
-            || rest == "[build-dependencies]"
-            || rest == "[dev-dependencies]")
+        && (is_cargo_tree_connector_bytes(rest)
+            || rest == b"[build-dependencies]"
+            || rest == b"[dev-dependencies]")
 }
 
 /// `cargo tree`: keep workspace/root crate headers, direct (depth-1) dependencies,
@@ -3318,95 +3341,155 @@ fn is_cargo_tree_deep(line: &str) -> bool {
 /// drawing and `--charset ascii`). Shallow trees (`--depth 1`) and non-tree
 /// output pass through unchanged.
 fn cargo_tree_view(input: &str, policy: &Policy) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::new();
+    let mut keep_start = 0usize;
+    let mut offset = 0usize;
     let mut omitted = 0usize;
     let mut in_tree = false;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        let trimmed = line.trim_end_matches(['\r', '\n']);
-        if is_cargo_tree_depth1(line) {
+        let next_offset = offset + line.len();
+        let trimmed = trim_line_end_bytes(line.as_bytes());
+        if is_cargo_tree_connector_bytes(trimmed) {
             in_tree = true;
-            out.push_str(line);
-        } else if in_tree && is_cargo_tree_deep(line) {
-            if policy.protects(idx + 1, line) {
-                out.push_str(line);
-            } else {
+        } else if in_tree && is_cargo_tree_deep_bytes(trimmed) {
+            if !has_policy || !policy.protects(idx + 1, line) {
+                if omitted == 0 {
+                    out.reserve(input.len());
+                }
+                if keep_start < offset {
+                    out.push_str(&input[keep_start..offset]);
+                }
+                keep_start = next_offset;
                 omitted += 1;
             }
-        } else {
-            if trimmed != "[build-dependencies]" && trimmed != "[dev-dependencies]" {
-                in_tree = false;
-            }
-            out.push_str(line);
+        } else if trimmed != b"[build-dependencies]" && trimmed != b"[dev-dependencies]" {
+            in_tree = false;
         }
+        offset = next_offset;
     }
 
     if omitted == 0 {
         (input.to_owned(), 0)
     } else {
+        if keep_start < input.len() {
+            out.push_str(&input[keep_start..]);
+        }
         (out, omitted)
     }
 }
 
-fn strip_npm_ls_connector(s: &str) -> Option<&str> {
-    s.strip_prefix("├── ")
-        .or_else(|| s.strip_prefix("├─┬ "))
-        .or_else(|| s.strip_prefix("└── "))
-        .or_else(|| s.strip_prefix("└─┬ "))
-        .or_else(|| s.strip_prefix("+-- "))
-        .or_else(|| s.strip_prefix("`-- "))
+#[inline]
+fn strip_npm_ls_connector_bytes(b: &[u8]) -> Option<&[u8]> {
+    match b.first().copied() {
+        Some(0xE2) if b.len() >= 10 => {
+            let p = &b[..10];
+            if p == b"\xe2\x94\x9c\xe2\x94\x80\xe2\x94\x80 "
+                || p == b"\xe2\x94\x9c\xe2\x94\x80\xe2\x94\xac "
+                || p == b"\xe2\x94\x94\xe2\x94\x80\xe2\x94\x80 "
+                || p == b"\xe2\x94\x94\xe2\x94\x80\xe2\x94\xac "
+            {
+                Some(&b[10..])
+            } else {
+                None
+            }
+        }
+        Some(b'+') if b.starts_with(b"+-- ") => Some(&b[4..]),
+        Some(0x60) if b.starts_with(b"\x60-- ") => Some(&b[4..]),
+        _ => None,
+    }
 }
 
-/// True for a depth-1 `npm ls` line (a direct dependency at column 0).
-fn is_npm_ls_depth1(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    strip_npm_ls_connector(trimmed).is_some()
-}
-
-/// Returns the node payload after the tree connector for a depth >= 2 `npm ls`
-/// line (both UTF-8 box drawing and `--unicode=false` ASCII).
-fn npm_ls_deep_payload(line: &str) -> Option<&str> {
-    let mut rest = line.trim_end_matches(['\r', '\n']);
+#[inline]
+fn npm_ls_deep_payload_bytes(mut rest: &[u8]) -> Option<&[u8]> {
     let mut indents = 0usize;
-    while let Some(next) = rest
-        .strip_prefix("│ ")
-        .or_else(|| rest.strip_prefix("| "))
-        .or_else(|| rest.strip_prefix("  "))
-    {
-        rest = next;
-        indents += 1;
+    loop {
+        match rest.first().copied() {
+            Some(0xE2) if rest.starts_with(b"\xe2\x94\x82 ") => {
+                rest = &rest[4..];
+                indents += 1;
+            }
+            Some(b'|') if rest.starts_with(b"| ") => {
+                rest = &rest[2..];
+                indents += 1;
+            }
+            Some(b' ') if rest.starts_with(b"  ") => {
+                rest = &rest[2..];
+                indents += 1;
+            }
+            _ => break,
+        }
     }
     if indents >= 1 {
-        strip_npm_ls_connector(rest)
+        strip_npm_ls_connector_bytes(rest)
     } else {
         None
     }
 }
 
-/// True when a depth >= 2 `npm ls` node carries a dependency problem that must
-/// stay visible (unmet, invalid, extraneous, or missing peer dependency).
-fn is_npm_ls_problem(payload: &str) -> bool {
-    payload.starts_with("UNMET ")
-        || payload.contains(" invalid:")
-        || payload.contains(" extraneous:")
-        || payload.contains(" missing:")
-        || payload.contains(" peer dep missing:")
-        || payload.contains("ELSPROBLEMS")
-        || payload.starts_with("npm error")
-        || payload.starts_with("npm ERR!")
-        || payload.starts_with("npm warn")
-        || payload.starts_with("npm WARN")
+/// True when a depth >= 2 `npm ls` / `pnpm ls` node carries a dependency problem
+/// that must stay visible (unmet, invalid, extraneous, missing peer, or error/warn).
+#[inline]
+fn is_ls_problem_bytes(payload: &[u8], check_pnpm: bool) -> bool {
+    match payload.first().copied() {
+        Some(b'U') if payload.starts_with(b"UNMET ") => return true,
+        Some(b'n')
+            if payload.starts_with(b"npm error")
+                || payload.starts_with(b"npm ERR!")
+                || payload.starts_with(b"npm warn")
+                || payload.starts_with(b"npm WARN") =>
+        {
+            return true;
+        }
+        Some(b'E') if check_pnpm && payload.starts_with(b"ERROR") => return true,
+        Some(b'W') if check_pnpm && payload.starts_with(b"WARN") => return true,
+        Some(0xE2)
+            if check_pnpm
+                && (payload.starts_with(b"\xe2\x80\x89ERROR")
+                    || payload.starts_with(b"\xe2\x80\x89WARN")) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    let mut maybe_colon_problem = false;
+    let mut has_upper_e = false;
+    let mut prev = 0u8;
+    for &b in payload {
+        if b == b':' && matches!(prev, b'd' | b's' | b'g') {
+            maybe_colon_problem = true;
+        } else if b == b'E' {
+            has_upper_e = true;
+        }
+        prev = b;
+    }
+    if (maybe_colon_problem || has_upper_e)
+        && let Ok(s) = std::str::from_utf8(payload)
+    {
+        if maybe_colon_problem
+            && (s.contains(" invalid:")
+                || s.contains(" extraneous:")
+                || s.contains(" missing:")
+                || s.contains(" peer dep missing:"))
+        {
+            return true;
+        }
+        if has_upper_e && (s.contains("ELSPROBLEMS") || (check_pnpm && s.contains("ERR_PNPM_"))) {
+            return true;
+        }
+    }
+    false
 }
 
-/// True when a depth >= 2 `pnpm ls` node carries a dependency problem, error,
-/// or warning that must stay visible.
-fn is_pnpm_ls_problem(payload: &str) -> bool {
-    is_npm_ls_problem(payload)
-        || payload.contains("ERR_PNPM_")
-        || payload.starts_with("ERROR")
-        || payload.starts_with("WARN")
-        || payload.starts_with("\u{2009}ERROR")
-        || payload.starts_with("\u{2009}WARN")
+#[inline]
+fn is_npm_ls_problem_bytes(payload: &[u8]) -> bool {
+    is_ls_problem_bytes(payload, false)
+}
+
+#[inline]
+fn is_pnpm_ls_problem_bytes(payload: &[u8]) -> bool {
+    is_ls_problem_bytes(payload, true)
 }
 
 /// `pnpm ls` / `pnpm list`: keep project and workspace headers, dependency
@@ -3416,31 +3499,47 @@ fn is_pnpm_ls_problem(payload: &str) -> bool {
 /// or error lines; omit clean transitive dependency lines at depth >= 2.
 /// Shallow trees (`--depth 0`) and non-tree output pass through unchanged.
 fn pnpm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::new();
+    let mut keep_start = 0usize;
+    let mut offset = 0usize;
     let mut omitted = 0usize;
     let mut in_tree = false;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_npm_ls_depth1(line) {
+        let next_offset = offset + line.len();
+        let trimmed = trim_line_end_bytes(line.as_bytes());
+        if strip_npm_ls_connector_bytes(trimmed).is_some() {
             in_tree = true;
-            out.push_str(line);
         } else if in_tree {
-            if let Some(payload) = npm_ls_deep_payload(line) {
-                if is_pnpm_ls_problem(payload) || policy.protects(idx + 1, line) {
-                    out.push_str(line);
-                } else {
+            if let Some(payload) = npm_ls_deep_payload_bytes(trimmed) {
+                if !is_pnpm_ls_problem_bytes(payload)
+                    && (!has_policy || !policy.protects(idx + 1, line))
+                {
+                    if omitted == 0 {
+                        out.reserve(input.len());
+                    }
+                    if keep_start < offset {
+                        out.push_str(&input[keep_start..offset]);
+                    }
+                    keep_start = next_offset;
                     omitted += 1;
                 }
             } else {
                 in_tree = false;
-                out.push_str(line);
             }
-        } else {
-            out.push_str(line);
         }
+        offset = next_offset;
     }
 
-    (out, omitted)
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        if keep_start < input.len() {
+            out.push_str(&input[keep_start..]);
+        }
+        (out, omitted)
+    }
 }
 
 /// `npm ls` / `npm list`: keep root package headers, direct (depth-1)
@@ -3450,33 +3549,45 @@ fn pnpm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
 /// `--unicode=false` ASCII). Shallow trees and non-tree output pass through
 /// unchanged.
 fn npm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
-    let mut out = String::with_capacity(input.len());
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::new();
+    let mut keep_start = 0usize;
+    let mut offset = 0usize;
     let mut omitted = 0usize;
     let mut in_tree = false;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_npm_ls_depth1(line) {
+        let next_offset = offset + line.len();
+        let trimmed = trim_line_end_bytes(line.as_bytes());
+        if strip_npm_ls_connector_bytes(trimmed).is_some() {
             in_tree = true;
-            out.push_str(line);
         } else if in_tree {
-            if let Some(payload) = npm_ls_deep_payload(line) {
-                if is_npm_ls_problem(payload) || policy.protects(idx + 1, line) {
-                    out.push_str(line);
-                } else {
+            if let Some(payload) = npm_ls_deep_payload_bytes(trimmed) {
+                if !is_npm_ls_problem_bytes(payload)
+                    && (!has_policy || !policy.protects(idx + 1, line))
+                {
+                    if omitted == 0 {
+                        out.reserve(input.len());
+                    }
+                    if keep_start < offset {
+                        out.push_str(&input[keep_start..offset]);
+                    }
+                    keep_start = next_offset;
                     omitted += 1;
                 }
             } else {
                 in_tree = false;
-                out.push_str(line);
             }
-        } else {
-            out.push_str(line);
         }
+        offset = next_offset;
     }
 
     if omitted == 0 {
         (input.to_owned(), 0)
     } else {
+        if keep_start < input.len() {
+            out.push_str(&input[keep_start..]);
+        }
         (out, omitted)
     }
 }
@@ -3494,7 +3605,7 @@ fn is_pip_list_header(line: &str) -> bool {
     if first != "Package" || second != "Version" {
         return false;
     }
-    // Keep `pip list --outdated` tables intact: every outdated row is actionable.
+    // Keep pip list --outdated tables intact: every outdated row is actionable.
     !words.any(|w| w == "Latest")
 }
 
@@ -3521,28 +3632,98 @@ fn is_pip_list_separator(line: &str) -> bool {
     dash_groups >= 2
 }
 
-/// Classify a `pip list` / `uv pip list` table row.
+/// Classify a `pip list` / `uv pip list` table row in a single byte scan.
 /// Returns `Some(true)` for an editable/local-path row (3+ columns), `Some(false)` for a
 /// plain `<package> <version>` row, and `None` if the line is not a table row.
+#[inline]
 fn classify_pip_list_row(line: &str) -> Option<bool> {
-    // Table rows never start with whitespace.
-    if line.as_bytes().first().is_none_or(u8::is_ascii_whitespace) {
+    let bytes = line.as_bytes();
+    let len = bytes.len();
+    if len == 0 || bytes[0].is_ascii_whitespace() {
         return None;
     }
-    let mut words = line.split_ascii_whitespace();
-    let pkg = words.next()?;
-    let ver = words.next()?;
-    if !pkg
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            break;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            return None;
+        }
+        i += 1;
+    }
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    if i >= len {
         return None;
     }
-    if !ver.bytes().any(|b| b.is_ascii_digit()) {
+    let mut has_digit = false;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            break;
+        }
+        if b.is_ascii_digit() {
+            has_digit = true;
+        }
+        i += 1;
+    }
+    if !has_digit {
         return None;
     }
-    let has_extra_col = words.next().is_some();
-    Some(has_extra_col)
+    while i < len && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    Some(i < len)
+}
+
+struct TailRing<'a, const N: usize> {
+    buf: [&'a str; N],
+    head: usize,
+    len: usize,
+}
+
+impl<'a, const N: usize> TailRing<'a, N> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [""; N],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, item: &'a str) -> bool {
+        if self.len < N {
+            self.buf[(self.head + self.len) % N] = item;
+            self.len += 1;
+            false
+        } else {
+            self.buf[self.head] = item;
+            self.head = (self.head + 1) % N;
+            true
+        }
+    }
+
+    #[inline]
+    fn flush_to(&mut self, out: &mut String) {
+        for i in 0..self.len {
+            out.push_str(self.buf[(self.head + i) % N]);
+        }
+        self.head = 0;
+        self.len = 0;
+    }
+
+    #[inline]
+    fn clear(&mut self) -> usize {
+        let dropped = self.len;
+        self.head = 0;
+        self.len = 0;
+        dropped
+    }
 }
 
 /// `pip list` / `python -m pip list` / `uv pip list` (columns format):
@@ -3555,13 +3736,13 @@ fn pip_list_view(input: &str, policy: &Policy) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
-    let mut out = String::with_capacity(input.len());
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut omitted = 0usize;
     let mut saw_header = false;
     let mut in_table = false;
     let mut head_kept = 0usize;
-    let mut tail: std::collections::VecDeque<&str> =
-        std::collections::VecDeque::with_capacity(TAIL_ROWS);
+    let mut tail = TailRing::<TAIL_ROWS>::new();
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if saw_header {
@@ -3577,32 +3758,23 @@ fn pip_list_view(input: &str, policy: &Policy) -> (String, usize) {
 
         if in_table {
             if let Some(is_editable) = classify_pip_list_row(line) {
-                if is_editable || policy.protects(idx + 1, line) {
+                if is_editable || (has_policy && policy.protects(idx + 1, line)) {
                     if omitted == 0 {
-                        for buffered in tail.drain(..) {
-                            out.push_str(buffered);
-                        }
+                        tail.flush_to(&mut out);
                     } else {
-                        omitted += tail.len();
-                        tail.clear();
+                        omitted += tail.clear();
                     }
                     out.push_str(line);
                 } else if head_kept < HEAD_ROWS {
                     head_kept += 1;
                     out.push_str(line);
-                } else {
-                    if tail.len() == TAIL_ROWS {
-                        tail.pop_front();
-                        omitted += 1;
-                    }
-                    tail.push_back(line);
+                } else if tail.push(line) {
+                    omitted += 1;
                 }
                 continue;
             }
             // Leaving table (blank line, warning, notice, etc.): flush tail in order.
-            for buffered in tail.drain(..) {
-                out.push_str(buffered);
-            }
+            tail.flush_to(&mut out);
             in_table = false;
         }
 
@@ -3612,9 +3784,7 @@ fn pip_list_view(input: &str, policy: &Policy) -> (String, usize) {
         out.push_str(line);
     }
 
-    for buffered in tail.drain(..) {
-        out.push_str(buffered);
-    }
+    tail.flush_to(&mut out);
 
     if omitted == 0 {
         (input.to_owned(), 0)
@@ -3625,36 +3795,39 @@ fn pip_list_view(input: &str, policy: &Policy) -> (String, usize) {
 
 /// True when `raw` is a clean pinned `pip freeze` line (`pkg==version`) without
 /// editable flags (`-e`), VCS/direct URLs (`@`), environment markers (`;`), or comments.
+#[inline]
 fn is_clean_pip_freeze_pin(raw: &str) -> bool {
-    let line = strip(raw);
-    if line.is_empty()
-        || line.as_bytes()[0].is_ascii_whitespace()
-        || matches!(line.as_bytes()[0], b'#' | b'-')
-    {
+    let bytes = trim_line_end_bytes(raw.as_bytes());
+    let len = bytes.len();
+    if len < 4 || bytes[0].is_ascii_whitespace() || matches!(bytes[0], b'#' | b'-' | b'=') {
         return false;
     }
-    if line
-        .bytes()
-        .any(|b| b.is_ascii_whitespace() || matches!(b, b'@' | b';' | b'#'))
-    {
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'=' {
+            break;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')) {
+            return false;
+        }
+        i += 1;
+    }
+    if i == 0 || i + 2 >= len || bytes[i + 1] != b'=' {
         return false;
     }
-    let Some((pkg, ver)) = line.split_once("==") else {
-        return false;
-    };
-    if pkg.is_empty() || ver.is_empty() || ver.contains("==") {
-        return false;
+    i += 2;
+    let mut has_digit = false;
+    while i < len {
+        let b = bytes[i];
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if !(b.is_ascii_alphabetic() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!')) {
+            return false;
+        }
+        i += 1;
     }
-    if !pkg
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    {
-        return false;
-    }
-    ver.bytes().any(|b| b.is_ascii_digit())
-        && ver
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+' | b'!'))
+    has_digit
 }
 
 /// `pip freeze` / `python -m pip freeze` / `uv pip freeze`:
@@ -3666,46 +3839,39 @@ fn pip_freeze_view(input: &str, policy: &Policy) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
-    let mut out = String::with_capacity(input.len());
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut omitted = 0usize;
     let mut head_kept = 0usize;
-    let mut tail: std::collections::VecDeque<&str> =
-        std::collections::VecDeque::with_capacity(TAIL_ROWS);
+    let mut tail = TailRing::<TAIL_ROWS>::new();
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_clean_pip_freeze_pin(line) && !policy.protects(idx + 1, line) {
+        let is_clean = is_clean_pip_freeze_pin(line);
+        let protected = has_policy && policy.protects(idx + 1, line);
+        if is_clean && !protected {
             if head_kept < HEAD_ROWS {
                 head_kept += 1;
                 out.push_str(line);
-            } else {
-                if tail.len() == TAIL_ROWS {
-                    tail.pop_front();
-                    omitted += 1;
-                }
-                tail.push_back(line);
+            } else if tail.push(line) {
+                omitted += 1;
             }
             continue;
         }
         let trimmed = strip(line);
-        let is_special_pkg = trimmed.starts_with("-e ")
+        let is_special_pkg = (is_clean && protected)
+            || trimmed.starts_with("-e ")
             || trimmed.starts_with("--editable ")
             || trimmed.starts_with("--editable=")
-            || trimmed.contains(" @ ")
-            || (is_clean_pip_freeze_pin(line) && policy.protects(idx + 1, line));
+            || trimmed.contains(" @ ");
         if is_special_pkg && omitted > 0 {
-            omitted += tail.len();
-            tail.clear();
+            omitted += tail.clear();
         } else {
-            for buffered in tail.drain(..) {
-                out.push_str(buffered);
-            }
+            tail.flush_to(&mut out);
         }
         out.push_str(line);
     }
 
-    for buffered in tail.drain(..) {
-        out.push_str(buffered);
-    }
+    tail.flush_to(&mut out);
 
     if omitted == 0 {
         (input.to_owned(), 0)
@@ -3714,51 +3880,45 @@ fn pip_freeze_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+#[inline]
 fn is_clean_go_list_module(line: &str) -> bool {
-    let trimmed = line.trim_end_matches(['\r', '\n']);
-    if trimmed.is_empty()
-        || trimmed
-            .bytes()
-            .next()
-            .is_some_and(|b| b.is_ascii_whitespace())
-    {
+    let bytes = trim_line_end_bytes(line.as_bytes());
+    let len = bytes.len();
+    if len < 4 || bytes[0].is_ascii_whitespace() || bytes[0] == b'-' {
         return false;
     }
-    let Some((module_path, version)) = trimmed.split_once(' ') else {
-        return false;
-    };
-    if module_path.is_empty()
-        || version.is_empty()
-        || version.contains(' ')
-        || version.contains('\t')
-        || module_path.contains('\t')
-        || module_path.starts_with('-')
-        || module_path.ends_with(':')
-    {
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b' ' {
+            break;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'_' | b'~')) {
+            return false;
+        }
+        i += 1;
+    }
+    if i == 0 || i + 2 >= len || bytes[i + 1] != b'v' || !bytes[i + 2].is_ascii_digit() {
         return false;
     }
-    if !module_path
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'_' | b'~'))
-    {
-        return false;
+    i += 3;
+    while i < len {
+        let b = bytes[i];
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_')) {
+            return false;
+        }
+        i += 1;
     }
-    let vbytes = version.as_bytes();
-    vbytes.len() >= 2
-        && vbytes[0] == b'v'
-        && vbytes[1].is_ascii_digit()
-        && vbytes
-            .iter()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    true
 }
 
-fn go_list_view(input: &str, policy: &Policy) -> (String, usize) {
+fn go_list_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
     const HEAD_ROWS: usize = 8;
     const TAIL_ROWS: usize = 4;
 
     let mut total_clean = 0usize;
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_clean_go_list_module(line) && !policy.protects(idx + 1, line) {
+        if is_clean_go_list_module(line) && (!has_policy || !policy.protects(idx + 1, line)) {
             total_clean += 1;
         }
     }
@@ -3767,12 +3927,12 @@ fn go_list_view(input: &str, policy: &Policy) -> (String, usize) {
         return (input.to_owned(), 0);
     }
 
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(4096));
     let mut seen_clean = 0usize;
     let mut omitted = 0usize;
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
-        if is_clean_go_list_module(line) && !policy.protects(idx + 1, line) {
+        if is_clean_go_list_module(line) && (!has_policy || !policy.protects(idx + 1, line)) {
             seen_clean += 1;
             if seen_clean <= HEAD_ROWS || seen_clean > total_clean - TAIL_ROWS {
                 out.push_str(line);
@@ -3783,6 +3943,48 @@ fn go_list_view(input: &str, policy: &Policy) -> (String, usize) {
             out.push_str(line);
         }
     }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn go_list_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_clean_go_list_module(line) && (!has_policy || !policy.protects(idx + 1, line)) {
+            if flushed_after_tail {
+                // Non-clean lines were interleaved after buffered tail entries;
+                // fall back to exact two-pass selection so output stays byte-identical.
+                return go_list_view_two_pass(input, policy, has_policy);
+            }
+            if head_kept < HEAD_ROWS {
+                head_kept += 1;
+                out.push_str(line);
+            } else if tail.push(line) {
+                omitted += 1;
+            }
+        } else {
+            if tail.len > 0 {
+                tail.flush_to(&mut out);
+                flushed_after_tail = true;
+            }
+            out.push_str(line);
+        }
+    }
+
+    tail.flush_to(&mut out);
 
     if omitted == 0 {
         (input.to_owned(), 0)
