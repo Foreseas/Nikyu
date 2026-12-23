@@ -3576,3 +3576,76 @@ fn info_all_sessions_finds_foreign_handle_read_only_and_supports_json() {
         .unwrap();
     assert!(!missing.status.success());
 }
+
+#[test]
+fn cli_read_rm_and_sessions_rm_enforce_session_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let fixture = format!(
+        "{}/../core/tests/fixtures/git/show-ref-large.stdout.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+
+    let compact_out = nikyu(root.path())
+        .args([
+            "--session",
+            "beta",
+            "compact",
+            "--format",
+            "git-show-ref",
+            &fixture,
+        ])
+        .output()
+        .unwrap();
+    assert!(compact_out.status.success());
+    let view = String::from_utf8(compact_out.stdout).unwrap();
+    let h_beta = handles(&view).pop().unwrap();
+
+    // From session alpha, every read mode and rm must fail for beta's handle.
+    let export_path = root.path().join("should-not-exist.txt");
+    for args in [
+        vec!["--session", "alpha", "read", &h_beta],
+        vec!["--session", "alpha", "read", "--head", "2", &h_beta],
+        vec!["--session", "alpha", "read", "--tail", "2", &h_beta],
+        vec!["--session", "alpha", "read", "--lines", "1:3", &h_beta],
+        vec![
+            "--session",
+            "alpha",
+            "read",
+            "--grep",
+            "refs/heads",
+            &h_beta,
+        ],
+        vec![
+            "--session",
+            "alpha",
+            "read",
+            "--output",
+            export_path.to_str().unwrap(),
+            &h_beta,
+        ],
+        vec!["--session", "alpha", "rm", &h_beta],
+    ] {
+        let out = nikyu(root.path()).args(&args).output().unwrap();
+        assert!(!out.status.success(), "expected failure for {args:?}");
+    }
+    assert!(!export_path.exists());
+
+    // sessions rm refuses active session and invalid session names.
+    for bad in ["alpha", "..", "../beta", "a/b"] {
+        let out = nikyu(root.path())
+            .args(["--session", "alpha", "sessions", "rm", bad])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected failure for sessions rm {bad:?}"
+        );
+    }
+
+    // Beta's handle is still intact and recoverable in session beta.
+    let recovered = nikyu(root.path())
+        .args(["--session", "beta", "read", &h_beta])
+        .output()
+        .unwrap();
+    assert!(recovered.status.success());
+}

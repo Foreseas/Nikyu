@@ -3537,4 +3537,49 @@ line7
         .unwrap();
         assert_eq!(unknown_field["result"]["isError"], json!(true));
     }
+    #[test]
+    fn mcp_read_export_delete_and_delete_session_enforce_session_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = dir.path().join(".nikyu");
+
+        let beta = nikyu_store::Store::open(&store_dir, "beta").unwrap();
+        let original = "INFO beta needle\n".repeat(40);
+        let h_beta = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let compacted = nikyu_core::compact(
+            &original,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            h_beta,
+            &nikyu_core::Policy::default(),
+        );
+        beta.record(h_beta, &original, &compacted).unwrap();
+
+        let ctx = Context {
+            store: store_dir,
+            session: "alpha".to_owned(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: std::time::Duration::from_secs(2),
+        };
+        let mut init = true;
+
+        for req in [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":h_beta}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":h_beta,"all_sessions":true}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_export","arguments":{"handle":h_beta,"path":"out.txt"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_delete","arguments":{"handle":h_beta}}}),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"alpha"}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_delete_session","arguments":{"session_id":"../beta"}}}),
+        ] {
+            let resp = dispatch(&ctx, dir.path(), req, &mut init).unwrap();
+            assert_eq!(
+                resp["result"]["isError"],
+                json!(true),
+                "expected isError for {resp}"
+            );
+        }
+        assert!(!dir.path().join("out.txt").exists());
+        assert_eq!(beta.read(h_beta).unwrap(), original);
+    }
 }

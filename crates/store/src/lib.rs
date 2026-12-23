@@ -1682,14 +1682,14 @@ impl Store {
         };
 
         let mut freed_bytes = 0u64;
+        fs::remove_file(&meta_path)
+            .with_context(|| format!("removing metadata for handle {id}"))?;
+        freed_bytes = freed_bytes.saturating_add(meta_bytes);
         if let Some(src_bytes) = source_bytes {
             fs::remove_file(&source_path)
                 .with_context(|| format!("removing archived source for handle {id}"))?;
             freed_bytes = freed_bytes.saturating_add(src_bytes);
         }
-        fs::remove_file(&meta_path)
-            .with_context(|| format!("removing metadata for handle {id}"))?;
-        freed_bytes = freed_bytes.saturating_add(meta_bytes);
 
         Ok(DeleteReport {
             handle: id.to_owned(),
@@ -1764,6 +1764,9 @@ impl Store {
             }
         }
 
+        // Remove metadata (.json) before archived sources (.txt) so an interrupted
+        // deletion never leaves a metadata record pointing at a missing original.
+        data_files.sort_by_key(|(_, is_record, _)| !*is_record);
         let mut removed_records = 0usize;
         let mut removed_files = 0usize;
         let mut freed_bytes = 0u64;
@@ -4778,5 +4781,159 @@ INFO line 15
         after_beta.sort();
         assert_eq!(before_beta, after_beta);
         assert!(corrupt.exists());
+    }
+    #[test]
+    fn cross_session_content_recovery_and_single_delete_are_strictly_isolated() {
+        let root = tempfile::tempdir().unwrap();
+        let alpha = Store::open(root.path(), "alpha").unwrap();
+        let beta = Store::open(root.path(), "beta").unwrap();
+
+        let original = "INFO needle line\n".repeat(40);
+        let h_beta = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let compacted = nikyu_core::compact(
+            &original,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            h_beta,
+            &nikyu_core::Policy::default(),
+        );
+        beta.record(h_beta, &original, &compacted).unwrap();
+
+        // Active session alpha cannot read, export, grep, or delete beta's handle.
+        assert!(alpha.read(h_beta).is_err());
+        let mut buf = Vec::new();
+        assert!(alpha.export_to_writer(h_beta, &mut buf).is_err());
+        assert!(buf.is_empty());
+        assert!(alpha.read_bounded(h_beta, 1024).is_err());
+        assert!(alpha.read_head(h_beta, 2, 1024).is_err());
+        assert!(alpha.read_tail(h_beta, 2, 1024).is_err());
+        assert!(alpha.read_range(h_beta, 1, 2, 1024).is_err());
+        assert!(
+            alpha
+                .grep(h_beta, "needle", nikyu_core::GrepOptions::default())
+                .is_err()
+        );
+        assert!(alpha.delete(h_beta).is_err());
+
+        // Beta's record and archived content remain completely intact.
+        assert_eq!(beta.read(h_beta).unwrap(), original);
+    }
+
+    #[test]
+    fn cross_session_scanners_ignore_invalid_session_names_and_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let alpha = Store::open(root.path(), "alpha").unwrap();
+        let beta = Store::open(root.path(), "beta").unwrap();
+
+        let original = "INFO secret payload\n".repeat(40);
+        let h_beta = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let compacted = nikyu_core::compact(
+            &original,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            h_beta,
+            &nikyu_core::Policy::default(),
+        );
+        beta.record(h_beta, &original, &compacted).unwrap();
+
+        let sessions_dir = root.path().join("sessions");
+
+        // Directory with invalid session name containing a copied valid record pair.
+        let invalid_dir = sessions_dir.join("bad.session");
+        fs::create_dir(&invalid_dir).unwrap();
+        let fake_handle = "abcdef0123456789abcdef0123456789";
+        let beta_json =
+            fs::read_to_string(sessions_dir.join("beta").join(format!("{h_beta}.json"))).unwrap();
+        let fake_json = beta_json.replace(h_beta, fake_handle);
+        fs::write(invalid_dir.join(format!("{fake_handle}.json")), &fake_json).unwrap();
+        fs::write(invalid_dir.join(format!("{fake_handle}.txt")), &original).unwrap();
+
+        // External directory linked into sessions/ via symlink (Unix).
+        #[cfg(unix)]
+        let external = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            let ext_handle = "fedcba9876543210fedcba9876543210";
+            let ext_json = beta_json.replace(h_beta, ext_handle);
+            fs::write(
+                external.path().join(format!("{ext_handle}.json")),
+                &ext_json,
+            )
+            .unwrap();
+            fs::write(external.path().join(format!("{ext_handle}.txt")), &original).unwrap();
+            std::os::unix::fs::symlink(external.path(), sessions_dir.join("gamma_link")).unwrap();
+
+            // Also place a symlinked .json inside beta to ensure file-level symlinks are never followed.
+            std::os::unix::fs::symlink(
+                external.path().join(format!("{ext_handle}.json")),
+                sessions_dir.join("beta").join(format!("{ext_handle}.json")),
+            )
+            .unwrap();
+        }
+
+        // list_sessions: only alpha and beta.
+        let sessions = alpha.list_sessions().unwrap();
+        let ids: Vec<&str> = sessions.iter().map(|s| s.session_id.as_str()).collect();
+        assert_eq!(ids.len(), 2);
+        assert!(ids.contains(&"alpha"));
+        assert!(ids.contains(&"beta"));
+
+        // list_all_sessions: only beta's real handle.
+        let listed = alpha
+            .list_all_sessions(&AllSessionsListOptions {
+                include_expired: true,
+                ..AllSessionsListOptions::default()
+            })
+            .unwrap();
+        assert_eq!(listed.sessions_scanned, 2);
+        assert_eq!(listed.entries.len(), 1);
+        assert_eq!(listed.entries[0].entry.handle, h_beta);
+
+        // info_all_sessions: does not find handles in invalid or symlinked dirs.
+        assert!(alpha.info_all_sessions(h_beta).is_ok());
+        assert!(alpha.info_all_sessions(fake_handle).is_err());
+        #[cfg(unix)]
+        assert!(
+            alpha
+                .info_all_sessions("fedcba9876543210fedcba9876543210")
+                .is_err()
+        );
+
+        // stats_all_sessions: scans only 2 valid sessions and 1 real record.
+        let stats = alpha.stats_all_sessions_detailed().unwrap();
+        assert_eq!(stats.sessions_scanned, 2);
+        assert_eq!(stats.stats.records, 1);
+
+        // verify_all_sessions: scans only 2 valid sessions.
+        let verified = alpha.verify_all_sessions().unwrap();
+        assert_eq!(verified.sessions_scanned, 2);
+
+        // prune_all_sessions_dry_run & live: never touches invalid_dir or symlink target.
+        let dry = alpha.prune_all_sessions_dry_run().unwrap();
+        assert_eq!(dry.sessions_scanned, 2);
+        let live = alpha.prune_all_sessions().unwrap();
+        assert_eq!(live.sessions_scanned, 2);
+        assert!(invalid_dir.join(format!("{fake_handle}.json")).exists());
+        #[cfg(unix)]
+        assert!(
+            external
+                .path()
+                .join("fedcba9876543210fedcba9876543210.json")
+                .exists()
+        );
+
+        // delete_session rejects path traversal, separators, empty, invalid names, and active session.
+        for bad in ["..", ".", "a/b", "a\\b", "", "bad.session", "alpha"] {
+            assert!(
+                alpha.delete_session(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            assert!(alpha.delete_session("gamma_link").is_err());
+            // beta currently contains a symlinked .json, so delete_session must refuse it.
+            assert!(alpha.delete_session("beta").is_err());
+        }
     }
 }
