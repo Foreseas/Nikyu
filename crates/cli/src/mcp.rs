@@ -1,5 +1,5 @@
 //! Small stdio MCP server. Never launches commands or makes network requests.
-use crate::{Context, MAX_INPUT, explain_busy, read_bounded};
+use crate::{Context, MAX_INPUT, explain_busy};
 use anyhow::{Context as _, Result, bail, ensure};
 use nikyu_core::{Format, Policy};
 use serde::Deserialize;
@@ -234,9 +234,21 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                     (slice.text, slice.start_line)
                 }
                 LineSelection::All => {
-                    let full = String::from_utf8(read_bounded(File::open(&path)?, MAX_INPUT)?)
-                        .context("file must be UTF-8")?;
-                    (full, 1)
+                    let limit = if args.format == Format::Raw && args.max_tokens.is_none() {
+                        MAX_RESULT
+                    } else {
+                        MAX_INPUT
+                    };
+                    let slice =
+                        nikyu_store::bounded_reader(BufReader::new(File::open(&path)?), limit)
+                            .context("file must be UTF-8")?;
+                    if slice.truncated {
+                        if limit == MAX_RESULT {
+                            bail!("result exceeds 128 KiB; request a smaller line range");
+                        }
+                        bail!("input exceeds {} MiB limit", MAX_INPUT / (1024 * 1024));
+                    }
+                    (slice.text, 1)
                 }
             };
             if let Some(pattern) = args.grep.as_deref() {
@@ -357,11 +369,15 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                     (slice.text, slice.start_line)
                 }
                 LineSelection::All => {
-                    let full = ctx
+                    let slice = ctx
                         .open_store()?
-                        .read(&args.handle)
+                        .read_bounded(&args.handle, MAX_RESULT)
                         .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                    (full, 1)
+                    ensure!(
+                        !slice.truncated,
+                        "result exceeds 128 KiB; request a smaller line range"
+                    );
+                    (slice.text, 1)
                 }
             };
             if let Some(pattern) = args.grep.as_deref() {
@@ -1650,5 +1666,36 @@ line7
         .unwrap();
         assert_eq!(r3["result"]["isError"], false);
         assert!(r3["result"]["content"][0]["text"].as_str().unwrap().len() <= MAX_RESULT);
+
+        // Whole-source nikyu_read and raw nikyu_file reject > 128 KiB via bounded streaming.
+        let r4 = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":handle}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r4["result"]["isError"], true);
+        assert!(
+            r4["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("result exceeds 128 KiB")
+        );
+
+        let r5 = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"big.log"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r5["result"]["isError"], true);
+        assert!(
+            r5["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("result exceeds 128 KiB")
+        );
     }
 }

@@ -808,6 +808,22 @@ impl Store {
         Ok(original)
     }
 
+    /// Stream up to `max_bytes` UTF-8 bytes of an archived original without loading
+    /// the whole file into memory, while still verifying the full-file SHA-256 digest
+    /// and size bound.
+    pub fn read_bounded(&self, id: &str, max_bytes: usize) -> Result<BoundedSlice> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
+        let mut hashing = HashingReader::new(file, MAX_SOURCE_BYTES);
+        let slice = {
+            let mut reader = BufReader::new(&mut hashing);
+            bounded_reader(&mut reader, max_bytes)?
+        };
+        hashing.verify(&record.sha256)?;
+        Ok(slice)
+    }
+
     /// Stream the first `count` lines of an archived original without loading the
     /// whole file into memory, while still verifying the full-file SHA-256 digest
     /// and size bound.
@@ -1514,6 +1530,69 @@ pub fn head_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlic
 /// Select the last `count` lines of `text`, bounded to `max_bytes`.
 pub fn tail_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
     tail_reader(text.as_bytes(), count, max_bytes)
+}
+
+/// Bounded UTF-8 prefix of a stream produced by [`bounded_reader`] or
+/// [`Store::read_bounded`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundedSlice {
+    /// UTF-8 text up to `max_bytes` bytes (truncated cleanly on a UTF-8
+    /// character boundary when the stream exceeds `max_bytes`).
+    pub text: String,
+    /// Whether the stream contained additional bytes beyond `max_bytes`.
+    pub truncated: bool,
+    /// Total byte length of the stream.
+    pub total_bytes: usize,
+}
+
+/// Stream up to `max_bytes` UTF-8 bytes from `reader` in O(1) extra memory beyond
+/// `max_bytes`, draining any remaining bytes so wrapping readers (such as SHA-256
+/// verifiers) see the entire stream and `total_bytes` reflects the full length.
+pub fn bounded_reader<R: BufRead>(mut reader: R, max_bytes: usize) -> Result<BoundedSlice> {
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            break;
+        }
+        let n = buf.len();
+        total_bytes = total_bytes.saturating_add(n);
+        if out.len() < max_bytes {
+            let space = max_bytes - out.len();
+            let take = n.min(space);
+            out.extend_from_slice(&buf[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+        reader.consume(n);
+    }
+
+    let text = match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            if truncated && utf8_err.error_len().is_none() {
+                let valid = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).context("original is not UTF-8")?
+            } else {
+                return Err(err).context("original is not UTF-8");
+            }
+        }
+    };
+
+    Ok(BoundedSlice {
+        text,
+        truncated,
+        total_bytes,
+    })
 }
 
 /// Bounded slice of one-based inclusive lines produced by [`range_reader`],
@@ -2237,6 +2316,75 @@ mod tests {
         fs::write(&blob_path, &bytes).unwrap();
 
         let err = store.read_range(&h, 2, 4, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "expected SHA-256 error, got: {err}"
+        );
+    }
+    #[test]
+    fn bounded_reader_streams_truncates_utf8_safely_and_counts_total_bytes() {
+        let data = "hello €€€ world";
+        let full = bounded_reader(std::io::Cursor::new(data.as_bytes()), 1024).unwrap();
+        assert_eq!(full.text, data);
+        assert!(!full.truncated);
+        assert_eq!(full.total_bytes, data.len());
+
+        // "hello " is 6 bytes, '€' is 3 bytes (6..9, 9..12, 12..15). Cutting at 10 lands mid-'€'.
+        let cut = bounded_reader(std::io::Cursor::new(data.as_bytes()), 10).unwrap();
+        assert_eq!(cut.text, "hello €");
+        assert!(cut.truncated);
+        assert_eq!(cut.total_bytes, data.len());
+
+        let zero = bounded_reader(std::io::Cursor::new(data.as_bytes()), 0).unwrap();
+        assert_eq!(zero.text, "");
+        assert!(zero.truncated);
+        assert_eq!(zero.total_bytes, data.len());
+
+        let empty = bounded_reader(std::io::Cursor::new(&b""[..]), 0).unwrap();
+        assert_eq!(empty.text, "");
+        assert!(!empty.truncated);
+        assert_eq!(empty.total_bytes, 0);
+
+        let invalid = bounded_reader(std::io::Cursor::new(&[0xff, 0xfe][..]), 64);
+        assert!(invalid.is_err());
+    }
+
+    #[test]
+    fn store_read_bounded_verifies_full_file_sha256_even_beyond_max_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "bounded-sha").unwrap();
+        let mut original = String::from("prefix €€€ line\n");
+        for _ in 0..200 {
+            original.push_str("INFO heartbeat steady\n");
+        }
+        let h = handle();
+        let compacted = nikyu_core::compact(
+            &original,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h, &original, &compacted).unwrap();
+
+        let slice = store.read_bounded(&h, 11).unwrap();
+        assert_eq!(slice.text, "prefix €");
+        assert!(slice.truncated);
+        assert_eq!(slice.total_bytes, original.len());
+
+        let full = store.read_bounded(&h, original.len()).unwrap();
+        assert_eq!(full.text, original);
+        assert!(!full.truncated);
+        assert_eq!(full.total_bytes, original.len());
+
+        // Corrupt a byte well past max_bytes and ensure SHA-256 verification still fails.
+        let blob_path = store.dir.join(format!("{h}.txt"));
+        let mut bytes = fs::read(&blob_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] = b'X';
+        fs::write(&blob_path, &bytes).unwrap();
+
+        let err = store.read_bounded(&h, 11).unwrap_err();
         assert!(
             err.to_string().contains("SHA-256"),
             "expected SHA-256 error, got: {err}"

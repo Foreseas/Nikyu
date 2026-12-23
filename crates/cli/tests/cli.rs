@@ -2432,3 +2432,64 @@ fn read_lines_streams_with_max_bytes_truncation_and_grep() {
         "30:ERROR needle-thirty\n"
     );
 }
+
+#[test]
+fn read_whole_source_bounded_rejects_oversized_and_verifies_sha256() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::from("HEADER line\n");
+    for _ in 0..80 {
+        input.push_str("INFO steady heartbeat payload\n");
+    }
+    let log_path = root.path().join("bounded.log");
+    std::fs::write(&log_path, &input).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    let handle = parsed["source"].as_str().unwrap().to_owned();
+
+    // Oversized whole-file read fails cleanly without loading full archive.
+    let too_big = nikyu(root.path())
+        .args(["read", &handle, "--max-bytes", "64"])
+        .output()
+        .unwrap();
+    assert!(!too_big.status.success());
+    assert!(
+        String::from_utf8_lossy(&too_big.stderr).contains("source exceeds max-bytes"),
+        "{}",
+        String::from_utf8_lossy(&too_big.stderr)
+    );
+
+    // Corrupt a byte past max_bytes and ensure SHA-256 verification still fails.
+    let session_dir = std::fs::read_dir(root.path().join(".nikyu/sessions"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let blob_path = session_dir.join(format!("{handle}.txt"));
+    let mut bytes = std::fs::read(&blob_path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] = b'Z';
+    std::fs::write(&blob_path, &bytes).unwrap();
+
+    let corrupted = nikyu(root.path())
+        .args(["read", &handle, "--max-bytes", "64"])
+        .output()
+        .unwrap();
+    assert!(!corrupted.status.success());
+    assert!(
+        String::from_utf8_lossy(&corrupted.stderr).contains("SHA-256"),
+        "{}",
+        String::from_utf8_lossy(&corrupted.stderr)
+    );
+}

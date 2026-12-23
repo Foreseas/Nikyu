@@ -493,11 +493,15 @@ fn execute(cli: Cli) -> Result<i32> {
                     }
                     (slice.text, slice.start_line)
                 } else {
-                    let original = ctx
+                    let slice = ctx
                         .open_store()?
-                        .read(&handle)
+                        .read_bounded(&handle, max_bytes)
                         .map_err(|e| explain_busy(e, "original not read; retry"))?;
-                    (original, 1)
+                    ensure!(
+                        !slice.truncated,
+                        "source exceeds max-bytes; request --lines START:END, --head N, --tail N, or increase --max-bytes"
+                    );
+                    (slice.text, 1)
                 };
                 if let Some(pattern) = grep.as_deref() {
                     let res = nikyu_core::grep(
