@@ -60,7 +60,9 @@ struct StatsArgs {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct VerifyArgs {}
+struct VerifyArgs {
+    all_sessions: Option<bool>,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -180,8 +182,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":20},"format":{"type":"string","enum":Format::all_names()},"include_expired":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_stats","description":"Local recorded output token counts. Set by_format=true to include per-format totals and all_sessions=true to aggregate across all local sessions (read-only). Excludes API framing, caching, recovery calls, and unrecorded passthrough; these are not billing savings.",
          "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false},"all_sessions":{"type":"boolean","default":false}},"additionalProperties":false}},
-        {"name":"nikyu_verify","description":"Verify integrity of stored records and archived originals in this session without modifying, quarantining, or deleting any store files.",
-         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
+        {"name":"nikyu_verify","description":"Verify integrity of stored records and archived originals in this session (or across all local sessions when all_sessions=true) without modifying, quarantining, or deleting any store files.",
+         "inputSchema":{"type":"object","properties":{"all_sessions":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_prune","description":"Delete expired records and expired orphans in this session (or across all local sessions when all_sessions=true, also removing empty inactive session directories). Set dry_run=true to preview without modifying the store.",
          "inputSchema":{"type":"object","properties":{"dry_run":{"type":"boolean","default":false},"all_sessions":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_doctor","description":"Run read-only local diagnostics for this Nikyu server and store (version, transform_version, store path, session, tokenizer, formats, limits).",
@@ -523,11 +525,16 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
             }
         }
         "nikyu_verify" => {
-            let _args: VerifyArgs = serde_json::from_value(args)?;
-            let report = ctx.open_store()?.verify().map_err(|e| {
-                explain_busy(e, "store verification unavailable; retry the tool call")
-            })?;
-            serde_json::to_string(&report)?
+            let args: VerifyArgs = serde_json::from_value(args)?;
+            if args.all_sessions.unwrap_or(false) {
+                let report = ctx.open_store()?.verify_all_sessions()?;
+                serde_json::to_string(&report)?
+            } else {
+                let report = ctx.open_store()?.verify().map_err(|e| {
+                    explain_busy(e, "store verification unavailable; retry the tool call")
+                })?;
+                serde_json::to_string(&report)?
+            }
         }
         "nikyu_prune" => {
             let args: PruneArgs = serde_json::from_value(args)?;
@@ -3147,5 +3154,137 @@ line7
             .unwrap();
             assert_eq!(err["result"]["isError"], true);
         }
+    }
+
+    #[test]
+    fn mcp_verify_all_sessions_and_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_path = dir.path().join("store");
+
+        let s_alpha = nikyu_store::Store::open(&store_path, "alpha").unwrap();
+        let s_beta = nikyu_store::Store::open(&store_path, "beta").unwrap();
+
+        let payload_a = "2026-01-01T00:00:00Z INFO alpha\n".repeat(40);
+        let h_alpha = nikyu_store::handle();
+        let c_alpha = nikyu_core::compact(
+            &payload_a,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h_alpha,
+            &Policy::default(),
+        );
+        s_alpha.record(&h_alpha, &payload_a, &c_alpha).unwrap();
+
+        let payload_b = "2026-01-01T00:00:00Z WARN beta\n".repeat(40);
+        let h_beta = nikyu_store::handle();
+        let c_beta = nikyu_core::compact(
+            &payload_b,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h_beta,
+            &Policy::default(),
+        );
+        s_beta.record(&h_beta, &payload_b, &c_beta).unwrap();
+
+        let ctx = Context {
+            store: store_path.clone(),
+            session: "alpha".into(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let mut init = true;
+
+        let listed = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 13);
+        let verify_tool = tools.iter().find(|t| t["name"] == "nikyu_verify").unwrap();
+        assert_eq!(
+            verify_tool["inputSchema"]["properties"]["all_sessions"]["type"],
+            "boolean"
+        );
+
+        let clean_res = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_verify","arguments":{"all_sessions":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(clean_res["result"]["isError"], json!(false));
+        let clean_report: Value =
+            serde_json::from_str(clean_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(clean_report["sessions_scanned"], 2);
+        assert_eq!(clean_report["ok"], true);
+        assert_eq!(clean_report["checked_records"], 2);
+        assert_eq!(clean_report["valid_records"], 2);
+        assert_eq!(clean_report["corrupt_records"], 0);
+
+        let beta_dir = store_path.join("sessions").join("beta");
+        std::fs::write(beta_dir.join(format!("{h_beta}.txt")), "corrupted\n").unwrap();
+        let orphan_handle = "abcdef0123456789abcdef0123456789";
+        std::fs::write(beta_dir.join(format!("{orphan_handle}.txt")), "orphan").unwrap();
+
+        let bad_res = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_verify","arguments":{"all_sessions":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(bad_res["result"]["isError"], json!(false));
+        let bad_report: Value =
+            serde_json::from_str(bad_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(bad_report["ok"], false);
+        assert_eq!(bad_report["sessions_scanned"], 2);
+        assert_eq!(bad_report["corrupt_records"], 1);
+        assert_eq!(bad_report["orphan_files"], 1);
+        let issues = bad_report["issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 2);
+        assert!(issues.iter().all(|i| i["session_id"] == "beta"));
+
+        let alpha_res = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_verify","arguments":{"all_sessions":false}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(alpha_res["result"]["isError"], json!(false));
+        let alpha_report: Value =
+            serde_json::from_str(alpha_res["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(alpha_report["checked_records"], 1);
+        assert_eq!(alpha_report["corrupt_records"], 0);
+
+        let wrong_type = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_verify","arguments":{"all_sessions":"yes"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(wrong_type["result"]["isError"], json!(true));
+
+        let unknown_field = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_verify","arguments":{"unknown_flag":true}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(unknown_field["result"]["isError"], json!(true));
+
+        assert!(beta_dir.join(format!("{h_beta}.txt")).exists());
+        assert!(beta_dir.join(format!("{orphan_handle}.txt")).exists());
     }
 }

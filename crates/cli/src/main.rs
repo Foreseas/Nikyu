@@ -167,6 +167,9 @@ enum Commands {
     },
     /// Verify integrity of stored records and archived originals without modifying the store.
     Verify {
+        /// Verify integrity across all local sessions (read-only, no locks).
+        #[arg(long)]
+        all_sessions: bool,
         /// Emit verification report as JSON.
         #[arg(long)]
         json: bool,
@@ -1009,42 +1012,80 @@ fn execute(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Commands::Verify { json } => {
-            let report = ctx
-                .open_store()?
-                .verify()
-                .map_err(|e| explain_busy(e, "store verification unavailable; retry"))?;
-            if json {
-                out!("{}", serde_json::to_string(&report)?)?;
-            } else {
-                out!(
-                    "Checked: {} records ({} active, {} expired, {} corrupt, {} skipped)",
-                    report.checked_records,
-                    report.valid_active,
-                    report.valid_expired,
-                    report.corrupt_records,
-                    report.skipped_records
-                )?;
-                out!(
-                    "Orphans: {} | Quarantined: {}",
-                    report.orphan_files,
-                    report.quarantined_files
-                )?;
-                if report.is_clean() {
-                    out!("Store integrity OK.")?;
+        Commands::Verify { all_sessions, json } => {
+            if all_sessions {
+                let report = ctx.open_store()?.verify_all_sessions()?;
+                if json {
+                    out!("{}", serde_json::to_string(&report)?)?;
                 } else {
-                    for issue in &report.issues {
-                        out!(
-                            "  [{}] {}: {}",
-                            issue.kind.as_str(),
-                            issue.file,
-                            issue.detail
-                        )?;
+                    out!("Sessions scanned: {}", report.sessions_scanned)?;
+                    out!(
+                        "Checked: {} records ({} active, {} expired, {} corrupt, {} skipped)",
+                        report.checked_records,
+                        report.valid_active,
+                        report.valid_expired,
+                        report.corrupt_records,
+                        report.skipped_records
+                    )?;
+                    out!(
+                        "Orphans: {} | Quarantined: {}",
+                        report.orphan_files,
+                        report.quarantined_files
+                    )?;
+                    if report.is_clean() {
+                        out!("Store integrity OK.")?;
+                    } else {
+                        for issue in &report.issues {
+                            out!(
+                                "  [{}] {}/{}: {}",
+                                issue.kind.as_str(),
+                                issue.session_id,
+                                issue.file,
+                                issue.detail
+                            )?;
+                        }
                     }
                 }
-            }
-            if !report.is_clean() {
-                return Ok(1);
+                if !report.is_clean() {
+                    return Ok(1);
+                }
+            } else {
+                let report = ctx
+                    .open_store()?
+                    .verify()
+                    .map_err(|e| explain_busy(e, "store verification unavailable; retry"))?;
+                if json {
+                    out!("{}", serde_json::to_string(&report)?)?;
+                } else {
+                    out!(
+                        "Checked: {} records ({} active, {} expired, {} corrupt, {} skipped)",
+                        report.checked_records,
+                        report.valid_active,
+                        report.valid_expired,
+                        report.corrupt_records,
+                        report.skipped_records
+                    )?;
+                    out!(
+                        "Orphans: {} | Quarantined: {}",
+                        report.orphan_files,
+                        report.quarantined_files
+                    )?;
+                    if report.is_clean() {
+                        out!("Store integrity OK.")?;
+                    } else {
+                        for issue in &report.issues {
+                            out!(
+                                "  [{}] {}: {}",
+                                issue.kind.as_str(),
+                                issue.file,
+                                issue.detail
+                            )?;
+                        }
+                    }
+                }
+                if !report.is_clean() {
+                    return Ok(1);
+                }
             }
         }
         Commands::Sessions { action, json } => match action {

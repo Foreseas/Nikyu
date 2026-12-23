@@ -63,6 +63,7 @@ nikyu stats --by-format
 nikyu stats --all-sessions --by-format --json
 nikyu doctor --json
 nikyu verify --json
+nikyu verify --all-sessions --json
 nikyu rm HANDLE --json
 nikyu sessions --json
 nikyu sessions rm SESSION --json

@@ -3293,3 +3293,79 @@ fn stats_all_sessions_cli_text_by_format_and_json() {
     assert_eq!(j2["records"], 2);
     assert_eq!(j2["by_format"].as_array().unwrap().len(), 2);
 }
+
+#[test]
+fn verify_all_sessions_cli_text_and_json_readonly() {
+    let root = tempfile::tempdir().unwrap();
+    let sample = root.path().join("sample.txt");
+    let body = "2026-01-01T00:00:00Z INFO repeated log line\n".repeat(60);
+    std::fs::write(&sample, &body).unwrap();
+
+    for sess in ["alpha", "beta"] {
+        let out = nikyu(root.path())
+            .args([
+                "--session",
+                sess,
+                "compact",
+                "--format",
+                "logs",
+                sample.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{sess} compact failed");
+    }
+
+    let ok_text = nikyu(root.path())
+        .args(["--session", "alpha", "verify", "--all-sessions"])
+        .output()
+        .unwrap();
+    assert!(ok_text.status.success());
+    let text = String::from_utf8(ok_text.stdout).unwrap();
+    assert!(text.contains("Sessions scanned: 2"), "{text}");
+    assert!(text.contains("Store integrity OK."), "{text}");
+
+    let ok_json = nikyu(root.path())
+        .args(["--session", "alpha", "verify", "--all-sessions", "--json"])
+        .output()
+        .unwrap();
+    assert!(ok_json.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&ok_json.stdout).unwrap();
+    assert_eq!(report["sessions_scanned"], 2);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["checked_records"], 2);
+    assert_eq!(report["valid_records"], 2);
+    assert_eq!(report["corrupt_records"], 0);
+
+    let beta_dir = root.path().join(".nikyu").join("sessions").join("beta");
+    let txt_file = std::fs::read_dir(&beta_dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.extension().and_then(|s| s.to_str()) == Some("txt"))
+        .expect("beta archived txt");
+    std::fs::write(&txt_file, "tampered\n").unwrap();
+    let orphan = beta_dir.join("11111111111111111111111111111111.txt");
+    std::fs::write(&orphan, "orphan").unwrap();
+
+    let alpha_only = nikyu(root.path())
+        .args(["--session", "alpha", "verify"])
+        .output()
+        .unwrap();
+    assert!(alpha_only.status.success());
+
+    let bad_json = nikyu(root.path())
+        .args(["--session", "alpha", "verify", "--all-sessions", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_json.status.code(), Some(1));
+    let bad_report: serde_json::Value = serde_json::from_slice(&bad_json.stdout).unwrap();
+    assert_eq!(bad_report["ok"], false);
+    assert_eq!(bad_report["corrupt_records"], 1);
+    assert_eq!(bad_report["orphan_files"], 1);
+    let issues = bad_report["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2);
+    assert!(issues.iter().all(|i| i["session_id"] == "beta"));
+
+    assert!(txt_file.exists());
+    assert!(orphan.exists());
+}

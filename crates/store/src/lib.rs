@@ -259,6 +259,41 @@ impl VerifyReport {
     }
 }
 
+/// One integrity finding discovered across local sessions by [`Store::verify_all_sessions`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionVerifyIssue {
+    pub session_id: String,
+    pub kind: VerifyIssueKind,
+    pub file: String,
+    pub handle: Option<String>,
+    pub detail: String,
+}
+
+/// Read-only integrity report across all local sessions, returned by
+/// [`Store::verify_all_sessions`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifyAllReport {
+    pub sessions_scanned: usize,
+    pub ok: bool,
+    pub checked_records: usize,
+    pub valid_active: usize,
+    pub valid_expired: usize,
+    pub valid_records: usize,
+    pub corrupt_records: usize,
+    pub skipped_records: usize,
+    pub orphan_files: usize,
+    pub quarantined_files: usize,
+    pub issues: Vec<SessionVerifyIssue>,
+}
+
+impl VerifyAllReport {
+    /// True when no corrupt/damaged records, missing/mismatched sources,
+    /// orphan/staging files, or quarantined files were found in any session.
+    pub fn is_clean(&self) -> bool {
+        self.issues.is_empty()
+    }
+}
+
 /// Classification of one file targeted by [`Store::prune_dry_run`] or [`Store::prune_report`].
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1582,14 +1617,71 @@ impl Store {
     /// without modifying, quarantining, or deleting any file in the store.
     pub fn verify(&self) -> Result<VerifyReport> {
         let _lock = self.lock()?;
+        self.verify_dir(&self.dir, now())
+    }
+
+    /// Stream-verify every stored record and archived original across all local
+    /// sessions in O(1) memory without acquiring locks, quarantining files, or
+    /// modifying any store data.
+    pub fn verify_all_sessions(&self) -> Result<VerifyAllReport> {
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+        let current_time = now();
+
+        let mut sessions: Vec<(String, PathBuf)> = Vec::new();
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            let session_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&session_path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let session_id = file_name(&session_path);
+            if !valid_session_name(session_id) {
+                continue;
+            }
+            sessions.push((session_id.to_owned(), session_path));
+        }
+        sessions.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let mut report = VerifyAllReport::default();
+        for (session_id, session_path) in sessions {
+            report.sessions_scanned += 1;
+            let session_report = self.verify_dir(&session_path, current_time)?;
+            report.checked_records += session_report.checked_records;
+            report.valid_active += session_report.valid_active;
+            report.valid_expired += session_report.valid_expired;
+            report.valid_records += session_report.valid_active + session_report.valid_expired;
+            report.corrupt_records += session_report.corrupt_records;
+            report.skipped_records += session_report.skipped_records;
+            report.orphan_files += session_report.orphan_files;
+            report.quarantined_files += session_report.quarantined_files;
+            for issue in session_report.issues {
+                report.issues.push(SessionVerifyIssue {
+                    session_id: session_id.clone(),
+                    kind: issue.kind,
+                    file: issue.file,
+                    handle: issue.handle,
+                    detail: issue.detail,
+                });
+            }
+        }
+        report.ok = report.issues.is_empty();
+        Ok(report)
+    }
+
+    fn verify_dir(&self, dir: &Path, now: u64) -> Result<VerifyReport> {
         let mut dir_entries: Vec<(String, PathBuf)> = Vec::new();
-        for entry in fs::read_dir(&self.dir)? {
+        for entry in fs::read_dir(dir)? {
             let path = entry?.path();
             dir_entries.push((file_name(&path).to_owned(), path));
         }
         dir_entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let now = now();
         let mut report = VerifyReport::default();
 
         for (name, path) in &dir_entries {
@@ -1653,7 +1745,7 @@ impl Store {
                     }
                     Loaded::Record(record) => {
                         if record.archived {
-                            let source = self.dir.join(format!("{}.txt", record.handle));
+                            let source = dir.join(format!("{}.txt", record.handle));
                             let source_name = format!("{}.txt", record.handle);
                             match fs::symlink_metadata(&source) {
                                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -4211,5 +4303,86 @@ INFO line 15
                 .join(format!("{h_a_exp}.json"))
                 .exists()
         );
+    }
+
+    #[test]
+    fn verify_all_sessions_checks_every_session_readonly_and_attributes_issues() {
+        let dir = tempfile::tempdir().unwrap();
+        let s_clean = Store::open(dir.path(), "alpha").unwrap();
+        let s_bad = Store::open(dir.path(), "beta").unwrap();
+
+        let h_clean = handle();
+        let clean_text = "INFO clean line\n".repeat(40);
+        let res_clean = nikyu_core::compact(
+            &clean_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_clean,
+            &nikyu_core::Policy::default(),
+        );
+        s_clean.record(&h_clean, &clean_text, &res_clean).unwrap();
+
+        let h_bad = handle();
+        let bad_text = "WARN original line\n".repeat(40);
+        let res_bad = nikyu_core::compact(
+            &bad_text,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_bad,
+            &nikyu_core::Policy::default(),
+        );
+        s_bad.record(&h_bad, &bad_text, &res_bad).unwrap();
+
+        let clean_report = s_clean.verify_all_sessions().unwrap();
+        assert!(clean_report.ok);
+        assert!(clean_report.is_clean());
+        assert_eq!(clean_report.sessions_scanned, 2);
+        assert_eq!(clean_report.checked_records, 2);
+        assert_eq!(clean_report.valid_active, 2);
+        assert_eq!(clean_report.valid_expired, 0);
+        assert_eq!(clean_report.valid_records, 2);
+        assert_eq!(clean_report.corrupt_records, 0);
+        assert_eq!(clean_report.orphan_files, 0);
+        assert!(clean_report.issues.is_empty());
+
+        let bad_dir = dir.path().join("sessions").join("beta");
+        let bad_src = bad_dir.join(format!("{h_bad}.txt"));
+        fs::write(&bad_src, "tampered payload\n").unwrap();
+        let orphan_handle = "deadbeefdeadbeefdeadbeefdeadbeef";
+        let orphan_path = bad_dir.join(format!("{orphan_handle}.txt"));
+        fs::write(&orphan_path, "orphan data").unwrap();
+
+        let mut before_beta: Vec<String> = fs::read_dir(&bad_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        before_beta.sort();
+
+        let report = s_clean.verify_all_sessions().unwrap();
+        assert!(!report.ok);
+        assert!(!report.is_clean());
+        assert_eq!(report.sessions_scanned, 2);
+        assert_eq!(report.checked_records, 2);
+        assert_eq!(report.valid_active, 1);
+        assert_eq!(report.valid_records, 1);
+        assert_eq!(report.corrupt_records, 1);
+        assert_eq!(report.orphan_files, 1);
+        assert_eq!(report.issues.len(), 2);
+        assert!(report.issues.iter().all(|i| i.session_id == "beta"));
+        assert!(report.issues.iter().any(|i| {
+            i.kind == VerifyIssueKind::Sha256Mismatch && i.handle.as_deref() == Some(h_bad.as_str())
+        }));
+        assert!(report.issues.iter().any(|i| {
+            i.kind == VerifyIssueKind::OrphanSource && i.handle.as_deref() == Some(orphan_handle)
+        }));
+
+        let mut after_beta: Vec<String> = fs::read_dir(&bad_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        after_beta.sort();
+        assert_eq!(before_beta, after_beta);
+        assert!(bad_src.exists());
+        assert!(orphan_path.exists());
     }
 }
