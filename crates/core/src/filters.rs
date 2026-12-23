@@ -201,6 +201,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::NodeTest => return Some(node_test_view(input, policy)),
         Format::Unittest => return Some(unittest_view(input, policy)),
         Format::CargoTree => return Some(cargo_tree_view(input, policy)),
+        Format::NpmLs => return Some(npm_ls_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -1956,6 +1957,94 @@ fn cargo_tree_view(input: &str, policy: &Policy) -> (String, usize) {
             if trimmed != "[build-dependencies]" && trimmed != "[dev-dependencies]" {
                 in_tree = false;
             }
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn strip_npm_ls_connector(s: &str) -> Option<&str> {
+    s.strip_prefix("├── ")
+        .or_else(|| s.strip_prefix("├─┬ "))
+        .or_else(|| s.strip_prefix("└── "))
+        .or_else(|| s.strip_prefix("└─┬ "))
+        .or_else(|| s.strip_prefix("+-- "))
+        .or_else(|| s.strip_prefix("`-- "))
+}
+
+/// True for a depth-1 `npm ls` line (a direct dependency at column 0).
+fn is_npm_ls_depth1(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    strip_npm_ls_connector(trimmed).is_some()
+}
+
+/// Returns the node payload after the tree connector for a depth >= 2 `npm ls`
+/// line (both UTF-8 box drawing and `--unicode=false` ASCII).
+fn npm_ls_deep_payload(line: &str) -> Option<&str> {
+    let mut rest = line.trim_end_matches(['\r', '\n']);
+    let mut indents = 0usize;
+    while let Some(next) = rest
+        .strip_prefix("│ ")
+        .or_else(|| rest.strip_prefix("| "))
+        .or_else(|| rest.strip_prefix("  "))
+    {
+        rest = next;
+        indents += 1;
+    }
+    if indents >= 1 {
+        strip_npm_ls_connector(rest)
+    } else {
+        None
+    }
+}
+
+/// True when a depth >= 2 `npm ls` node carries a dependency problem that must
+/// stay visible (unmet, invalid, extraneous, or missing peer dependency).
+fn is_npm_ls_problem(payload: &str) -> bool {
+    payload.starts_with("UNMET ")
+        || payload.contains(" invalid:")
+        || payload.contains(" extraneous:")
+        || payload.contains(" missing:")
+        || payload.contains(" peer dep missing:")
+        || payload.contains("ELSPROBLEMS")
+        || payload.starts_with("npm error")
+        || payload.starts_with("npm ERR!")
+        || payload.starts_with("npm warn")
+        || payload.starts_with("npm WARN")
+}
+
+/// `npm ls` / `npm list`: keep root package headers, direct (depth-1)
+/// dependencies, any depth >= 2 problem lines (`UNMET ...`, `invalid:`,
+/// `extraneous:`, `missing:`), and `npm error` / `npm warn` lines; omit
+/// clean transitive dependency lines at depth >= 2 (both Unicode and
+/// `--unicode=false` ASCII). Shallow trees and non-tree output pass through
+/// unchanged.
+fn npm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut in_tree = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_npm_ls_depth1(line) {
+            in_tree = true;
+            out.push_str(line);
+        } else if in_tree {
+            if let Some(payload) = npm_ls_deep_payload(line) {
+                if is_npm_ls_problem(payload) || policy.protects(idx + 1, line) {
+                    out.push_str(line);
+                } else {
+                    omitted += 1;
+                }
+            } else {
+                in_tree = false;
+                out.push_str(line);
+            }
+        } else {
             out.push_str(line);
         }
     }

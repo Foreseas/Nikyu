@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- New `npm-ls` format and `run` auto-detection for `npm ls` / `npm list` (supporting Unicode and `--unicode=false` ASCII while keeping `--json`, `-p`/`--parseable`, `-l`/`--long`, `--depth`, and `ll`/`la` raw): preserves root headers, direct (depth-1) dependencies, deep dependency problem lines (`UNMET`, `invalid:`, `extraneous:`, `missing:`), and `npm error`/`npm warn` lines while omitting clean depth >= 2 transitive subtrees.
+
 - MCP `nikyu_info` tool for handle metadata inspection without loading the archived payload, plus `nikyu stats --by-format` (combinable with `--json`, backed by `Store::stats_by_format` / `Store::stats_detailed`, and MCP `nikyu_stats` `by_format` option) for deterministic per-format savings breakdowns.
 
 - New `cargo-tree` format and `run` auto-detection for `cargo tree` (supporting UTF-8 and `--charset ascii` while keeping `-i`/`--invert`, `-d`/`--duplicates`, `--depth`, `-f`/`--format`, and non-`indent` `--prefix` raw): preserves root crates, direct (depth-1) dependencies, and errors/warnings while omitting depth >= 2 transitive subtrees.

@@ -699,14 +699,20 @@ fn detect_command(args: &[OsString]) -> Format {
         }
         "git" => git_format(&rest),
         "npm"
-            if rest.iter().find(|s| !s.starts_with('-')).is_some_and(|s| {
+            if npm_subcommand(&rest).is_some_and(|s| {
                 matches!(
-                    s.as_ref(),
+                    s,
                     "install" | "i" | "add" | "ci" | "clean-install" | "update" | "up" | "upgrade"
                 )
             }) =>
         {
             Format::Npm
+        }
+        "npm"
+            if npm_subcommand(&rest).is_some_and(|s| matches!(s, "ls" | "list"))
+                && npm_ls_is_default_view(&rest) =>
+        {
+            Format::NpmLs
         }
         "cargo"
             if cargo_subcommand(&rest).is_some_and(|s| {
@@ -778,6 +784,51 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--message-format", |format| {
         !format.is_empty() && format.split(',').all(|token| !token.starts_with("json"))
     }) && every_option_value(rest, "--format", |format| format == "pretty")
+}
+
+/// First subcommand word of `npm`, skipping leading value-taking global flags
+/// such as `--prefix DIR`, `-C DIR`, or `--loglevel LEVEL`.
+fn npm_subcommand<'a>(rest: &'a [std::borrow::Cow<'a, str>]) -> Option<&'a str> {
+    let mut skip_next = false;
+    for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let s = arg.as_ref();
+        if matches!(
+            s,
+            "--prefix" | "-C" | "--loglevel" | "--userconfig" | "--cache"
+        ) {
+            skip_next = true;
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        return Some(s);
+    }
+    None
+}
+
+/// Whether `npm ls` / `npm list` prints its default tree view rather than
+/// machine-readable (`--json`, `-p`/`--parseable`), long (`-l`/`--long`),
+/// or explicit-depth (`--depth`) output.
+fn npm_ls_is_default_view(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    for arg in rest {
+        let s = arg.as_ref();
+        if matches!(
+            s,
+            "--json" | "-p" | "--parseable" | "-l" | "--long" | "--depth"
+        ) || s.starts_with("--json=")
+            || s.starts_with("--parseable=")
+            || s.starts_with("--long=")
+            || s.starts_with("--depth=")
+        {
+            return false;
+        }
+    }
+    true
 }
 
 /// Whether `cargo tree` uses its default indented tree view rather than a
@@ -2881,6 +2932,30 @@ mod tests {
             (&["cargo", "tree", "--prefix=depth"], Format::Raw),
             (&["cargo", "tree", "-f", "{p}"], Format::Raw),
             (&["cargo", "tree", "--format={p}"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_npm_ls_and_guards_structured_and_depth_flags() {
+        for (command, expected) in [
+            (&["npm", "ls"][..], Format::NpmLs),
+            (&["npm", "ls", "--all"], Format::NpmLs),
+            (&["npm", "list", "-a", "--unicode=false"], Format::NpmLs),
+            (
+                &["npm", "--prefix", "/tmp/app", "ls", "--all"],
+                Format::NpmLs,
+            ),
+            (&["npm", "ls", "--json"], Format::Raw),
+            (&["npm", "ls", "--json=true"], Format::Raw),
+            (&["npm", "ls", "-p"], Format::Raw),
+            (&["npm", "ls", "--parseable"], Format::Raw),
+            (&["npm", "ls", "-l"], Format::Raw),
+            (&["npm", "ls", "--long"], Format::Raw),
+            (&["npm", "ls", "--depth", "1"], Format::Raw),
+            (&["npm", "ls", "--depth=2"], Format::Raw),
+            (&["npm", "ll", "--all"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

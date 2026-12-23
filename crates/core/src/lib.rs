@@ -43,6 +43,7 @@ pub enum Format {
     NodeTest,
     Unittest,
     CargoTree,
+    NpmLs,
 }
 
 impl Format {
@@ -72,6 +73,7 @@ impl Format {
         Self::NodeTest,
         Self::Unittest,
         Self::CargoTree,
+        Self::NpmLs,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -101,6 +103,7 @@ impl Format {
             Self::NodeTest => "node-test",
             Self::Unittest => "unittest",
             Self::CargoTree => "cargo-tree",
+            Self::NpmLs => "npm-ls",
         }
     }
 

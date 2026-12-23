@@ -1,0 +1,13 @@
+demo-app@1.0.0 /tmp/demo-app
+├─┬ alpha@1.0.0
+│ ├─┬ beta@1.0.0
+│ │ ├── gamma@1.0.0
+│ │ └── UNMET DEPENDENCY missing-deep@^3.0.0
+│ └─┬ delta@1.0.0
+│   └── epsilon@1.0.0
+└── UNMET DEPENDENCY missing-top@^2.0.0
+
+npm error code ELSPROBLEMS
+npm error missing: missing-top@^2.0.0, required by demo-app@1.0.0
+npm error missing: missing-deep@^3.0.0, required by beta@1.0.0
+npm error Log files were not written due to the config logs-max=0
