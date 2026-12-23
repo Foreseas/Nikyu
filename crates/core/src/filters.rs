@@ -900,6 +900,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::PnpmLs => return Some(pnpm_ls_view(input, policy)),
         Format::PipList => return Some(pip_list_view(input, policy)),
         Format::PipFreeze => return Some(pip_freeze_view(input, policy)),
+        Format::GoList => return Some(go_list_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -3069,6 +3070,83 @@ fn pip_freeze_view(input: &str, policy: &Policy) -> (String, usize) {
 
     for buffered in tail.drain(..) {
         out.push_str(buffered);
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn is_clean_go_list_module(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let Some((module_path, version)) = trimmed.split_once(' ') else {
+        return false;
+    };
+    if module_path.is_empty()
+        || version.is_empty()
+        || version.contains(' ')
+        || version.contains('\t')
+        || module_path.contains('\t')
+        || module_path.starts_with('-')
+        || module_path.ends_with(':')
+    {
+        return false;
+    }
+    if !module_path
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'_' | b'~'))
+    {
+        return false;
+    }
+    let vbytes = version.as_bytes();
+    vbytes.len() >= 2
+        && vbytes[0] == b'v'
+        && vbytes[1].is_ascii_digit()
+        && vbytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+}
+
+fn go_list_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_clean = 0usize;
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_clean_go_list_module(line) && !policy.protects(idx + 1, line) {
+            total_clean += 1;
+        }
+    }
+
+    if total_clean <= HEAD_ROWS + TAIL_ROWS {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut seen_clean = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_clean_go_list_module(line) && !policy.protects(idx + 1, line) {
+            seen_clean += 1;
+            if seen_clean <= HEAD_ROWS || seen_clean > total_clean - TAIL_ROWS {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
     }
 
     if omitted == 0 {

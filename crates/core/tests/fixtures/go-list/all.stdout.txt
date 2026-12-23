@@ -1,0 +1,47 @@
+example.com/service/api
+example.com/acme/cache v1.4.2
+example.com/acme/cli v0.9.1
+example.com/acme/config v1.2.0
+example.com/acme/crypto/v2 v2.1.3
+example.com/acme/db v1.8.0
+example.com/acme/encoding v1.0.4
+example.com/acme/errors v0.5.2
+example.com/acme/events v1.3.1
+example.com/acme/flags v1.1.0
+example.com/acme/grpc v1.6.2
+example.com/acme/http/v2 v2.0.1
+example.com/acme/idgen v0.4.0
+example.com/acme/json v1.7.3
+example.com/acme/jwt v1.2.5
+example.com/acme/limiter v0.8.1
+example.com/acme/log v1.5.0
+example.com/acme/metrics v1.9.2
+example.com/acme/migrate v0.6.3
+example.com/acme/netutil v1.0.8
+example.com/acme/otel v1.11.0
+example.com/acme/pool v0.7.4
+example.com/acme/proto v1.14.1
+example.com/acme/queue v1.2.9
+example.com/acme/retry v0.3.6
+example.com/acme/router v1.8.4
+example.com/acme/scheduler v0.9.0
+example.com/acme/schema v1.3.0
+example.com/acme/search v1.1.7
+example.com/acme/secrets v0.4.5
+example.com/acme/semver v1.0.2
+example.com/acme/signals v0.2.1
+example.com/acme/sqlx v1.6.0
+example.com/acme/storage v1.4.8
+example.com/acme/stream v0.8.3
+example.com/acme/syncutil v1.1.2
+example.com/acme/telemetry v1.5.6
+example.com/acme/template v0.7.0
+example.com/acme/testing v1.2.1
+example.com/acme/timeutil v0.6.1
+example.com/acme/tls v1.3.4
+example.com/acme/trace v1.10.2
+example.com/acme/validate v1.0.9
+example.com/acme/worker v0.9.4
+example.com/acme/yaml v1.2.3
+example.com/local/auth v0.0.0 => ./local/auth
+example.com/local/core v0.0.0 => ./local/core

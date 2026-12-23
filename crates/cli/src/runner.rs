@@ -695,7 +695,12 @@ fn detect_command(args: &[OsString]) -> Format {
         "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
             Format::Ruff
         }
-        "go" if go_test_args(&rest).is_some_and(go_test_prints_text) => Format::GoTest,
+        "go" if go_subcommand_args(&rest, "test").is_some_and(go_test_prints_text) => {
+            Format::GoTest
+        }
+        "go" if go_subcommand_args(&rest, "list").is_some_and(go_list_is_plain_modules_all) => {
+            Format::GoList
+        }
         "node" | "nodejs"
             if rest.iter().any(|s| s.as_ref() == "--test") && node_test_prints_spec(&rest) =>
         {
@@ -915,20 +920,100 @@ fn mypy_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--output", |format| format == "default")
 }
 
-/// The arguments after `test` when `rest` is `go test` or `go -C dir test`
-/// (`-C` must be the first flag before the subcommand).
-fn go_test_args<'a>(
+/// The arguments after `subcommand` when `rest` is `go <subcommand>` or
+/// `go -C dir <subcommand>` (`-C` must be the first flag before the subcommand).
+fn go_subcommand_args<'a>(
     rest: &'a [std::borrow::Cow<'a, str>],
+    subcommand: &str,
 ) -> Option<&'a [std::borrow::Cow<'a, str>]> {
-    let is_test = |i: usize| rest.get(i).is_some_and(|s| s == "test");
+    let is_sub = |i: usize| rest.get(i).is_some_and(|s| s == subcommand);
     match rest.first().map(|s| s.as_ref()) {
-        Some("test") => Some(&rest[1..]),
-        Some("-C") if rest.get(1).is_some_and(|d| !d.is_empty()) && is_test(2) => Some(&rest[3..]),
-        Some(first) if first.strip_prefix("-C=").is_some_and(|d| !d.is_empty()) && is_test(1) => {
+        Some(first) if first == subcommand => Some(&rest[1..]),
+        Some("-C") if rest.get(1).is_some_and(|d| !d.is_empty()) && is_sub(2) => Some(&rest[3..]),
+        Some(first) if first.strip_prefix("-C=").is_some_and(|d| !d.is_empty()) && is_sub(1) => {
             Some(&rest[2..])
         }
         _ => None,
     }
+}
+
+/// Whether `go list` is a plain `go list -m all` invocation without structured-output
+/// or extra-metadata flags (`-json`, `-f`/`--format`, `-e`, `-versions`, `-u`, help).
+fn go_list_is_plain_modules_all(rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    let mut has_m = false;
+    let mut positionals: Vec<&str> = Vec::new();
+    let mut after_double_dash = false;
+    let mut i = 0;
+
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if after_double_dash {
+            positionals.push(a);
+            i += 1;
+            continue;
+        }
+        if a == "--" {
+            after_double_dash = true;
+            i += 1;
+            continue;
+        }
+        if matches!(a, "-h" | "-help" | "--help") {
+            return false;
+        }
+        if matches!(a, "-m" | "--m") {
+            has_m = true;
+            i += 1;
+            continue;
+        }
+        if let Some(v) = a.strip_prefix("-m=").or_else(|| a.strip_prefix("--m=")) {
+            has_m = !matches!(v, "false" | "0");
+            i += 1;
+            continue;
+        }
+        // Structured-output and extra-metadata guards.
+        if matches!(a, "-f" | "--f" | "-format" | "--format")
+            || a.starts_with("-f=")
+            || a.starts_with("--f=")
+            || a.starts_with("-format=")
+            || a.starts_with("--format=")
+        {
+            return false;
+        }
+        if matches!(
+            a,
+            "-json" | "--json" | "-e" | "--e" | "-versions" | "--versions" | "-u" | "--u"
+        ) {
+            return false;
+        }
+        if let Some(v) = a
+            .strip_prefix("-json=")
+            .or_else(|| a.strip_prefix("--json="))
+            .or_else(|| a.strip_prefix("-e="))
+            .or_else(|| a.strip_prefix("--e="))
+            .or_else(|| a.strip_prefix("-versions="))
+            .or_else(|| a.strip_prefix("--versions="))
+            .or_else(|| a.strip_prefix("-u="))
+            .or_else(|| a.strip_prefix("--u="))
+        {
+            if !matches!(v, "false" | "0") {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(a, "-mod" | "-modfile" | "-overlay" | "-tags" | "-buildvcs") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        positionals.push(a);
+        i += 1;
+    }
+
+    has_m && positionals.as_slice() == ["all"]
 }
 
 /// Whether `go test` prints human text rather than JSON events (`-json`).
@@ -3272,6 +3357,51 @@ mod tests {
             (&["pip", "freeze", "--help"], Format::Raw),
             (&["uv", "pip", "freeze", "-h"], Format::Raw),
             (&["python3", "-m", "pip", "freeze", "-V"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_go_list_and_guards_structured_output_and_extra_flags() {
+        for (command, expected) in [
+            (&["go", "list", "-m", "all"][..], Format::GoList),
+            (&["go", "list", "-m=true", "all"], Format::GoList),
+            (
+                &["go", "list", "-m", "-mod=readonly", "all"],
+                Format::GoList,
+            ),
+            (
+                &["go", "list", "-m", "-mod", "readonly", "all"],
+                Format::GoList,
+            ),
+            (&["go", "-C", "sub", "list", "-m", "all"], Format::GoList),
+            (&["go", "-C=sub", "list", "-m", "all"], Format::GoList),
+            (&["go", "list", "-m", "-json=false", "all"], Format::GoList),
+            // Structured-output, extra-metadata, missing-all, and help guards stay raw
+            (&["go", "list", "-m"], Format::Raw),
+            (&["go", "list", "all"], Format::Raw),
+            (&["go", "list", "-m", "example.com/app"], Format::Raw),
+            (&["go", "list", "-m", "all", "example.com/app"], Format::Raw),
+            (&["go", "list", "-m", "-json", "all"], Format::Raw),
+            (&["go", "list", "-m", "--json", "all"], Format::Raw),
+            (&["go", "list", "-m", "-json=true", "all"], Format::Raw),
+            (&["go", "list", "-m", "-f", "{{.Path}}", "all"], Format::Raw),
+            (&["go", "list", "-m", "-f={{.Path}}", "all"], Format::Raw),
+            (
+                &["go", "list", "-m", "--format", "{{.Path}}", "all"],
+                Format::Raw,
+            ),
+            (
+                &["go", "list", "-m", "--format={{.Path}}", "all"],
+                Format::Raw,
+            ),
+            (&["go", "list", "-m", "-e", "all"], Format::Raw),
+            (&["go", "list", "-m", "-versions", "all"], Format::Raw),
+            (&["go", "list", "-m", "-u", "all"], Format::Raw),
+            (&["go", "list", "-m", "-h"], Format::Raw),
+            (&["go", "list", "--help"], Format::Raw),
+            (&["go", "-C", "", "list", "-m", "all"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
