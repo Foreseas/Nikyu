@@ -1175,7 +1175,13 @@ fn renamed_fixture(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     // never names a file that still has an open write handle.
     let partial = root.join(format!(".{name}.partial"));
     std::fs::copy(fixture(), &partial).unwrap();
-    std::fs::File::open(&partial).unwrap().sync_all().unwrap();
+    // Flushing needs write access on Windows; a read-only handle is denied.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&partial)
+        .unwrap()
+        .sync_all()
+        .unwrap();
     std::fs::rename(&partial, &path).unwrap();
     path
 }
