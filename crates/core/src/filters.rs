@@ -44,7 +44,11 @@ fn parse_pytest_rerun(line: &str) -> Option<&str> {
     }
     let rest = strip_optional_pct_suffix(line);
     let id = rest.strip_suffix(" RERUN")?;
-    if id.len() >= 4 && id[1..id.len() - 1].contains("::") {
+    if id.len() >= 4
+        && id.as_bytes()[1..id.len() - 1]
+            .windows(2)
+            .any(|w| w == b"::")
+    {
         Some(id)
     } else {
         None
