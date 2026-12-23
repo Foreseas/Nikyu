@@ -2373,3 +2373,59 @@ fn read_grep_supports_before_and_after_context_flags() {
         "36-WARN before_err\n37:ERROR boom\n38-INFO after_1\n39-INFO after_2\n"
     );
 }
+
+#[test]
+fn read_lines_streams_with_max_bytes_truncation_and_grep() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::new();
+    for i in 1..=60 {
+        if i == 30 {
+            input.push_str("ERROR needle-thirty\n");
+        } else {
+            input.push_str("2026-01-01T00:00:00Z INFO heartbeat steady\n");
+        }
+    }
+    let compact = nikyu(root.path())
+        .args(["compact", "--format", "logs"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    compact
+        .stdin
+        .as_ref()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    let compact_out = compact.wait_with_output().unwrap();
+    assert!(compact_out.status.success());
+    let handle = handles(&String::from_utf8(compact_out.stdout).unwrap())
+        .pop()
+        .unwrap();
+
+    // Streaming truncation when --lines exceeds --max-bytes.
+    let trunc = nikyu(root.path())
+        .args(["read", &handle, "--lines", "1:60", "--max-bytes", "80"])
+        .output()
+        .unwrap();
+    assert!(trunc.status.success());
+    assert!(trunc.stdout.len() <= 80);
+    assert!(
+        String::from_utf8_lossy(&trunc.stderr)
+            .contains("--lines 1:60 output truncated to 80 bytes"),
+        "stderr: {}",
+        String::from_utf8_lossy(&trunc.stderr)
+    );
+
+    // Streaming --lines combined with --grep preserves 1-based line numbers.
+    let grepped = nikyu(root.path())
+        .args(["read", &handle, "--lines", "28:32", "--grep", "needle"])
+        .output()
+        .unwrap();
+    assert!(grepped.status.success());
+    assert_eq!(
+        String::from_utf8(grepped.stdout).unwrap(),
+        "30:ERROR needle-thirty\n"
+    );
+}

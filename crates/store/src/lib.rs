@@ -836,6 +836,32 @@ impl Store {
         Ok(slice)
     }
 
+    /// Stream one-based inclusive lines `start..=end` of an archived original
+    /// without loading the whole file into memory, while still verifying the
+    /// full-file SHA-256 digest and size bound.
+    pub fn read_range(
+        &self,
+        id: &str,
+        start: usize,
+        end: usize,
+        max_bytes: usize,
+    ) -> Result<RangeSlice> {
+        ensure!(
+            start > 0 && end >= start,
+            "line range must be START:END, one-based and inclusive"
+        );
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let (record, file) = self.open_source_locked(id)?;
+        let mut hashing = HashingReader::new(file, MAX_SOURCE_BYTES);
+        let slice = {
+            let mut reader = BufReader::new(&mut hashing);
+            range_reader(&mut reader, start, end, max_bytes)?
+        };
+        hashing.verify(&record.sha256)?;
+        Ok(slice)
+    }
+
     /// Stream an archived original line by line through [`nikyu_core::grep_reader`]
     /// without loading the whole file into memory, while still verifying the full-file
     /// SHA-256 digest and size bound.
@@ -1490,6 +1516,142 @@ pub fn tail_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlic
     tail_reader(text.as_bytes(), count, max_bytes)
 }
 
+/// Bounded slice of one-based inclusive lines produced by [`range_reader`],
+/// [`range_lines`], or [`Store::read_range`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RangeSlice {
+    /// Selected UTF-8 text preserving exact original line endings.
+    pub text: String,
+    /// One-based line number of the first line in `text`.
+    pub start_line: usize,
+    /// One-based line number of the last line reached in `text` (when not
+    /// truncated and `end_line < requested_end`, this equals the source's total
+    /// line count).
+    pub end_line: usize,
+    /// True when the slice was capped by `max_bytes`.
+    pub truncated: bool,
+}
+
+/// Stream one-based inclusive lines `start..=end` from `reader`, preserving
+/// exact bytes/newlines and bounding buffered output to `max_bytes` on a valid
+/// UTF-8 boundary.
+///
+/// Matches [`lines`] on invalid ranges (`start == 0` or `start > end`), empty
+/// inputs, `start > total_lines`, and `end == usize::MAX`.
+pub fn range_reader<R: BufRead>(
+    mut reader: R,
+    start: usize,
+    end: usize,
+    max_bytes: usize,
+) -> Result<RangeSlice> {
+    ensure!(
+        start > 0 && end >= start,
+        "line range must be START:END, one-based and inclusive"
+    );
+    let mut out = Vec::new();
+    let mut line_no = 1usize;
+    let mut total_lines = 0usize;
+    let mut last_included = 0usize;
+    let mut saw_byte_in_line = false;
+    let mut truncated = false;
+    let mut done = false;
+
+    loop {
+        let buf = reader.fill_buf()?;
+        if buf.is_empty() {
+            if saw_byte_in_line {
+                total_lines = line_no;
+                if line_no >= start && line_no <= end {
+                    last_included = line_no;
+                }
+            }
+            break;
+        }
+        let mut consumed = 0usize;
+        while consumed < buf.len() {
+            let rem = &buf[consumed..];
+            let (seg_len, ends_nl) = match rem.iter().position(|&b| b == b'\n') {
+                Some(i) => (i + 1, true),
+                None => (rem.len(), false),
+            };
+            let seg = &rem[..seg_len];
+            saw_byte_in_line = true;
+            if line_no < start {
+                consumed += seg_len;
+                if ends_nl {
+                    total_lines = line_no;
+                    line_no += 1;
+                    saw_byte_in_line = false;
+                }
+            } else if line_no <= end {
+                last_included = line_no;
+                if max_bytes == 0 {
+                    truncated = true;
+                    consumed += seg_len;
+                    break;
+                }
+                let space = max_bytes - out.len();
+                if seg.len() <= space {
+                    out.extend_from_slice(seg);
+                    consumed += seg_len;
+                    if ends_nl {
+                        total_lines = line_no;
+                        saw_byte_in_line = false;
+                        if line_no == end {
+                            done = true;
+                            break;
+                        }
+                        line_no += 1;
+                    }
+                } else {
+                    out.extend_from_slice(&seg[..space]);
+                    consumed += space;
+                    truncated = true;
+                    break;
+                }
+            } else {
+                done = true;
+                break;
+            }
+        }
+        reader.consume(consumed);
+        if truncated || done {
+            break;
+        }
+    }
+
+    if last_included == 0 {
+        bail!("start line exceeds source length ({total_lines})");
+    }
+
+    let text = match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(err) => {
+            let utf8_err = err.utf8_error();
+            if truncated && utf8_err.error_len().is_none() {
+                let valid = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
+                bytes.truncate(valid);
+                String::from_utf8(bytes).context("original is not UTF-8")?
+            } else {
+                return Err(err).context("original is not UTF-8");
+            }
+        }
+    };
+
+    Ok(RangeSlice {
+        text,
+        start_line: start,
+        end_line: last_included,
+        truncated,
+    })
+}
+
+/// Select one-based inclusive lines `start..=end` of `text`, bounded to `max_bytes`.
+pub fn range_lines(text: &str, start: usize, end: usize, max_bytes: usize) -> Result<RangeSlice> {
+    range_reader(text.as_bytes(), start, end, max_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1969,6 +2131,115 @@ mod tests {
         assert!(
             err.to_string().contains("SHA-256"),
             "expected SHA-256 failure, got: {err}"
+        );
+    }
+
+    #[test]
+    fn range_reader_matches_lines_across_edge_cases() {
+        let samples = [
+            "",
+            "single",
+            "single\n",
+            "a\nb\nc",
+            "a\nb\nc\n",
+            "a\r\nb\r\nc\r\n",
+            "\n\n",
+            "α\nβ\nγ\n",
+        ];
+        let ranges = [
+            (0, 1),
+            (3, 2),
+            (1, 1),
+            (1, 2),
+            (2, 2),
+            (2, 3),
+            (2, 99),
+            (1, usize::MAX),
+            (2, usize::MAX),
+            (4, 5),
+        ];
+        for sample in samples {
+            for (start, end) in ranges {
+                let expected = lines(sample, start, end);
+                let actual_full = range_lines(sample, start, end, usize::MAX);
+                let tiny = BufReader::with_capacity(3, sample.as_bytes());
+                let actual_tiny = range_reader(tiny, start, end, usize::MAX);
+                match expected {
+                    Ok(exp_text) => {
+                        let full = actual_full.unwrap_or_else(|e| {
+                            panic!("full failed for {sample:?} {start}:{end}: {e}")
+                        });
+                        let chunked = actual_tiny.unwrap_or_else(|e| {
+                            panic!("tiny failed for {sample:?} {start}:{end}: {e}")
+                        });
+                        assert_eq!(full.text, exp_text, "{sample:?} {start}:{end}");
+                        assert_eq!(full.start_line, start);
+                        assert!(!full.truncated);
+                        assert_eq!(full, chunked);
+                        let total = sample.split_inclusive('\n').count();
+                        assert_eq!(full.end_line, end.min(total));
+                    }
+                    Err(exp_err) => {
+                        let full_err = actual_full.unwrap_err().to_string();
+                        let tiny_err = actual_tiny.unwrap_err().to_string();
+                        assert_eq!(full_err, exp_err.to_string(), "{sample:?} {start}:{end}");
+                        assert_eq!(tiny_err, exp_err.to_string(), "{sample:?} {start}:{end}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn range_reader_truncates_on_utf8_boundary_and_handles_zero_max_bytes() {
+        let text = "line1\n€€€\nline3\n";
+        let slice = range_lines(text, 2, 3, 4).unwrap();
+        assert_eq!(slice.text, "€");
+        assert_eq!(slice.start_line, 2);
+        assert_eq!(slice.end_line, 2);
+        assert!(slice.truncated);
+
+        let zero = range_lines(text, 2, 3, 0).unwrap();
+        assert_eq!(zero.text, "");
+        assert_eq!(zero.start_line, 2);
+        assert!(zero.truncated);
+        assert!(range_lines(text, 9, 10, 0).is_err());
+    }
+
+    #[test]
+    fn store_read_range_verifies_full_file_sha256_even_when_stopping_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "range-sha").unwrap();
+        let mut original = String::from("line-001\nline-002\nline-003\nline-004\n");
+        for _ in 5..=200 {
+            original.push_str("INFO heartbeat steady\n");
+        }
+        let h = handle();
+        let compacted = nikyu_core::compact(
+            &original,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h, &original, &compacted).unwrap();
+
+        let slice = store.read_range(&h, 2, 4, 1024).unwrap();
+        assert_eq!(slice.text, "line-002\nline-003\nline-004\n");
+        assert_eq!(slice.start_line, 2);
+        assert_eq!(slice.end_line, 4);
+        assert!(!slice.truncated);
+
+        let blob_path = store.dir.join(format!("{h}.txt"));
+        let mut bytes = fs::read(&blob_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] = b'X';
+        fs::write(&blob_path, &bytes).unwrap();
+
+        let err = store.read_range(&h, 2, 4, 1024).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "expected SHA-256 error, got: {err}"
         );
     }
 }

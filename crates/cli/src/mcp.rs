@@ -225,9 +225,13 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                     (slice.text, slice.start_line)
                 }
                 LineSelection::Range(start, end) => {
-                    let full = String::from_utf8(read_bounded(File::open(&path)?, MAX_INPUT)?)
-                        .context("file must be UTF-8")?;
-                    (nikyu_store::lines(&full, start, end)?, start)
+                    let slice = nikyu_store::range_reader(
+                        BufReader::new(File::open(&path)?),
+                        start,
+                        end,
+                        MAX_RESULT,
+                    )?;
+                    (slice.text, slice.start_line)
                 }
                 LineSelection::All => {
                     let full = String::from_utf8(read_bounded(File::open(&path)?, MAX_INPUT)?)
@@ -346,11 +350,11 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                     (slice.text, slice.start_line)
                 }
                 LineSelection::Range(start, end) => {
-                    let full = ctx
+                    let slice = ctx
                         .open_store()?
-                        .read(&args.handle)
+                        .read_range(&args.handle, start, end, MAX_RESULT)
                         .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                    (nikyu_store::lines(&full, start, end)?, start)
+                    (slice.text, slice.start_line)
                 }
                 LineSelection::All => {
                     let full = ctx
@@ -1576,5 +1580,75 @@ line7
         )
         .unwrap();
         assert_eq!(bad["result"]["isError"], Value::Bool(true));
+    }
+
+    #[test]
+    fn mcp_read_and_file_stream_line_ranges_with_grep_and_truncation() {
+        let root = tempfile::tempdir().unwrap();
+        let store = tempfile::tempdir().unwrap();
+        let ctx = Context {
+            store: store.path().to_path_buf(),
+            session: "mcp-range".to_owned(),
+            tokenizer: nikyu_core::Tokenizer::Estimate,
+            ttl: 86400,
+            quota: 4 * 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+        let mut text = String::new();
+        for i in 1..=200 {
+            if i == 50 {
+                text.push_str("NEEDLE fifty\n");
+            } else {
+                text.push_str(&format!(
+                    "2026-01-01T00:00:00Z INFO heartbeat {}\n",
+                    "x".repeat(1000)
+                ));
+            }
+        }
+        fs::write(root.path().join("big.log"), &text).unwrap();
+        let compacted = ctx
+            .compact(&text, Format::Logs, &Policy::default())
+            .unwrap();
+        let handle = compacted.source.unwrap();
+        let root_path = fs::canonicalize(root.path()).unwrap();
+        let mut init = true;
+
+        // Range + grep preserves 1-based line numbers on both nikyu_read and nikyu_file.
+        let r1 = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":handle,"start_line":48,"end_line":52,"grep":"NEEDLE"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r1["result"]["isError"], false);
+        assert_eq!(
+            r1["result"]["content"][0]["text"].as_str().unwrap(),
+            "50:NEEDLE fifty\n"
+        );
+
+        let r2 = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"big.log","start_line":48,"end_line":52,"grep":"NEEDLE"}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r2["result"]["isError"], false);
+        assert_eq!(
+            r2["result"]["content"][0]["text"].as_str().unwrap(),
+            "50:NEEDLE fifty\n"
+        );
+
+        // Large range (> 128 KiB) is bounded cleanly to MAX_RESULT without failing.
+        let r3 = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_read","arguments":{"handle":handle,"start_line":1,"end_line":200}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(r3["result"]["isError"], false);
+        assert!(r3["result"]["content"][0]["text"].as_str().unwrap().len() <= MAX_RESULT);
     }
 }

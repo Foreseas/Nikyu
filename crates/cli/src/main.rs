@@ -467,27 +467,37 @@ fn execute(cli: Cli) -> Result<i32> {
                         );
                     }
                     (slice.text, slice.start_line)
+                } else if let Some((start, end)) = range {
+                    let slice = ctx
+                        .open_store()?
+                        .read_range(&handle, start, end, max_bytes)
+                        .map_err(|e| {
+                            let e = explain_busy(e, "original not read; retry");
+                            if e.to_string()
+                                .starts_with("start line exceeds source length")
+                            {
+                                e.context(format!("--lines {start}:{end} is out of range"))
+                            } else {
+                                e
+                            }
+                        })?;
+                    if slice.truncated {
+                        nikyu_store::warn!(
+                            "--lines {start}:{end} output truncated to {max_bytes} bytes; increase --max-bytes for more"
+                        );
+                    } else if end > slice.end_line {
+                        nikyu_store::warn!(
+                            "--lines {start}:{end} ends after the last line; returned lines {start}:{}",
+                            slice.end_line
+                        );
+                    }
+                    (slice.text, slice.start_line)
                 } else {
                     let original = ctx
                         .open_store()?
                         .read(&handle)
                         .map_err(|e| explain_busy(e, "original not read; retry"))?;
-                    match range {
-                        Some((start, end)) => {
-                            let content =
-                                nikyu_store::lines(&original, start, end).with_context(|| {
-                                    format!("--lines {start}:{end} is out of range")
-                                })?;
-                            let last = original.split_inclusive('\n').count();
-                            if end > last {
-                                nikyu_store::warn!(
-                                    "--lines {start}:{end} ends after the last line; returned lines {start}:{last}"
-                                );
-                            }
-                            (content, start)
-                        }
-                        None => (original, 1),
-                    }
+                    (original, 1)
                 };
                 if let Some(pattern) = grep.as_deref() {
                     let res = nikyu_core::grep(
