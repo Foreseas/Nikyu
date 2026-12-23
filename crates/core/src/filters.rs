@@ -999,8 +999,14 @@ fn next_line(rest: &str) -> &str {
     rest.find('\n').map_or(rest, |end| &rest[..=end])
 }
 
+#[inline]
 fn strip(raw: &str) -> &str {
-    raw.trim_end_matches(['\r', '\n'])
+    let bytes = raw.as_bytes();
+    let mut end = bytes.len();
+    while end > 0 && matches!(bytes[end - 1], b'\n' | b'\r') {
+        end -= 1;
+    }
+    &raw[..end]
 }
 
 /// Lines and bytes of the run of unprotected lines from byte `pos` (one-based line
@@ -1793,7 +1799,8 @@ impl ContextRun {
             out.push_str(&input[run.start..run.first_end]);
         }
         if middle {
-            out.push_str(&format!("[nikyu: {omitted} unchanged lines]\n"));
+            use std::fmt::Write as _;
+            let _ = writeln!(out, "[nikyu: {omitted} unchanged lines]");
         }
         if before_change {
             out.push_str(&input[run.last_start..run.end]);
@@ -1828,22 +1835,56 @@ enum GitState {
 /// `Merge:`, `Author:`, `Date:` and the empty line) becomes one line with the
 /// first 12 digits of the hash, the refs, the merge parents, author and date, and
 /// the message loses its four-space indentation. Other layouts stay unchanged.
+#[inline]
+fn flush_copy(out: &mut String, input: &str, copy_start: &mut Option<usize>, copy_end: usize) {
+    if let Some(s) = copy_start.take() {
+        out.push_str(&input[s..copy_end]);
+    }
+}
+
+#[inline]
+fn emit_verbatim(
+    out: &mut String,
+    input: &str,
+    copy_start: &mut Option<usize>,
+    copy_end: &mut usize,
+    start: usize,
+    end: usize,
+) {
+    if let Some(s) = *copy_start {
+        if *copy_end == start {
+            *copy_end = end;
+        } else {
+            out.push_str(&input[s..*copy_end]);
+            *copy_start = Some(start);
+            *copy_end = end;
+        }
+    } else {
+        *copy_start = Some(start);
+        *copy_end = end;
+    }
+}
+
 fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
     let mut out = String::with_capacity(input.len());
     let mut removed = 0;
     let mut state = GitState::Outside;
     let mut diff_line = "";
-    // A `---` line held back until the next line shows whether it repeats the paths.
-    let mut minus: Option<&str> = None;
+    // A `---` line held back as (start, end) byte offsets until the next line
+    // shows whether it repeats the paths.
+    let mut minus: Option<(usize, usize)> = None;
     let mut context = ContextRun::default();
     let mut after_change = false;
     let mut message = false;
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
         let start = pos;
         let raw = next_line(&input[pos..]);
         let line = strip(raw);
-        let protected = policy.protects(i + 1, raw);
+        let protected = has_policy && policy.protects(i + 1, raw);
         pos += raw.len();
         i += 1;
         if let GitState::Hunk { old, new } = &mut state {
@@ -1863,42 +1904,58 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
                         return (input.to_owned(), 0);
                     }
                     *left -= 1;
-                    removed += context.flush(&mut out, input, after_change, true);
+                    if context.lines > 0 {
+                        flush_copy(&mut out, input, &mut copy_start, copy_end);
+                        removed += context.flush(&mut out, input, after_change, true);
+                    }
                     after_change = true;
-                    out.push_str(raw);
+                    emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
                 }
                 // "\ No newline at end of file" belongs to the line before it.
                 Some(b'\\') => {
-                    removed += context.flush(&mut out, input, after_change, true);
-                    out.push_str(raw);
+                    if context.lines > 0 {
+                        flush_copy(&mut out, input, &mut copy_start, copy_end);
+                        removed += context.flush(&mut out, input, after_change, true);
+                    }
+                    emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
                 }
                 _ => return (input.to_owned(), 0),
             }
             if state == (GitState::Hunk { old: 0, new: 0 }) {
-                removed += context.flush(&mut out, input, after_change, false);
+                if context.lines > 0 {
+                    flush_copy(&mut out, input, &mut copy_start, copy_end);
+                    removed += context.flush(&mut out, input, after_change, false);
+                }
                 state = GitState::Body;
             }
             continue;
         }
         let held = minus.take();
         if line.starts_with("diff --git ") {
-            out.push_str(held.unwrap_or(""));
+            if let Some((hs, he)) = held {
+                emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, hs, he);
+            }
             state = GitState::Header;
             diff_line = line;
             message = false;
-            out.push_str(raw);
+            emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
             continue;
         }
         if line.starts_with("diff --cc ") || line.starts_with("diff --combined ") {
-            out.push_str(held.unwrap_or(""));
+            if let Some((hs, he)) = held {
+                emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, hs, he);
+            }
             state = GitState::Outside;
-            out.push_str(raw);
+            emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
             continue;
         }
         if state != GitState::Outside
+            && line.starts_with("@@ -")
             && let Some((old, new)) = parse_git_hunk(line)
         {
-            out.push_str(held.unwrap_or(""));
+            if let Some((hs, he)) = held {
+                emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, hs, he);
+            }
             let (Some(old), Some(new)) = (old, new) else {
                 return (input.to_owned(), 0);
             };
@@ -1908,7 +1965,7 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
                 GitState::Hunk { old, new }
             };
             after_change = false;
-            out.push_str(raw);
+            emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
             continue;
         }
         if state == GitState::Header && !protected {
@@ -1917,23 +1974,37 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
                 continue;
             }
             if held.is_none() && line.starts_with("--- ") {
-                minus = Some(raw);
+                minus = Some((start, pos));
                 continue;
             }
-            if let (Some(old), Some(new)) = (held, line.strip_prefix("+++ ")) {
-                let old = &strip(old)[4..];
-                if diff_line.strip_prefix("diff --git ") == Some(format!("{old} {new}").as_str()) {
+            if let (Some((hs, he)), Some(new)) = (held, line.strip_prefix("+++ ")) {
+                let old = &strip(&input[hs..he])[4..];
+                if let Some(paths) = diff_line.strip_prefix("diff --git ")
+                    && let Some(after_old) = paths.strip_prefix(old)
+                    && after_old.strip_prefix(' ') == Some(new)
+                {
                     removed += 2;
                     continue;
                 }
             }
         }
-        out.push_str(held.unwrap_or(""));
+        if let Some((hs, he)) = held {
+            emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, hs, he);
+        }
         if log
             && !protected
-            && let Some((header, lines, bytes)) = commit_header(input, start, i, policy)
+            && line.starts_with("commit ")
+            && let Some((lines, bytes)) = parse_and_write_commit_header(
+                &mut out,
+                input,
+                start,
+                i,
+                policy,
+                has_policy,
+                &mut copy_start,
+                copy_end,
+            )
         {
-            out.push_str(&header);
             removed += lines - 1;
             pos = start + bytes;
             i += lines - 1;
@@ -1942,52 +2013,85 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
             continue;
         }
         if message && !protected && (line.is_empty() || line.starts_with("    ")) {
-            out.push_str(raw.strip_prefix("    ").unwrap_or(raw));
+            let emit_start = if raw.starts_with("    ") {
+                start + 4
+            } else {
+                start
+            };
+            emit_verbatim(
+                &mut out,
+                input,
+                &mut copy_start,
+                &mut copy_end,
+                emit_start,
+                pos,
+            );
             continue;
         }
         message = false;
-        out.push_str(raw);
+        emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, start, pos);
     }
     // A hunk still waiting for lines was cut off, so its counts do not fit either.
     if let GitState::Hunk { .. } = state {
         return (input.to_owned(), 0);
     }
-    out.push_str(minus.unwrap_or(""));
+    if let Some((hs, he)) = minus {
+        emit_verbatim(&mut out, input, &mut copy_start, &mut copy_end, hs, he);
+    }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
     (out, removed)
 }
 
-/// A standard `git log` commit header at byte `start` (one-based line `line`) as
-/// one line, with its line count and byte length; `None` for any other layout.
-fn commit_header(
+/// Parse a standard `git log` commit header at byte `start` (one-based line `line`)
+/// and write it directly into `out` with zero intermediate allocations. Returns
+/// `Some((line_count, byte_len))` on match, or `None` for any other layout.
+#[allow(clippy::too_many_arguments)]
+fn parse_and_write_commit_header(
+    out: &mut String,
     input: &str,
     start: usize,
     line: usize,
     policy: &Policy,
-) -> Option<(String, usize, usize)> {
-    let mut lines = input[start..].split_inclusive('\n');
-    let first = lines.next()?;
+    has_policy: bool,
+    copy_start: &mut Option<usize>,
+    copy_end: usize,
+) -> Option<(usize, usize)> {
+    let first = next_line(&input[start..]);
     let (hash, refs) = parse_git_commit(strip(first))?;
-    let mut parts = vec![format!("commit {}{refs}", &hash[..12])];
-    let mut count = 1;
-    let mut bytes = first.len();
-    let mut next = |prefix: &str| {
-        let raw = lines.clone().next()?;
-        let text = strip(raw).strip_prefix(prefix)?;
-        if policy.protects(line + count, raw) {
+    let mut c = start + first.len();
+    let mut count = 1usize;
+    let mut next_prefixed = |prefix: &str| -> Option<&str> {
+        if c >= input.len() {
             return None;
         }
-        lines.next();
+        let raw = next_line(&input[c..]);
+        let text = strip(raw).strip_prefix(prefix)?;
+        if has_policy && policy.protects(line + count, raw) {
+            return None;
+        }
+        c += raw.len();
         count += 1;
-        bytes += raw.len();
         Some(text)
     };
-    if let Some(parents) = next("Merge: ") {
-        parts.push(format!("Merge: {parents}"));
+    let parents = next_prefixed("Merge: ");
+    let author = next_prefixed("Author: ")?;
+    let date = next_prefixed("Date:   ")?;
+    next_prefixed("")?.is_empty().then_some(())?;
+
+    flush_copy(out, input, copy_start, copy_end);
+    out.push_str("commit ");
+    out.push_str(&hash[..12]);
+    out.push_str(refs);
+    if let Some(parents) = parents {
+        out.push_str(" | Merge: ");
+        out.push_str(parents);
     }
-    parts.push(next("Author: ")?.to_owned());
-    parts.push(next("Date:   ")?.to_owned());
-    next("")?.is_empty().then_some(())?;
-    Some((parts.join(" | ") + "\n", count, bytes))
+    out.push_str(" | ");
+    out.push_str(author);
+    out.push_str(" | ");
+    out.push_str(date);
+    out.push('\n');
+    Some((count, c - start))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
