@@ -965,24 +965,52 @@ fn marked_len(view: &(String, usize)) -> usize {
     view.0.len() + marker
 }
 
+#[inline]
+fn strip_fast(raw: &str, has_cr: bool) -> &str {
+    if !has_cr {
+        raw.strip_suffix('\n').unwrap_or(raw)
+    } else {
+        strip(raw)
+    }
+}
+
+#[inline]
+fn is_non_blank_line(raw: &str) -> bool {
+    for &b in raw.as_bytes() {
+        if !b.is_ascii_whitespace() {
+            return b < 0x80 || !strip(raw).trim().is_empty();
+        }
+    }
+    false
+}
+
 /// libtest's line of a passing test. A line that is an ignored test whose reason
 /// happens to end in `... ok` is not one.
 ///
 /// Equivalent to `CARGO_TEST_OK.is_match(line) && !CARGO_TEST_IGNORED.is_match(line)`
 /// without invoking the regex engine on every passing test line.
 #[inline]
-fn is_test_ok(line: &str) -> bool {
+fn is_test_ok_fast(line: &str, has_cr: bool, has_ignored: bool) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.len() < 13 || bytes[0] != b't' || bytes[bytes.len() - 1] != b'k' {
+        return false;
+    }
     let Some(mid) = line
         .strip_prefix("test ")
         .and_then(|s| s.strip_suffix(" ... ok"))
     else {
         return false;
     };
-    if mid.is_empty() || mid.contains('\r') {
+    if mid.is_empty() || (has_cr && mid.contains('\r')) {
         return false;
     }
-    // Only check the ignored regex if the line even contains " ... ignored".
-    !mid.contains(" ... ignored") || !is_cargo_test_ignored(line)
+    // Only check the ignored regex if the input and line even contain " ... ignored".
+    !has_ignored || mid.len() < 12 || !mid.contains(" ... ignored") || !is_cargo_test_ignored(line)
+}
+
+#[cfg(test)]
+fn is_test_ok(line: &str) -> bool {
+    is_test_ok_fast(line, true, true)
 }
 
 #[inline]
@@ -993,11 +1021,13 @@ fn looks_like_cargo_progress(line: &str) -> bool {
 
 /// Pure-slice equivalent of `PYTEST_PASS` (`^([^\r\n]+::[^\r\n]+) PASSED(?: +\[ *\d+%\])?$`).
 #[inline]
-fn parse_pytest_pass(line: &str) -> Option<&str> {
-    if !matches!(line.as_bytes().last(), Some(b'D' | b']')) || line.contains('\r') {
+fn parse_pytest_pass_fast(line: &str, has_cr: bool) -> Option<&str> {
+    let last = *line.as_bytes().last()?;
+    if !matches!(last, b'D' | b']') {
         return None;
     }
-    let before_pct = if let Some(without_close) = line.strip_suffix(']') {
+    let before_pct = if last == b']' {
+        let without_close = &line[..line.len() - 1];
         if let Some(open) = without_close.rfind('[') {
             let inside = &without_close[open + 1..];
             let digits = inside.strip_suffix('%')?.trim_start_matches(' ');
@@ -1019,8 +1049,16 @@ fn parse_pytest_pass(line: &str) -> Option<&str> {
         line
     };
     let node_id = before_pct.strip_suffix(" PASSED")?;
+    if has_cr && line.contains('\r') {
+        return None;
+    }
     let (left, right) = node_id.split_once("::")?;
     (!left.is_empty() && !right.is_empty()).then_some(node_id)
+}
+
+#[cfg(test)]
+fn parse_pytest_pass(line: &str) -> Option<&str> {
+    parse_pytest_pass_fast(line, true)
 }
 
 /// The line at the start of `rest`, including its line break.
@@ -1090,20 +1128,24 @@ impl ReportTail {
 #[inline]
 fn enters_test_protected_section(line: &str) -> bool {
     let bytes = line.as_bytes();
-    if bytes.contains(&b'F')
+    if bytes.len() < 5 {
+        return false;
+    }
+    if line.contains('F')
         && (line.contains("FAILURES")
             || line.contains("Failed Tests")
             || line.trim_start().starts_with("FAIL "))
     {
         return true;
     }
-    if line.contains("ERRORS") {
+    if line.contains('R') && line.contains("ERRORS") {
         return true;
     }
-    if bytes.contains(&b'U') && line.contains("Unhandled Errors") {
+    if line.contains('U') && line.contains("Unhandled Errors") {
         return true;
     }
-    if line.contains("summary")
+    if line.contains('u')
+        && line.contains("summary")
         && (line.contains("warnings summary") || line.contains("short test summary"))
     {
         return true;
@@ -1114,10 +1156,12 @@ fn enters_test_protected_section(line: &str) -> bool {
 fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     use std::fmt::Write as _;
     let lines = || input.split_inclusive('\n');
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(65536));
     let mut removed = 0;
     let mut protected_section = false;
     let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
+    let has_cr = input.contains('\r');
+    let has_cargo_ignored = format == Format::Cargo && input.contains(" ... ignored");
     let (has_xdist, rerun, mut xdist_passed): (bool, HashSet<&str>, HashMap<&str, usize>) =
         if format == Format::Pytest {
             let has_rerun = input.contains(" RERUN");
@@ -1159,11 +1203,13 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
         let raw = next_line(&input[pos..]);
-        let line = strip(raw);
+        let line = strip_fast(raw, has_cr);
         let protected = has_policy && policy.protects(i + 1, raw);
         let before = if format == Format::Cargo {
             let b = tail;
-            tail = tail.next(line);
+            if tail != ReportTail::Other || line.as_bytes().first() == Some(&b'f') {
+                tail = tail.next(line);
+            }
             b
         } else {
             ReportTail::Other
@@ -1199,7 +1245,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         let drop_line = eligible
             && match format {
                 Format::Pytest => {
-                    if let Some(id) = parse_pytest_pass(line) {
+                    if let Some(id) = parse_pytest_pass_fast(line, has_cr) {
                         rerun.is_empty() || !rerun.contains(id)
                     } else if has_xdist && line.starts_with("[gw") && line.contains("] PASSED ") {
                         parse_xdist_status(line, "PASSED")
@@ -1224,13 +1270,13 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                             && is_pytest_dots(line)
                     }
                 }
-                Format::Vitest => is_vitest_pass(line),
+                Format::Vitest => is_vitest_pass_fast(line, has_cr),
                 Format::Dotnet => {
                     is_dotnet_passed(line)
                         || is_dotnet_restore(line)
                         || (dotnet_summary && !dotnet_seen.is_empty() && dotnet_seen.contains(line))
                 }
-                Format::Cargo => is_test_ok(line),
+                Format::Cargo => is_test_ok_fast(line, has_cr, has_cargo_ignored),
                 Format::Bun => is_bun_pass(line),
                 Format::Pip => {
                     is_pip_progress(line)
@@ -1959,6 +2005,11 @@ struct TestBlock {
 /// failure, a warning, captured output, a truncated run or a protected line.
 /// Returns the view and the number of omitted lines.
 fn cargo_test_success(input: &str, policy: &Policy) -> Option<((String, usize), bool)> {
+    if !input.contains("test result: ok.") {
+        return None;
+    }
+    let has_cr = input.contains('\r');
+    let has_ignored = input.contains(" ... ignored");
     let mut kept = String::new();
     let mut kept_lines = 0;
     let mut block: Option<TestBlock> = None;
@@ -1976,12 +2027,12 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<((String, usize), 
         if has_policy && policy.protects(i + 1, raw) {
             return None;
         }
-        let line = strip(raw);
-        if line.is_empty() || line.trim().is_empty() {
+        let line = strip_fast(raw, has_cr);
+        if line.is_empty() || !is_non_blank_line(line) {
             extra_dropped_bytes += raw.len();
             continue;
         }
-        if is_test_ok(line) {
+        if is_test_ok_fast(line, has_cr, has_ignored) {
             block.as_mut()?.passed += 1;
         } else if looks_like_cargo_progress(line) && parse_cargo_progress(line).is_some() {
             continue;
@@ -4221,17 +4272,28 @@ fn parse_eslint_problem(line: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Zero-regex slice check for passing Vitest file summary lines.
-fn is_vitest_pass(line: &str) -> bool {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+#[inline]
+fn is_vitest_pass_fast(line: &str, has_cr: bool) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.last() != Some(&b's') {
         return false;
     }
-    let s = line.trim_start();
+    let mut start = 0usize;
+    while start < bytes.len() && bytes[start].is_ascii_whitespace() {
+        start += 1;
+    }
+    let s = if start < bytes.len() && bytes[start] >= 0x80 && bytes[start] != 0xE2 {
+        line.trim_start()
+    } else {
+        &line[start..]
+    };
     let Some(rest) = s.strip_prefix("✓ ").or_else(|| s.strip_prefix("✔ ")) else {
         return false;
     };
-    let Some(before_s) = rest.strip_suffix('s') else {
+    if has_cr && line.contains('\r') {
         return false;
-    };
+    }
+    let before_s = &rest[..rest.len() - 1];
     let before_unit = before_s.strip_suffix('m').unwrap_or(before_s);
     let b = before_unit.as_bytes();
     let mut i = b.len();
@@ -4273,6 +4335,11 @@ fn is_vitest_pass(line: &str) -> bool {
     before_tests[..j]
         .strip_suffix(" (")
         .is_some_and(|name| !name.is_empty())
+}
+
+#[cfg(test)]
+fn is_vitest_pass(line: &str) -> bool {
+    !line.contains('\n') && is_vitest_pass_fast(line, true)
 }
 
 /// Zero-regex slice parser for two-way unified diff hunk headers.
