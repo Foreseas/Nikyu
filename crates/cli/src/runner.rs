@@ -1425,16 +1425,99 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
     if subcommand == Some("show") && args.any(|arg| !arg.starts_with('-') && arg.contains(':')) {
         return Format::Raw;
     }
-    if subcommand == Some("ls-files") && has_git_ls_files_raw_flag(args) {
-        return Format::Raw;
-    }
     match subcommand {
         Some("status") => Format::GitStatus,
         Some("diff") => Format::GitDiff,
         Some("log" | "show") => Format::GitLog,
-        Some("ls-files") => Format::GitLsFiles,
+        Some("ls-files") if !has_git_ls_files_raw_flag(&mut args) => Format::GitLsFiles,
+        Some("branch") if !has_git_branch_raw_flag(&mut args) => Format::GitBranch,
         _ => Format::Raw,
     }
+}
+
+fn has_git_branch_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut args = args.peekable();
+    let mut list_mode = false;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return !list_mode && args.peek().is_some();
+        }
+        if matches!(
+            arg,
+            "-v" | "-vv"
+                | "--verbose"
+                | "--format"
+                | "--show-current"
+                | "--column"
+                | "-h"
+                | "--help"
+                | "-d"
+                | "-D"
+                | "--delete"
+                | "-m"
+                | "-M"
+                | "--move"
+                | "-c"
+                | "-C"
+                | "--copy"
+                | "--edit-description"
+                | "-u"
+                | "--set-upstream-to"
+                | "--unset-upstream"
+                | "-f"
+                | "--force"
+                | "--create-reflog"
+                | "-t"
+                | "--track"
+                | "--no-track"
+        ) || arg.starts_with("--format=")
+            || arg.starts_with("--column=")
+            || arg.starts_with("--set-upstream-to=")
+            || arg.starts_with("--track=")
+        {
+            return true;
+        }
+        if arg == "--list" {
+            list_mode = true;
+            continue;
+        }
+        if matches!(
+            arg,
+            "--sort"
+                | "--points-at"
+                | "--contains"
+                | "--no-contains"
+                | "--merged"
+                | "--no-merged"
+                | "--color"
+                | "--abbrev"
+        ) {
+            if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                args.next();
+            }
+            continue;
+        }
+        if let Some(short) = arg.strip_prefix('-') {
+            if !short.starts_with('-') {
+                if short.bytes().any(|b| {
+                    matches!(
+                        b,
+                        b'v' | b'h' | b'd' | b'D' | b'm' | b'M' | b'c' | b'C' | b'u' | b'f' | b't'
+                    )
+                }) {
+                    return true;
+                }
+                if short.bytes().any(|b| b == b'l') {
+                    list_mode = true;
+                }
+            }
+            continue;
+        }
+        if !list_mode {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_git_ls_files_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3585,6 +3668,72 @@ mod tests {
             &["git", "ls-files", "-sz"],
             &["git", "ls-files", "-cs"],
             &["git", "ls-files", "--help"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_branch_detection_and_mutation_or_verbose_guards() {
+        for command in [
+            &["git", "branch"][..],
+            &["git", "branch", "-a"],
+            &["git", "branch", "--all"],
+            &["git", "branch", "-r"],
+            &["git", "branch", "--remotes"],
+            &["git", "branch", "-a", "--sort=-committerdate"],
+            &["git", "branch", "--merged", "main"],
+            &["git", "branch", "-l", "feature/*"],
+            &["git", "branch", "--list", "--", "feature/*"],
+            &["git", "branch", "-al", "fix/*"],
+            &["git", "-C", "repo", "--no-pager", "branch", "-a"],
+            &[
+                "git",
+                "--git-dir",
+                ".git",
+                "--work-tree",
+                ".",
+                "branch",
+                "-r",
+            ],
+            &["env", "LC_ALL=C", "git", "branch", "-a"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::GitBranch, "{command:?}");
+        }
+        for command in [
+            &["git", "branch", "-v"][..],
+            &["git", "branch", "-vv"],
+            &["git", "branch", "-av"],
+            &["git", "branch", "--verbose"],
+            &["git", "branch", "--format", "%(refname:short)"],
+            &["git", "branch", "--format=%(refname:short)"],
+            &["git", "branch", "--show-current"],
+            &["git", "branch", "--column"],
+            &["git", "branch", "--column=dense"],
+            &["git", "branch", "-h"],
+            &["git", "branch", "--help"],
+            &["git", "branch", "new-feature"],
+            &["git", "branch", "--", "new-feature"],
+            &["git", "branch", "-d", "old"],
+            &["git", "branch", "-D", "old"],
+            &["git", "branch", "--delete", "old"],
+            &["git", "branch", "-ad", "old"],
+            &["git", "branch", "-m", "old", "new"],
+            &["git", "branch", "-M", "old", "new"],
+            &["git", "branch", "--move", "old", "new"],
+            &["git", "branch", "-c", "old", "copy"],
+            &["git", "branch", "-C", "old", "copy"],
+            &["git", "branch", "--copy", "old", "copy"],
+            &["git", "branch", "--edit-description"],
+            &["git", "branch", "-u", "origin/main"],
+            &["git", "branch", "--set-upstream-to=origin/main"],
+            &["git", "branch", "--unset-upstream"],
+            &["git", "branch", "-f", "main", "HEAD"],
+            &["git", "branch", "--force", "main", "HEAD"],
+            &["git", "branch", "--create-reflog", "new-feature"],
+            &["git", "branch", "-t", "origin/dev"],
+            &["git", "branch", "--track", "origin/dev"],
+            &["git", "branch", "--no-track", "origin/dev"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
         }

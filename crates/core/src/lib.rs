@@ -50,6 +50,7 @@ pub enum Format {
     GoList,
     UvTree,
     GitLsFiles,
+    GitBranch,
 }
 
 impl Format {
@@ -86,6 +87,7 @@ impl Format {
         Self::GoList,
         Self::UvTree,
         Self::GitLsFiles,
+        Self::GitBranch,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -122,6 +124,7 @@ impl Format {
             Self::GoList => "go-list",
             Self::UvTree => "uv-tree",
             Self::GitLsFiles => "git-ls-files",
+            Self::GitBranch => "git-branch",
         }
     }
 

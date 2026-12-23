@@ -904,6 +904,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GoList => return Some(go_list_view(input, policy)),
         Format::UvTree => return Some(uv_tree_view(input, policy)),
         Format::GitLsFiles => return Some(git_ls_files_view(input, policy)),
+        Format::GitBranch => return Some(git_branch_view(input, policy)),
         _ => {}
     }
     if format == Format::Cargo
@@ -3786,6 +3787,133 @@ fn git_ls_files_view(input: &str, policy: &Policy) -> (String, usize) {
         if is_clean_git_ls_files_path(line) && !policy.protects(idx + 1, line) {
             seen_clean += 1;
             if seen_clean <= HEAD_ROWS || seen_clean > total_clean - TAIL_ROWS {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitBranchLine {
+    Empty,
+    Diagnostic,
+    KeptBranch,
+    OmittableBranch,
+    Invalid,
+}
+
+fn is_standard_git_branch(name: &str) -> bool {
+    matches!(
+        name,
+        "main"
+            | "master"
+            | "dev"
+            | "develop"
+            | "remotes/origin/main"
+            | "remotes/origin/master"
+            | "remotes/origin/dev"
+            | "remotes/origin/develop"
+            | "origin/main"
+            | "origin/master"
+            | "origin/dev"
+            | "origin/develop"
+    ) || name.starts_with("remotes/origin/HEAD -> ")
+        || name.starts_with("origin/HEAD -> ")
+}
+
+fn classify_git_branch_line(line: &str) -> GitBranchLine {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
+        return GitBranchLine::Invalid;
+    }
+    if body.is_empty() {
+        return GitBranchLine::Empty;
+    }
+    if is_git_ls_files_diagnostic(body) {
+        return GitBranchLine::Diagnostic;
+    }
+    if (body.starts_with("* ") || body.starts_with("+ ")) && body.len() > 2 {
+        return GitBranchLine::KeptBranch;
+    }
+    if let Some(rest) = body.strip_prefix("  ") {
+        if rest.is_empty()
+            || rest.bytes().next().is_some_and(|b| b.is_ascii_whitespace())
+            || rest.bytes().last().is_some_and(|b| b.is_ascii_whitespace())
+        {
+            return GitBranchLine::Invalid;
+        }
+        let valid_plain = if let Some((lhs, rhs)) = rest.split_once(" -> ") {
+            !lhs.is_empty()
+                && !rhs.is_empty()
+                && !lhs.bytes().any(|b| b.is_ascii_whitespace())
+                && !rhs.bytes().any(|b| b.is_ascii_whitespace())
+        } else {
+            !rest.bytes().any(|b| b.is_ascii_whitespace())
+        };
+        if !valid_plain {
+            return GitBranchLine::Invalid;
+        }
+        if is_standard_git_branch(rest) {
+            return GitBranchLine::KeptBranch;
+        }
+        return GitBranchLine::OmittableBranch;
+    }
+    GitBranchLine::Invalid
+}
+
+fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_branches = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_branch_line(line) {
+            GitBranchLine::Invalid => return (input.to_owned(), 0),
+            GitBranchLine::Empty | GitBranchLine::Diagnostic => {}
+            GitBranchLine::KeptBranch => {
+                total_branches += 1;
+            }
+            GitBranchLine::OmittableBranch => {
+                total_branches += 1;
+                if !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_branches == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if classify_git_branch_line(line) == GitBranchLine::OmittableBranch
+            && !policy.protects(idx + 1, line)
+        {
+            seen_omittable += 1;
+            if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
                 out.push_str(line);
             } else {
                 omitted += 1;

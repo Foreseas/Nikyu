@@ -1,0 +1,6 @@
+  chore/ci
+  dev
+  feature/login
+  fix/timeout
+* main
+  release/v1.0
