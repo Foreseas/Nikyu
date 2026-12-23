@@ -1,0 +1,7 @@
+ddbd5136e77c998aa86c4ada220e508ac60004ed	HEAD
+ddbd5136e77c998aa86c4ada220e508ac60004ed	refs/heads/dev
+ddbd5136e77c998aa86c4ada220e508ac60004ed	refs/heads/feature/login
+ddbd5136e77c998aa86c4ada220e508ac60004ed	refs/heads/main
+ddbd5136e77c998aa86c4ada220e508ac60004ed	refs/tags/v0.1.0
+ab82403be3a7ae19b72d39fba8efe4ca92ea7fd8	refs/tags/v1.0.0
+ddbd5136e77c998aa86c4ada220e508ac60004ed	refs/tags/v1.0.0^{}

@@ -60,6 +60,7 @@ pub enum Format {
     GitShortlog,
     GitLsTree,
     GitShowRef,
+    GitLsRemote,
 }
 
 impl Format {
@@ -106,6 +107,7 @@ impl Format {
         Self::GitShortlog,
         Self::GitLsTree,
         Self::GitShowRef,
+        Self::GitLsRemote,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -152,6 +154,7 @@ impl Format {
             Self::GitShortlog => "git-shortlog",
             Self::GitLsTree => "git-ls-tree",
             Self::GitShowRef => "git-show-ref",
+            Self::GitLsRemote => "git-ls-remote",
         }
     }
 

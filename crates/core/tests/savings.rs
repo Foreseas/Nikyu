@@ -22,7 +22,7 @@ fn view(input: &str, format: Format) -> Compacted {
 }
 
 /// (fixture, format, least percentage of tokens that must be saved; 0 = output unchanged)
-const FIXTURES: [(&str, Format, usize); 85] = [
+const FIXTURES: [(&str, Format, usize); 88] = [
     ("pnpm/install-small.stdout.txt", Format::Pnpm, 40),
     ("pnpm/install-legacy-v12.stdout.txt", Format::Pnpm, 75),
     ("pnpm/install-legacy-v9.stdout.txt", Format::Pnpm, 60),
@@ -132,6 +132,9 @@ const FIXTURES: [(&str, Format, usize); 85] = [
     ("git/show-ref-large.stdout.txt", Format::GitShowRef, 80),
     ("git/show-ref-small.stdout.txt", Format::GitShowRef, 0),
     ("git/show-ref-error.stderr.txt", Format::GitShowRef, 0),
+    ("git/ls-remote-large.stdout.txt", Format::GitLsRemote, 80),
+    ("git/ls-remote-small.stdout.txt", Format::GitLsRemote, 0),
+    ("git/ls-remote-error.stderr.txt", Format::GitLsRemote, 0),
 ];
 
 #[test]

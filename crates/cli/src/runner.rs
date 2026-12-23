@@ -1442,8 +1442,30 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("shortlog") if is_git_shortlog_summary_compactable(&mut args) => Format::GitShortlog,
         Some("ls-tree") if !has_git_ls_tree_raw_flag(&mut args) => Format::GitLsTree,
         Some("show-ref") if !has_git_show_ref_raw_flag(&mut args) => Format::GitShowRef,
+        Some("ls-remote") if !has_git_ls_remote_raw_flag(&mut args) => Format::GitLsRemote,
         _ => Format::Raw,
     }
+}
+
+fn has_git_ls_remote_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(
+            arg,
+            "--exit-code" | "-q" | "--quiet" | "--symref" | "--get-url" | "-h" | "--help"
+        ) {
+            return true;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| matches!(b, b'q' | b'h'))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_git_show_ref_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -4002,6 +4024,56 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_ls_remote_detection_and_option_guards() {
+        for command in [
+            &["git", "ls-remote"][..],
+            &["git", "ls-remote", "origin"][..],
+            &["git", "ls-remote", "--heads", "origin"][..],
+            &["git", "ls-remote", "--tags", "origin"][..],
+            &["git", "ls-remote", "-t", "origin"][..],
+            &["git", "ls-remote", "--refs", "origin", "refs/heads/*"][..],
+            &["git", "ls-remote", "--", "--exit-code"][..],
+            &["git", "ls-remote", "--", "-q"][..],
+            &["git", "ls-remote", "--", "-h"][..],
+            &["git", "-C", "repo", "ls-remote", "origin"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "ls-remote",
+                "--tags",
+                "origin",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitLsRemote,
+                "expected GitLsRemote for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "ls-remote", "--exit-code", "origin"][..],
+            &["git", "ls-remote", "-q", "origin"][..],
+            &["git", "ls-remote", "--quiet", "origin"][..],
+            &["git", "ls-remote", "--symref", "origin"][..],
+            &["git", "ls-remote", "--get-url", "origin"][..],
+            &["git", "ls-remote", "-h"][..],
+            &["git", "ls-remote", "--help"][..],
+            &["git", "ls-remote", "-qh", "origin"][..],
+            &["git", "ls-remote", "-tq", "origin"][..],
+            &["git", "ls-remote", "-th", "origin"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 
