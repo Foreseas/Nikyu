@@ -620,6 +620,9 @@ fn detect_command(args: &[OsString]) -> Format {
     if is_pip_install(&name, &rest) {
         return Format::Pip;
     }
+    if is_pip_list(&name, &rest) {
+        return Format::PipList;
+    }
     if runs_python_module(&name, &rest, "mypy") {
         return if mypy_prints_text(&rest) {
             Format::Mypy
@@ -1066,6 +1069,98 @@ fn is_pip_install(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
     runs_python_module(name, rest, "pip") && installs(rest)
 }
 
+/// Whether `pip list` / `uv pip list` arguments keep the default human-readable
+/// columns table (structured `--format json`/`freeze`, `-o`/`--outdated`, and
+/// `-v`/`--verbose` stay raw).
+fn pip_list_is_columns_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
+    let mut iter = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = iter.next() {
+        if arg == "--format" {
+            let Some(val) = iter.next() else {
+                return false;
+            };
+            if val != "columns" {
+                return false;
+            }
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--format=") {
+            if val != "columns" {
+                return false;
+            }
+            continue;
+        }
+        if matches!(
+            arg,
+            "-o" | "--outdated" | "-v" | "--verbose" | "-h" | "--help" | "-V" | "--version"
+        ) {
+            return false;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..]
+                .bytes()
+                .any(|b| matches!(b, b'o' | b'v' | b'h' | b'V'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `pip list`, `pip3 list`, `python -m pip list`, or `uv pip list` in columns mode.
+fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    if versioned(name, "pip") {
+        if let Some(pos) = rest.iter().position(|s| !s.starts_with('-'))
+            && rest[pos].as_ref() == "list"
+        {
+            return pip_list_is_columns_view(&rest[pos + 1..]);
+        }
+        return false;
+    }
+    if runs_python_module(name, rest, "pip") {
+        if let Some(pip_pos) = rest
+            .iter()
+            .position(|s| s.as_ref() == "pip" || s.as_ref() == "-mpip")
+        {
+            let after_pip = &rest[pip_pos + 1..];
+            if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
+                && after_pip[pos].as_ref() == "list"
+            {
+                return pip_list_is_columns_view(&after_pip[pos + 1..]);
+            }
+        }
+        return false;
+    }
+    if name == "uv" {
+        let mut i = 0;
+        while i < rest.len() {
+            let arg = rest[i].as_ref();
+            if matches!(
+                arg,
+                "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
+            ) {
+                i += 2;
+                continue;
+            }
+            if arg.starts_with('-') {
+                i += 1;
+                continue;
+            }
+            if arg == "pip" {
+                let after_pip = &rest[i + 1..];
+                if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
+                    && after_pip[pos].as_ref() == "list"
+                {
+                    return pip_list_is_columns_view(&after_pip[pos + 1..]);
+                }
+            }
+            break;
+        }
+    }
+    false
+}
 /// The Git format for a Git command: `status`, `diff`, and `log` or `show`
 /// after global options such as `-C path` or `--no-pager`. Word diffs have no
 /// line markers and keep raw passthrough.
@@ -2077,9 +2172,9 @@ mod tests {
                 &["py", "-3.12", "-m", "pip", "download", "rich"],
                 Format::Pip,
             ),
-            (&["pip", "list"], Format::Raw),
+            (&["pip", "list"], Format::PipList),
             (&["pipx", "install", "ruff"], Format::Raw),
-            (&["python", "-m", "pip", "list"], Format::Raw),
+            (&["python", "-m", "pip", "list"], Format::PipList),
             (&["uv", "pip", "install", "rich"], Format::Raw),
             (&["dotnet", "build"], Format::Dotnet),
             (&["dotnet.exe", "test", "--no-build"], Format::Dotnet),
@@ -3031,6 +3126,40 @@ mod tests {
             (&["pnpm", "ls", "--depth", "1"], Format::Raw),
             (&["pnpm", "ls", "--depth=Infinity"], Format::Raw),
             (&["pnpm", "ls", "--only-projects"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_pip_list_and_guards_structured_or_actionable_flags() {
+        for (command, expected) in [
+            (&["pip", "list"][..], Format::PipList),
+            (&["pip3", "list"], Format::PipList),
+            (&["pip", "list", "--format", "columns"], Format::PipList),
+            (&["pip", "list", "--format=columns"], Format::PipList),
+            (&["python", "-m", "pip", "list"], Format::PipList),
+            (&["python3", "-m", "pip", "list"], Format::PipList),
+            (&["py", "-m", "pip", "list"], Format::PipList),
+            (&["uv", "pip", "list"], Format::PipList),
+            (&["uv", "pip", "list", "--system"], Format::PipList),
+            (
+                &["uv", "--directory", "/app", "pip", "list"],
+                Format::PipList,
+            ),
+            // Structured or actionable flags stay raw
+            (&["pip", "list", "--format", "json"], Format::Raw),
+            (&["pip", "list", "--format=freeze"], Format::Raw),
+            (&["pip", "list", "--outdated"], Format::Raw),
+            (&["pip", "list", "-o"], Format::Raw),
+            (&["pip", "list", "-v"], Format::Raw),
+            (
+                &["python3", "-m", "pip", "list", "--format=json"],
+                Format::Raw,
+            ),
+            (&["uv", "pip", "list", "--format", "json"], Format::Raw),
+            (&["uv", "pip", "list", "--outdated"], Format::Raw),
+            (&["uv", "pip", "list", "-v"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }

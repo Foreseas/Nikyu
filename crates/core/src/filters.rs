@@ -378,6 +378,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::CargoTree => return Some(cargo_tree_view(input, policy)),
         Format::NpmLs => return Some(npm_ls_view(input, policy)),
         Format::PnpmLs => return Some(pnpm_ls_view(input, policy)),
+        Format::PipList => return Some(pip_list_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -2332,6 +2333,147 @@ fn npm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+/// True when `line` is a `pip list` / `uv pip list` columns header (`Package  Version ...`)
+/// that is safe to compact (excludes `--outdated` tables with a `Latest` column).
+fn is_pip_list_header(line: &str) -> bool {
+    let mut words = line.split_ascii_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let Some(second) = words.next() else {
+        return false;
+    };
+    if first != "Package" || second != "Version" {
+        return false;
+    }
+    // Keep `pip list --outdated` tables intact: every outdated row is actionable.
+    !words.any(|w| w == "Latest")
+}
+
+/// True when `line` is the dashed column underline (`------ -------`) below a `pip list` header.
+fn is_pip_list_separator(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut dash_groups = 0usize;
+    let mut in_dashes = false;
+    for b in trimmed.bytes() {
+        if b == b'-' {
+            if !in_dashes {
+                dash_groups += 1;
+                in_dashes = true;
+            }
+        } else if b == b' ' || b == b'\t' {
+            in_dashes = false;
+        } else {
+            return false;
+        }
+    }
+    dash_groups >= 2
+}
+
+/// Classify a `pip list` / `uv pip list` table row.
+/// Returns `Some(true)` for an editable/local-path row (3+ columns), `Some(false)` for a
+/// plain `<package> <version>` row, and `None` if the line is not a table row.
+fn classify_pip_list_row(line: &str) -> Option<bool> {
+    // Table rows never start with whitespace.
+    if line.as_bytes().first().is_none_or(u8::is_ascii_whitespace) {
+        return None;
+    }
+    let mut words = line.split_ascii_whitespace();
+    let pkg = words.next()?;
+    let ver = words.next()?;
+    if !pkg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    if !ver.bytes().any(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let has_extra_col = words.next().is_some();
+    Some(has_extra_col)
+}
+
+/// `pip list` / `python -m pip list` / `uv pip list` (columns format):
+/// preserves environment headers, table header/separator, the first 8 and last 4
+/// normal package rows, any editable/local-path rows (3+ columns), protected `--keep`
+/// lines, and any warnings/notices/errors; omits clean middle package rows in O(1)
+/// extra memory. Small tables (<= 12 packages), `--outdated` tables, and non-table
+/// output pass through unchanged.
+fn pip_list_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut saw_header = false;
+    let mut in_table = false;
+    let mut head_kept = 0usize;
+    let mut tail: std::collections::VecDeque<&str> =
+        std::collections::VecDeque::with_capacity(TAIL_ROWS);
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if saw_header {
+            saw_header = false;
+            if is_pip_list_separator(line) {
+                in_table = true;
+                head_kept = 0;
+                tail.clear();
+                out.push_str(line);
+                continue;
+            }
+        }
+
+        if in_table {
+            if let Some(is_editable) = classify_pip_list_row(line) {
+                if is_editable || policy.protects(idx + 1, line) {
+                    if omitted == 0 {
+                        for buffered in tail.drain(..) {
+                            out.push_str(buffered);
+                        }
+                    } else {
+                        omitted += tail.len();
+                        tail.clear();
+                    }
+                    out.push_str(line);
+                } else if head_kept < HEAD_ROWS {
+                    head_kept += 1;
+                    out.push_str(line);
+                } else {
+                    if tail.len() == TAIL_ROWS {
+                        tail.pop_front();
+                        omitted += 1;
+                    }
+                    tail.push_back(line);
+                }
+                continue;
+            }
+            // Leaving table (blank line, warning, notice, etc.): flush tail in order.
+            for buffered in tail.drain(..) {
+                out.push_str(buffered);
+            }
+            in_table = false;
+        }
+
+        if is_pip_list_header(line) {
+            saw_header = true;
+        }
+        out.push_str(line);
+    }
+
+    for buffered in tail.drain(..) {
+        out.push_str(buffered);
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
 /// Zero-regex slice parser for single-line tsc diagnostics.
 fn parse_tsc_diagnostic(line: &str) -> Option<(&str, &str)> {
     if line.bytes().any(|b| b == b'\r' || b == b'\n')

@@ -45,6 +45,7 @@ pub enum Format {
     CargoTree,
     NpmLs,
     PnpmLs,
+    PipList,
 }
 
 impl Format {
@@ -76,6 +77,7 @@ impl Format {
         Self::CargoTree,
         Self::NpmLs,
         Self::PnpmLs,
+        Self::PipList,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -107,6 +109,7 @@ impl Format {
             Self::CargoTree => "cargo-tree",
             Self::NpmLs => "npm-ls",
             Self::PnpmLs => "pnpm-ls",
+            Self::PipList => "pip-list",
         }
     }
 
