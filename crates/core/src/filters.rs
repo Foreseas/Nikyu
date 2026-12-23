@@ -326,10 +326,10 @@ fn is_cargo_finished(line: &str) -> bool {
 
 /// Zero-regex parser for `^npm warn deprecated (\S+@\S*): (\S[^\r\n]*)$`.
 fn parse_npm_deprecated(line: &str) -> Option<(&str, &str)> {
-    if !no_crlf(line) {
+    let rest = line.strip_prefix("npm warn deprecated ")?;
+    if !no_crlf(rest) {
         return None;
     }
-    let rest = line.strip_prefix("npm warn deprecated ")?;
     let ws = rest.find(char::is_whitespace)?;
     if ws == 0 || rest.as_bytes()[ws] != b' ' || rest.as_bytes()[ws - 1] != b':' {
         return None;
@@ -459,16 +459,16 @@ fn strip_leading_ws(line: &str) -> Option<&str> {
 /// Zero-regex parser for `dotnet` restore chatter:
 /// `^\s+(?:Determining projects to restore\.\.\.|All projects are up-to-date for restore\.|Restored [^\r\n]+ \(in [^)\r\n]+\)\.)$`.
 fn is_dotnet_restore(line: &str) -> bool {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
-        return false;
-    }
     let Some(rest) = strip_leading_ws(line) else {
         return false;
     };
+    if !matches!(rest.as_bytes().first(), Some(b'D' | b'A' | b'R')) {
+        return false;
+    }
     if rest == "Determining projects to restore..."
         || rest == "All projects are up-to-date for restore."
     {
-        return true;
+        return no_crlf(line);
     }
     let Some(body) = rest
         .strip_prefix("Restored ")
@@ -479,13 +479,13 @@ fn is_dotnet_restore(line: &str) -> bool {
     let Some((project, duration)) = body.rsplit_once(" (in ") else {
         return false;
     };
-    !project.is_empty() && !duration.is_empty() && !duration.contains(')')
+    !project.is_empty() && !duration.is_empty() && !duration.contains(')') && no_crlf(line)
 }
 
 /// Zero-regex parser for VSTest passing test line:
 /// `^\s+Passed \S[^\r\n]* \[[<\d][^\]\r\n]*\]$`.
 fn is_dotnet_passed(line: &str) -> bool {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+    if line.as_bytes().last() != Some(&b']') {
         return false;
     }
     let Some(rest) = strip_leading_ws(line).and_then(|s| s.strip_prefix("Passed ")) else {
@@ -509,6 +509,7 @@ fn is_dotnet_passed(line: &str) -> bool {
             .first()
             .is_some_and(|&b| b == b'<' || b.is_ascii_digit())
         && !dur.contains(']')
+        && no_crlf(line)
 }
 
 /// Zero-regex parser for MSBuild diagnostic marker:
@@ -1223,9 +1224,9 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 }
                 Format::Vitest => is_vitest_pass(line),
                 Format::Dotnet => {
-                    is_dotnet_restore(line)
-                        || is_dotnet_passed(line)
-                        || dotnet_summary && dotnet_seen.contains(line)
+                    is_dotnet_passed(line)
+                        || is_dotnet_restore(line)
+                        || (dotnet_summary && !dotnet_seen.is_empty() && dotnet_seen.contains(line))
                 }
                 Format::Cargo => is_test_ok(line),
                 Format::Pnpm => {
@@ -1288,9 +1289,23 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             }
         }
         if eligible && format == Format::Npm && is_npm_http_ok(line) {
-            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
-                is_npm_http_ok(strip(next))
-            });
+            let (run, bytes) = if !has_policy {
+                let mut run = 1usize;
+                let mut end = pos + raw.len();
+                while end < input.len() {
+                    let next = next_line(&input[end..]);
+                    if !is_npm_http_ok(strip(next)) {
+                        break;
+                    }
+                    run += 1;
+                    end += next.len();
+                }
+                (run, end - pos)
+            } else {
+                run_at(input, pos, i + 1, policy, |next| {
+                    is_npm_http_ok(strip(next))
+                })
+            };
             if run >= 3 {
                 flush_copy(&mut out, input, &mut copy_start, copy_end);
                 let _ = writeln!(
@@ -1339,7 +1354,14 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             i += 1;
             continue;
         }
-        if eligible && format == Format::Npm && NPM_AUDIT_ADVICE.contains(&line) {
+        if eligible
+            && format == Format::Npm
+            && matches!(
+                line.as_bytes().first(),
+                Some(b'T' | b' ' | b'S' | b'a' | b'R')
+            )
+            && NPM_AUDIT_ADVICE.contains(&line)
+        {
             let (_, bytes) = run_at(input, pos, i + 1, policy, |next| {
                 let next = strip(next);
                 next.is_empty() || NPM_AUDIT_ADVICE.contains(&next)
@@ -2167,16 +2189,22 @@ enum Family {
 /// `rest` starts at the frame line; a Rust frame is also recognized by the
 /// `at` line after it (the toolchain's sources or a registry crate).
 fn library_frame(rest: &str) -> Option<Family> {
-    let mut lines = rest.split_inclusive('\n').map(strip);
-    let line = lines.next()?;
+    if rest.is_empty() {
+        return None;
+    }
+    let raw = next_line(rest);
+    let line = strip(raw);
     if let Some(path) = parse_py_frame(line) {
         return is_py_library(path).then_some(Family::Python);
     }
     if let Some(symbol) = parse_rust_frame(line) {
-        let runtime = RUST_LIBRARY.iter().any(|prefix| symbol.starts_with(prefix))
-            || lines
-                .next()
-                .is_some_and(|at| is_rust_at(at) && is_rust_library_path(at));
+        let runtime = RUST_LIBRARY.iter().any(|prefix| symbol.starts_with(prefix)) || {
+            let after = &rest[raw.len()..];
+            !after.is_empty() && {
+                let at = strip(next_line(after));
+                is_rust_at(at) && is_rust_library_path(at)
+            }
+        };
         return runtime.then_some(Family::Rust);
     }
     let after_at = strip_leading_ws(line)?.strip_prefix("at ")?;
@@ -2204,7 +2232,18 @@ fn continues_frame(family: Family, line: &str) -> bool {
 /// Python 3.11+ marks the failing expression under a source line with `~` and `^`.
 fn is_caret_line(line: &str) -> bool {
     let marks = line.trim();
-    marks.contains('^') && marks.chars().all(|c| matches!(c, '^' | '~' | ' '))
+    if marks.is_empty() {
+        return false;
+    }
+    let mut has_caret = false;
+    for &b in marks.as_bytes() {
+        match b {
+            b'^' => has_caret = true,
+            b'~' | b' ' => {}
+            _ => return false,
+        }
+    }
+    has_caret
 }
 
 /// Line count, byte length and protection of the frame starting at byte `pos`.
@@ -2214,20 +2253,26 @@ fn frame_at(
     line: usize,
     family: Family,
     policy: &Policy,
+    has_policy: bool,
 ) -> (usize, usize, bool) {
-    let mut lines = input[pos..].split_inclusive('\n');
-    let Some(first) = lines.next() else {
+    if pos >= input.len() {
         return (0, 0, false);
-    };
+    }
+    let first = next_line(&input[pos..]);
     let (mut count, mut bytes) = (1, first.len());
-    let mut protected = policy.protects(line, first);
-    for raw in lines {
+    let mut protected = has_policy && policy.protects(line, first);
+    let mut scan = pos + first.len();
+    while scan < input.len() {
+        let raw = next_line(&input[scan..]);
         if !continues_frame(family, strip(raw)) {
             break;
         }
-        protected |= policy.protects(line + count, raw);
+        if has_policy {
+            protected |= policy.protects(line + count, raw);
+        }
         count += 1;
         bytes += raw.len();
+        scan += raw.len();
     }
     (count, bytes, protected)
 }
@@ -2241,15 +2286,19 @@ fn frame_at(
 /// Python's `~~~^^^` caret lines and three or more identical consecutive lines are
 /// collapsed as well.
 fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
+    use std::fmt::Write as _;
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
     let mut out = String::with_capacity(input.len());
     let mut removed = 0;
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
     // Inside a Python frame: its `File` line and the indented source lines below it.
     let mut in_py_frame = false;
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
         let raw = next_line(&input[pos..]);
         let line = strip(raw);
-        let protected = policy.protects(i + 1, raw);
+        let protected = has_policy && policy.protects(i + 1, raw);
         if !protected && in_py_frame && is_caret_line(line) {
             removed += 1;
             pos += raw.len();
@@ -2263,8 +2312,8 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
             let (mut scan, mut at) = (pos, i + 1);
             let mut first = (0, 0, 0);
             let mut last = (0, 0, 0);
-            while scan < input.len() && library_frame(&input[scan..]) == Some(family) {
-                let (lines, bytes, held) = frame_at(input, scan, at, family, policy);
+            loop {
+                let (lines, bytes, held) = frame_at(input, scan, at, family, policy, has_policy);
                 if held {
                     break;
                 }
@@ -2275,14 +2324,19 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
                 frames += 1;
                 scan += bytes;
                 at += lines;
+                if scan >= input.len() || library_frame(&input[scan..]) != Some(family) {
+                    break;
+                }
             }
             if frames >= 4 {
+                flush_copy(&mut out, input, &mut copy_start, copy_end);
                 removed += push_frame(&mut out, input, first);
                 let indent = &line[..line.len() - line.trim_start().len()];
-                out.push_str(&format!(
-                    "{indent}[nikyu: {} library frames omitted]\n",
+                let _ = writeln!(
+                    out,
+                    "{indent}[nikyu: {} library frames omitted]",
                     frames - 2
-                ));
+                );
                 removed += (at - i - 1) - first.1 - last.1;
                 removed += push_frame(&mut out, input, last);
                 pos = scan;
@@ -2291,9 +2345,21 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
                 continue;
             }
         }
-        if !protected && !line.trim().is_empty() {
-            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
+        let next_pos = pos + raw.len();
+        if !protected && input[next_pos..].starts_with(raw) && !line.trim().is_empty() {
+            let (run, bytes) = if !has_policy {
+                let mut run = 2usize;
+                let mut end = next_pos + raw.len();
+                while input[end..].starts_with(raw) {
+                    run += 1;
+                    end += raw.len();
+                }
+                (run, end - pos)
+            } else {
+                run_at(input, pos, i + 1, policy, |next| next == raw)
+            };
             if run >= 3 {
+                flush_copy(&mut out, input, &mut copy_start, copy_end);
                 push_repeat(&mut out, raw, run);
                 removed += run - 1;
                 pos += bytes;
@@ -2301,10 +2367,18 @@ fn trace_view(input: &str, policy: &Policy) -> (String, usize) {
                 continue;
             }
         }
-        out.push_str(raw);
-        pos += raw.len();
+        emit_verbatim(
+            &mut out,
+            input,
+            &mut copy_start,
+            &mut copy_end,
+            pos,
+            next_pos,
+        );
+        pos = next_pos;
         i += 1;
     }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
     (out, removed)
 }
 
@@ -2341,11 +2415,13 @@ pub(crate) fn looks_like_trace(input: &str) -> bool {
 
 /// Emits one frame without its caret lines; returns how many were left out.
 fn push_frame(out: &mut String, input: &str, (start, _, bytes): (usize, usize, usize)) -> usize {
+    let slice = &input[start..start + bytes];
+    if !slice.as_bytes().contains(&b'^') {
+        out.push_str(slice);
+        return 0;
+    }
     let mut omitted = 0;
-    for (k, raw) in input[start..start + bytes]
-        .split_inclusive('\n')
-        .enumerate()
-    {
+    for (k, raw) in slice.split_inclusive('\n').enumerate() {
         if k > 0 && is_caret_line(strip(raw)) {
             omitted += 1;
         } else {
@@ -3681,9 +3757,6 @@ fn parse_git_commit(line: &str) -> Option<(&str, &str)> {
 
 /// Zero-regex slice check for npm --loglevel http successful request/cache lines.
 fn is_npm_http_ok(line: &str) -> bool {
-    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
-        return false;
-    }
     let Some(rest) = line.strip_prefix("npm http ") else {
         return false;
     };
@@ -3711,6 +3784,24 @@ fn is_npm_http_ok(line: &str) -> bool {
     } else {
         return false;
     };
+    if !no_crlf(tail) {
+        return false;
+    }
+    if tail.is_ascii() {
+        let bytes = tail.as_bytes();
+        let Some(&first) = bytes.first() else {
+            return false;
+        };
+        if first.is_ascii_whitespace() {
+            return false;
+        }
+        for &b in &bytes[1..] {
+            if b.is_ascii_whitespace() {
+                return b == b' ';
+            }
+        }
+        return true;
+    }
     let mut chars = tail.chars();
     let Some(first) = chars.next() else {
         return false;
