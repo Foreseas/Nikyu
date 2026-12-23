@@ -2068,3 +2068,268 @@ fn stats_by_format_text_and_json_are_sorted_and_backward_compatible() {
     let raw_pos = txt.find("  raw: 1 handles (0 compacted)").unwrap();
     assert!(logs_pos < raw_pos);
 }
+
+#[test]
+fn cli_list_filters_by_format_and_expired() {
+    let root = tempfile::tempdir().unwrap();
+    let log_file = root.path().join("build.log");
+    std::fs::write(
+        &log_file,
+        format!("{}ERROR: boom\n", "INFO ok\n".repeat(35)),
+    )
+    .unwrap();
+    let c1 = nikyu(root.path())
+        .args([
+            "compact",
+            log_file.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c1.status.success());
+    let h_logs = serde_json::from_slice::<Value>(&c1.stdout).unwrap()["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let raw_file = root.path().join("plain.txt");
+    std::fs::write(&raw_file, "hello world\n").unwrap();
+    let c2 = nikyu(root.path())
+        .args([
+            "compact",
+            raw_file.to_str().unwrap(),
+            "--format",
+            "raw",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c2.status.success());
+
+    let exp_file = root.path().join("old.log");
+    std::fs::write(
+        &exp_file,
+        format!("{}ERROR: stale\n", "INFO old\n".repeat(35)),
+    )
+    .unwrap();
+    let c3 = nikyu(root.path())
+        .args([
+            "compact",
+            exp_file.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c3.status.success());
+    let h_expired = serde_json::from_slice::<Value>(&c3.stdout).unwrap()["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Mark h_expired as expired on disk
+    let meta_path = root
+        .path()
+        .join(".nikyu")
+        .join("sessions")
+        .join("default")
+        .join(format!("{h_expired}.json"));
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    meta["expires_at"] = serde_json::json!(1u64);
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    // --format logs returns only active logs handle
+    let logs_only = nikyu(root.path())
+        .args(["list", "--format", "logs", "--json"])
+        .output()
+        .unwrap();
+    assert!(logs_only.status.success());
+    let logs_entries: Vec<Value> = serde_json::from_slice(&logs_only.stdout).unwrap();
+    assert_eq!(logs_entries.len(), 1);
+    assert_eq!(logs_entries[0]["handle"], h_logs);
+    assert_eq!(logs_entries[0]["expired"], false);
+
+    // --format logs --expired returns both active and expired logs handles
+    let logs_exp = nikyu(root.path())
+        .args(["list", "--format", "logs", "--expired", "--json"])
+        .output()
+        .unwrap();
+    assert!(logs_exp.status.success());
+    let logs_exp_entries: Vec<Value> = serde_json::from_slice(&logs_exp.stdout).unwrap();
+    assert_eq!(logs_exp_entries.len(), 2);
+    assert!(
+        logs_exp_entries
+            .iter()
+            .any(|e| e["handle"] == h_logs && e["expired"] == false)
+    );
+    assert!(
+        logs_exp_entries
+            .iter()
+            .any(|e| e["handle"] == h_expired && e["expired"] == true)
+    );
+
+    // Text table with --expired shows STATUS column and active/expired labels
+    let exp_table = nikyu(root.path())
+        .args(["list", "--expired"])
+        .output()
+        .unwrap();
+    assert!(exp_table.status.success());
+    let exp_txt = String::from_utf8(exp_table.stdout).unwrap();
+    assert!(exp_txt.contains("STATUS"), "{exp_txt}");
+    assert!(exp_txt.contains("active"), "{exp_txt}");
+    assert!(exp_txt.contains("expired"), "{exp_txt}");
+
+    // Empty match for another valid format
+    let empty_fmt = nikyu(root.path())
+        .args(["list", "--format", "pytest"])
+        .output()
+        .unwrap();
+    assert!(empty_fmt.status.success());
+    assert!(
+        String::from_utf8(empty_fmt.stdout)
+            .unwrap()
+            .contains("No matching records")
+    );
+
+    // Invalid format name is rejected
+    let invalid = nikyu(root.path())
+        .args(["list", "--format", "does-not-exist"])
+        .output()
+        .unwrap();
+    assert!(!invalid.status.success());
+}
+
+#[test]
+fn mcp_list_filters_by_format_and_include_expired() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let log_file = root.path().join("app.log");
+    std::fs::write(
+        &log_file,
+        format!("{}ERROR: boom\n", "INFO ok\n".repeat(35)),
+    )
+    .unwrap();
+    let c1 = nikyu(root.path())
+        .args([
+            "compact",
+            log_file.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c1.status.success());
+    let h_logs = serde_json::from_slice::<Value>(&c1.stdout).unwrap()["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let raw_file = root.path().join("note.txt");
+    std::fs::write(&raw_file, "hello\n").unwrap();
+    assert!(
+        nikyu(root.path())
+            .args(["compact", raw_file.to_str().unwrap(), "--format", "raw"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+
+    let c3 = nikyu(root.path())
+        .args([
+            "compact",
+            log_file.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(c3.status.success());
+    let h_expired = serde_json::from_slice::<Value>(&c3.stdout).unwrap()["source"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let meta_path = root
+        .path()
+        .join(".nikyu")
+        .join("sessions")
+        .join("default")
+        .join(format!("{h_expired}.json"));
+    let mut meta: Value = serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+    meta["expires_at"] = serde_json::json!(1u64);
+    std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+
+    let mut child = nikyu(root.path())
+        .args(["mcp", "--root", "."])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let reqs = [
+        serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}),
+        serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+        serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+        serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_list","arguments":{"format":"logs"}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"nikyu_list","arguments":{"format":"logs","include_expired":true}}}),
+        serde_json::json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_list","arguments":{"format":"bogus-format"}}}),
+    ];
+    for req in &reqs {
+        writeln!(stdin, "{}", serde_json::to_string(req).unwrap()).unwrap();
+    }
+    drop(stdin);
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success());
+    let responses: Vec<Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(responses.len(), 5);
+
+    // Schema exposes format enum and include_expired
+    let tools = responses[1]["result"]["tools"].as_array().unwrap();
+    let list_tool = tools.iter().find(|t| t["name"] == "nikyu_list").unwrap();
+    let props = &list_tool["inputSchema"]["properties"];
+    assert!(
+        props["format"]["enum"]
+            .as_array()
+            .unwrap()
+            .contains(&Value::from("logs"))
+    );
+    assert_eq!(props["include_expired"]["type"], "boolean");
+
+    // id=3: format=logs (active only)
+    let active_logs: Vec<Value> = serde_json::from_str(
+        responses[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(active_logs.len(), 1);
+    assert_eq!(active_logs[0]["handle"], h_logs);
+    assert_eq!(active_logs[0]["expired"], false);
+
+    // id=4: format=logs, include_expired=true
+    let all_logs: Vec<Value> = serde_json::from_str(
+        responses[3]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(all_logs.len(), 2);
+    assert!(
+        all_logs
+            .iter()
+            .any(|e| e["handle"] == h_expired && e["expired"] == true)
+    );
+
+    // id=5: invalid format rejected as tool error
+    assert_eq!(responses[4]["result"]["isError"], true);
+}

@@ -54,7 +54,7 @@ nikyu read HANDLE --grep "DEBUG" -v
 
 # Inspect handle metadata, list active handles, and check local metrics.
 nikyu info HANDLE --json
-nikyu list
+nikyu list --format cargo --expired
 nikyu stats --by-format
 nikyu doctor --json
 nikyu prune

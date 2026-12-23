@@ -113,12 +113,14 @@ pub struct HandleInfo {
     pub omitted_lines: usize,
 }
 
-/// Summary of an active record in the session store, returned by [`Store::list`].
+/// Summary of a record in the session store, returned by [`Store::list`] and [`Store::list_with`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredEntry {
     pub handle: String,
     pub created_at: u64,
     pub expires_at: u64,
+    #[serde(default)]
+    pub expired: bool,
     pub archived: bool,
     pub format: nikyu_core::Format,
     pub changed: bool,
@@ -128,6 +130,13 @@ pub struct StoredEntry {
     pub emitted_tokens: usize,
     pub saved_tokens: usize,
     pub omitted_lines: usize,
+}
+
+/// Filter options for [`Store::list_with`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ListOptions {
+    pub format: Option<nikyu_core::Format>,
+    pub include_expired: bool,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -832,6 +841,14 @@ impl Store {
     /// Corrupt metadata is quarantined and skipped; foreign files and records
     /// from an unknown schema are ignored without failing the call.
     pub fn list(&self) -> Result<Vec<StoredEntry>> {
+        self.list_with(&ListOptions::default())
+    }
+
+    /// List records in the session store matching `opts`, newest first.
+    ///
+    /// Corrupt metadata is quarantined and skipped; foreign files and records
+    /// from an unknown schema are ignored without failing the call.
+    pub fn list_with(&self, opts: &ListOptions) -> Result<Vec<StoredEntry>> {
         let _lock = self.lock()?;
         let current = now();
         let mut entries = Vec::new();
@@ -839,13 +856,20 @@ impl Store {
             let Some(record) = self.load_locked(&path, false)? else {
                 continue;
             };
-            if record.expires_at <= current {
+            let expired = record.expires_at <= current;
+            if expired && !opts.include_expired {
+                continue;
+            }
+            if let Some(format) = opts.format
+                && record.report.format != format
+            {
                 continue;
             }
             entries.push(StoredEntry {
                 handle: record.handle,
                 created_at: record.created_at,
                 expires_at: record.expires_at,
+                expired,
                 archived: record.archived,
                 format: record.report.format,
                 changed: record.report.changed,
@@ -1777,5 +1801,94 @@ mod tests {
 
         let expired = store.info(&id).unwrap();
         assert_eq!(expired.status, "expired");
+    }
+
+    #[test]
+    fn store_list_with_filters_by_format_and_expired() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "list-filter").unwrap();
+
+        let log_input = format!("{}ERROR final\n", "INFO repeat\n".repeat(40));
+        let h_logs = handle();
+        let c_logs = nikyu_core::compact(
+            &log_input,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_logs,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h_logs, &log_input, &c_logs).unwrap();
+
+        let h_raw = handle();
+        let c_raw = nikyu_core::compact(
+            "plain text\n",
+            nikyu_core::Format::Raw,
+            nikyu_core::Tokenizer::Estimate,
+            &h_raw,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h_raw, "plain text\n", &c_raw).unwrap();
+
+        let h_expired = handle();
+        let c_expired = nikyu_core::compact(
+            &log_input,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_expired,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&h_expired, &log_input, &c_expired).unwrap();
+        let meta_path = store.dir.join(format!("{h_expired}.json"));
+        let mut raw_meta: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        raw_meta["expires_at"] = serde_json::json!(1u64);
+        fs::write(&meta_path, serde_json::to_vec(&raw_meta).unwrap()).unwrap();
+
+        // Default list() excludes expired and includes all active formats
+        let active = store.list().unwrap();
+        assert_eq!(active.len(), 2);
+        assert!(active.iter().all(|e| !e.expired));
+
+        // Filter by format (active only)
+        let only_logs = store
+            .list_with(&ListOptions {
+                format: Some(nikyu_core::Format::Logs),
+                include_expired: false,
+            })
+            .unwrap();
+        assert_eq!(only_logs.len(), 1);
+        assert_eq!(only_logs[0].handle, h_logs);
+        assert!(!only_logs[0].expired);
+
+        // Include expired across all formats
+        let with_expired = store
+            .list_with(&ListOptions {
+                format: None,
+                include_expired: true,
+            })
+            .unwrap();
+        assert_eq!(with_expired.len(), 3);
+        let exp = with_expired.iter().find(|e| e.handle == h_expired).unwrap();
+        assert!(exp.expired);
+
+        // Filter by format + include expired
+        let logs_all = store
+            .list_with(&ListOptions {
+                format: Some(nikyu_core::Format::Logs),
+                include_expired: true,
+            })
+            .unwrap();
+        assert_eq!(logs_all.len(), 2);
+        assert!(logs_all.iter().any(|e| e.handle == h_logs && !e.expired));
+        assert!(logs_all.iter().any(|e| e.handle == h_expired && e.expired));
+
+        // Filter by format with no matches
+        let none = store
+            .list_with(&ListOptions {
+                format: Some(nikyu_core::Format::Pytest),
+                include_expired: true,
+            })
+            .unwrap();
+        assert!(none.is_empty());
     }
 }

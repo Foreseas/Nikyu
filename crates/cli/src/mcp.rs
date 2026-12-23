@@ -45,6 +45,8 @@ struct InfoArgs {
 #[serde(deny_unknown_fields)]
 struct ListArgs {
     limit: Option<usize>,
+    format: Option<Format>,
+    include_expired: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -122,8 +124,8 @@ fn tools() -> Value {
          "inputSchema":{"type":"object","properties":{"handle":{"type":"string"},"start_line":{"type":"integer","minimum":1},"end_line":{"type":"integer","minimum":1},"head_lines":{"type":"integer","minimum":1},"tail_lines":{"type":"integer","minimum":1},"grep":{"type":"string","minLength":1},"context":{"type":"integer","minimum":0,"maximum":nikyu_core::MAX_GREP_CONTEXT},"ignore_case":{"type":"boolean"},"fixed_strings":{"type":"boolean"},"invert_match":{"type":"boolean"},"max_matches":{"type":"integer","minimum":1},"count_only":{"type":"boolean"}},"required":["handle"],"additionalProperties":false}},
         {"name":"nikyu_info","description":"Inspect metadata for a stored Nikyu handle (status, format, line count, byte and token counts, SHA-256, timestamps) without loading the archived payload into context.",
          "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1}},"required":["handle"],"additionalProperties":false}},
-        {"name":"nikyu_list","description":"List active Nikyu handles in this session, newest first, with size and format metadata. Use limit=0 for all entries (default 20).",
-         "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":20}},"additionalProperties":false}},
+        {"name":"nikyu_list","description":"List Nikyu handles in this session, newest first, with size and format metadata. Optionally filter by format, set include_expired=true to include unpruned expired handles, and use limit=0 for all entries (default 20).",
+         "inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":0,"default":20},"format":{"type":"string","enum":Format::all_names()},"include_expired":{"type":"boolean","default":false}},"additionalProperties":false}},
         {"name":"nikyu_stats","description":"Local recorded output token counts. Set by_format=true to include per-format totals. Excludes API framing, caching, recovery calls, and unrecorded passthrough; these are not billing savings.",
          "inputSchema":{"type":"object","properties":{"by_format":{"type":"boolean","default":false}},"additionalProperties":false}}
     ]})
@@ -328,7 +330,10 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
             let limit = args.limit.unwrap_or(20);
             let mut entries = ctx
                 .open_store()?
-                .list()
+                .list_with(&nikyu_store::ListOptions {
+                    format: args.format,
+                    include_expired: args.include_expired.unwrap_or(false),
+                })
                 .map_err(|e| explain_busy(e, "list unavailable; retry the tool call"))?;
             if limit > 0 && entries.len() > limit {
                 entries.truncate(limit);
