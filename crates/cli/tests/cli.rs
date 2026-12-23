@@ -1138,6 +1138,7 @@ fn tool_output_fixtures_are_compacted_and_recovered_byte_exact() {
         ),
         ("git-worktree-list", "git/worktree-list-large.stdout.txt"),
         ("git-remote", "git/remote-v-large.stdout.txt"),
+        ("git-shortlog", "git/shortlog-sn-large.stdout.txt"),
     ] {
         let path = format!("{fixtures}/{name}");
         let original = std::fs::read(&path).unwrap();

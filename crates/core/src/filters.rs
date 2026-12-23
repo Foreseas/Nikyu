@@ -919,6 +919,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitSubmoduleStatus => return Some(git_submodule_status_view(input, policy)),
         Format::GitWorktreeList => return Some(git_worktree_list_view(input, policy)),
         Format::GitRemote => return Some(git_remote_view(input, policy)),
+        Format::GitShortlog => return Some(git_shortlog_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -5793,6 +5794,148 @@ fn git_remote_view(input: &str, policy: &Policy) -> (String, usize) {
                 }
             }
             GitRemoteLine::PriorityEntry | GitRemoteLine::Empty | GitRemoteLine::Diagnostic => {
+                if tail.len > 0 {
+                    tail.flush_to(&mut out);
+                    flushed_after_tail = true;
+                }
+                out.push_str(line);
+            }
+        }
+    }
+
+    if omitted == 0 {
+        return (input.to_owned(), 0);
+    }
+    tail.flush_to(&mut out);
+    (out, omitted)
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitShortlogLine {
+    Empty,
+    Diagnostic,
+    Entry,
+    Invalid,
+}
+
+#[inline]
+fn classify_git_shortlog_line(line: &str) -> GitShortlogLine {
+    let body = strip_crlf_bytes(line.as_bytes());
+    if body.is_empty() {
+        return GitShortlogLine::Empty;
+    }
+    if has_ctrl_except_tab(body) {
+        return GitShortlogLine::Invalid;
+    }
+    if is_git_ls_files_diagnostic_bytes(body) {
+        return GitShortlogLine::Diagnostic;
+    }
+    let mut i = 0;
+    while i < body.len() && body[i] == b' ' {
+        i += 1;
+    }
+    let digit_start = i;
+    while i < body.len() && body[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == digit_start || i >= body.len() || body[i] != b'\t' {
+        return GitShortlogLine::Invalid;
+    }
+    let author = &body[i + 1..];
+    if author.is_empty() || author.iter().all(|&b| b == b' ' || b == b'\t') {
+        return GitShortlogLine::Invalid;
+    }
+    GitShortlogLine::Entry
+}
+
+fn git_shortlog_view_two_pass(input: &str, policy: &Policy, has_policy: bool) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_shortlog_line(line) {
+            GitShortlogLine::Invalid => return (input.to_owned(), 0),
+            GitShortlogLine::Empty | GitShortlogLine::Diagnostic => {}
+            GitShortlogLine::Entry => {
+                total_entries += 1;
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_shortlog_line(line) {
+            GitShortlogLine::Entry if !has_policy || !policy.protects(idx + 1, line) => {
+                seen_omittable += 1;
+                if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                    out.push_str(line);
+                } else {
+                    omitted += 1;
+                }
+            }
+            _ => out.push_str(line),
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+fn git_shortlog_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let has_policy = !policy.protected.is_empty() || !policy.keep.is_empty();
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut omitted = 0usize;
+    let mut head_kept = 0usize;
+    let mut tail = TailRing::<TAIL_ROWS>::new();
+    let mut flushed_after_tail = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        match classify_git_shortlog_line(line) {
+            GitShortlogLine::Invalid => return (input.to_owned(), 0),
+            GitShortlogLine::Entry => {
+                if !has_policy || !policy.protects(idx + 1, line) {
+                    if flushed_after_tail {
+                        return git_shortlog_view_two_pass(input, policy, has_policy);
+                    }
+                    if head_kept < HEAD_ROWS {
+                        head_kept += 1;
+                        out.push_str(line);
+                    } else if tail.push(line) {
+                        omitted += 1;
+                    }
+                } else {
+                    if tail.len > 0 {
+                        tail.flush_to(&mut out);
+                        flushed_after_tail = true;
+                    }
+                    out.push_str(line);
+                }
+            }
+            GitShortlogLine::Empty | GitShortlogLine::Diagnostic => {
                 if tail.len > 0 {
                     tail.flush_to(&mut out);
                     flushed_after_tail = true;

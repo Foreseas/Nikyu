@@ -1439,8 +1439,43 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         }
         Some("worktree") if is_git_worktree_list_compactable(&mut args) => Format::GitWorktreeList,
         Some("remote") if is_git_remote_verbose_compactable(&mut args) => Format::GitRemote,
+        Some("shortlog") if is_git_shortlog_summary_compactable(&mut args) => Format::GitShortlog,
         _ => Format::Raw,
     }
+}
+
+fn is_git_shortlog_summary_compactable<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut summary = false;
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if arg == "--summary" {
+            summary = true;
+        } else if arg == "--no-summary" {
+            summary = false;
+        } else if arg == "--help"
+            || arg == "--format"
+            || arg.starts_with("--format=")
+            || arg == "--pretty"
+            || arg.starts_with("--pretty=")
+        {
+            return false;
+        } else if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && !short.is_empty()
+        {
+            for b in short.bytes() {
+                match b {
+                    b'h' => return false,
+                    b's' => summary = true,
+                    b'w' => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+    summary
 }
 
 fn is_git_remote_verbose_compactable<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3912,6 +3947,60 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_shortlog_detection_and_option_guards() {
+        for command in [
+            &["git", "shortlog", "-s"][..],
+            &["git", "shortlog", "-sn"][..],
+            &["git", "shortlog", "-ns"][..],
+            &["git", "shortlog", "-sne", "HEAD"][..],
+            &["git", "shortlog", "-snc", "--all"][..],
+            &["git", "shortlog", "--summary", "HEAD"][..],
+            &["git", "shortlog", "-sn", "--", "-h"][..],
+            &["git", "shortlog", "-sn", "--", "--format=%s"][..],
+            &["git", "-C", "repo", "shortlog", "-sn", "HEAD"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "shortlog",
+                "--summary",
+                "--numbered",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitShortlog,
+                "expected GitShortlog for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "shortlog"][..],
+            &["git", "shortlog", "HEAD"][..],
+            &["git", "shortlog", "-n", "HEAD"][..],
+            &["git", "shortlog", "-ne", "HEAD"][..],
+            &["git", "shortlog", "--", "-s"][..],
+            &["git", "shortlog", "--", "--summary"][..],
+            &["git", "shortlog", "-s", "--no-summary"][..],
+            &["git", "shortlog", "-sn", "-h"][..],
+            &["git", "shortlog", "-snh"][..],
+            &["git", "shortlog", "-sn", "--help"][..],
+            &["git", "shortlog", "-sn", "--format=%s"][..],
+            &["git", "shortlog", "-sn", "--format", "%s"][..],
+            &["git", "shortlog", "-sn", "--pretty=oneline"][..],
+            &["git", "shortlog", "-sn", "--pretty", "short"][..],
+            &["git", "shortlog", "-w76,6,9", "HEAD"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 
