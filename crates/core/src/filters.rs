@@ -4,49 +4,327 @@ use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
-/// pytest-rerunfailures' classic verbose rerun line: `tests/a.py::test_x RERUN [ 50%]`.
-static PYTEST_RERUN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([^\r\n]+::[^\r\n]+) RERUN(?: +\[ *\d+%\])?$").unwrap());
-static PYTEST_DOTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:[^\s]+\.py +)?\.{3,}(?: +\[ *\d+%\])?$").unwrap());
-/// pytest-xdist's verbose result line: `[gw0] [ 50%] PASSED tests/a.py::test_x `.
-static XDIST_PASS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[gw\d+\] \[ *\d+%\] PASSED ([^\s][^\r\n]*::[^\r\n]*?) ?$").unwrap()
-});
-/// pytest-rerunfailures' rerun line under pytest-xdist: `[gw0] [ 50%] RERUN tests/a.py::test_x `.
-static XDIST_RERUN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\[gw\d+\] \[ *\d+%\] RERUN ([^\s][^\r\n]*::[^\r\n]*?) ?$").unwrap()
-});
-/// pytest-xdist's verbose start line: the node id followed by one space.
-static XDIST_START: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^([^\s\[][^\r\n]*::[^\r\n]*[^\s]) $").unwrap());
-/// Cargo's right-aligned progress status for one package.
-static CARGO_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^ *(Compiling|Checking) [^\s]+ v[0-9][^\s]*(?: \([^\r\n]+\))?$").unwrap()
-});
+#[inline]
+fn no_crlf(s: &str) -> bool {
+    !s.bytes().any(|b| b == b'\r' || b == b'\n')
+}
 
-/// libtest's result line of a test binary without failures.
-static CARGO_RESULT_OK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in \d+(?:\.\d+)?s$").unwrap()
-});
-/// libtest's pretty format for one ignored test, with or without a reason.
-static CARGO_TEST_IGNORED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^test [^\r\n]+ \.\.\. ignored(?:, [^\r\n]*)?$").unwrap());
-static CARGO_RUNNING_TESTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^running (\d+) tests?$").unwrap());
-/// Cargo's start line of a test binary or of the doctests of a package.
-static CARGO_TEST_TARGET: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"^ *(?:Running (?:unittests )?[^\s]+ \([^\r\n]+\)|Running [^\s]*target[/\\][^\s]+|Doc-tests [^\s]+)$",
-    )
-    .unwrap()
-});
-/// libtest's result line of a test binary with failures; it ends a failure report.
-static CARGO_RESULT_FAILED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^test result: FAILED\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?$").unwrap()
-});
-static CARGO_FINISHED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^ *Finished [^\r\n]+$").unwrap());
+/// Strip an optional trailing ` +[ *\d+%]` percentage suffix.
+#[inline]
+fn strip_optional_pct_suffix(s: &str) -> &str {
+    let Some(before_pct) = s.strip_suffix("%]") else {
+        return s;
+    };
+    let b = before_pct.as_bytes();
+    let mut i = b.len();
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == b.len() {
+        return s;
+    }
+    while i > 0 && b[i - 1] == b' ' {
+        i -= 1;
+    }
+    if i == 0 || b[i - 1] != b'[' {
+        return s;
+    }
+    i -= 1;
+    let before_bracket = i;
+    while i > 0 && b[i - 1] == b' ' {
+        i -= 1;
+    }
+    if i == before_bracket {
+        return s;
+    }
+    &s[..i]
+}
+
+/// Zero-regex parser for `^([^\r\n]+::[^\r\n]+) RERUN(?: +\[ *\d+%\])?$`.
+fn parse_pytest_rerun(line: &str) -> Option<&str> {
+    if !no_crlf(line) {
+        return None;
+    }
+    let rest = strip_optional_pct_suffix(line);
+    let id = rest.strip_suffix(" RERUN")?;
+    if id.len() >= 4 && id[1..id.len() - 1].contains("::") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Zero-regex parser for `^(?:[^\s]+\.py +)?\.{3,}(?: +\[ *\d+%\])?$`.
+fn is_pytest_dots(line: &str) -> bool {
+    if !no_crlf(line) {
+        return false;
+    }
+    let rest = strip_optional_pct_suffix(line);
+    let is_dots = |s: &str| s.len() >= 3 && s.bytes().all(|b| b == b'.');
+    if is_dots(rest) {
+        return true;
+    }
+    let Some(ws_pos) = rest.find(char::is_whitespace) else {
+        return false;
+    };
+    let prefix = &rest[..ws_pos];
+    if prefix.len() <= 3 || !prefix.ends_with(".py") {
+        return false;
+    }
+    let after = &rest[ws_pos..];
+    let after_spaces = after.trim_start_matches(' ');
+    after_spaces.len() < after.len() && is_dots(after_spaces)
+}
+
+/// Zero-regex parser for `^\[gw\d+\] \[ *\d+%\] (PASSED|RERUN) ([^\s][^\r\n]*::[^\r\n]*?) ?$`.
+fn parse_xdist_status<'a>(line: &'a str, status: &str) -> Option<&'a str> {
+    if !no_crlf(line) {
+        return None;
+    }
+    let rest = line.strip_prefix("[gw")?;
+    let digits_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if digits_end == 0 {
+        return None;
+    }
+    let rest = rest[digits_end..].strip_prefix("] [")?;
+    let rest = rest.trim_start_matches(' ');
+    let pct_end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if pct_end == 0 {
+        return None;
+    }
+    let rest = rest[pct_end..].strip_prefix("%] ")?;
+    let rest = rest.strip_prefix(status)?.strip_prefix(' ')?;
+    let id = rest.strip_suffix(' ').unwrap_or(rest);
+    if id.chars().next().is_some_and(|c| !c.is_whitespace()) && id.contains("::") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Zero-regex parser for `^([^\s\[][^\r\n]*::[^\r\n]*[^\s]) $`.
+fn parse_xdist_start(line: &str) -> Option<&str> {
+    if !no_crlf(line) {
+        return None;
+    }
+    let id = line.strip_suffix(' ')?;
+    let first = id.chars().next()?;
+    let last = id.chars().next_back()?;
+    if first == '[' || first.is_whitespace() || last.is_whitespace() {
+        return None;
+    }
+    let first_len = first.len_utf8();
+    let last_len = last.len_utf8();
+    if id.len() >= first_len + last_len + 2 && id[first_len..id.len() - last_len].contains("::") {
+        Some(id)
+    } else {
+        None
+    }
+}
+
+/// Zero-regex parser for `^ *(Compiling|Checking) [^\s]+ v[0-9][^\s]*(?: \([^\r\n]+\))?$`.
+/// Returns `Some(true)` for `Checking`, `Some(false)` for `Compiling`.
+fn parse_cargo_progress(line: &str) -> Option<bool> {
+    if !no_crlf(line) {
+        return None;
+    }
+    let s = line.trim_start_matches(' ');
+    let (is_checking, rest) = if let Some(r) = s.strip_prefix("Compiling ") {
+        (false, r)
+    } else {
+        let r = s.strip_prefix("Checking ")?;
+        (true, r)
+    };
+    let name_end = rest.find(char::is_whitespace)?;
+    if name_end == 0 || !rest[name_end..].starts_with(' ') {
+        return None;
+    }
+    let after_name = &rest[name_end + 1..];
+    let ver_end = after_name
+        .find(char::is_whitespace)
+        .unwrap_or(after_name.len());
+    let ver = &after_name[..ver_end];
+    if ver.len() < 2 || !ver.starts_with('v') || !ver.as_bytes()[1].is_ascii_digit() {
+        return None;
+    }
+    let tail = &after_name[ver_end..];
+    if tail.is_empty() {
+        return Some(is_checking);
+    }
+    if tail.starts_with(" (") && tail.ends_with(')') && tail.len() >= 4 {
+        Some(is_checking)
+    } else {
+        None
+    }
+}
+
+#[inline]
+fn take_digits(s: &str) -> Option<(&str, &str)> {
+    let end = s
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(s.len());
+    if end == 0 {
+        None
+    } else {
+        Some((&s[..end], &s[end..]))
+    }
+}
+
+#[inline]
+fn is_seconds_suffix(s: &str) -> bool {
+    let Some(body) = s.strip_suffix('s') else {
+        return false;
+    };
+    let Some((_, rest)) = take_digits(body) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    rest.strip_prefix('.')
+        .is_some_and(|frac| !frac.is_empty() && frac.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Zero-regex parser for `^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in \d+(?:\.\d+)?s$`.
+fn parse_cargo_result_ok(line: &str) -> Option<[usize; 4]> {
+    let rest = line.strip_prefix("test result: ok. ")?;
+    let (p, rest) = take_digits(rest)?;
+    let rest = rest.strip_prefix(" passed; 0 failed; ")?;
+    let (ig, rest) = take_digits(rest)?;
+    let rest = rest.strip_prefix(" ignored; ")?;
+    let (m, rest) = take_digits(rest)?;
+    let rest = rest.strip_prefix(" measured; ")?;
+    let (f, rest) = take_digits(rest)?;
+    let rest = rest.strip_prefix(" filtered out; finished in ")?;
+    if !is_seconds_suffix(rest) {
+        return None;
+    }
+    Some([
+        p.parse().ok()?,
+        ig.parse().ok()?,
+        m.parse().ok()?,
+        f.parse().ok()?,
+    ])
+}
+
+/// Zero-regex parser for `^test [^\r\n]+ \.\.\. ignored(?:, [^\r\n]*)?$`.
+fn is_cargo_test_ignored(line: &str) -> bool {
+    if !no_crlf(line) {
+        return false;
+    }
+    let Some(rest) = line.strip_prefix("test ") else {
+        return false;
+    };
+    if let Some(name) = rest.strip_suffix(" ... ignored") {
+        return !name.is_empty();
+    }
+    rest.find(" ... ignored, ").is_some_and(|p| p > 0)
+}
+
+/// Zero-regex parser for `^running (\d+) tests?$`.
+fn parse_cargo_running_tests(line: &str) -> Option<usize> {
+    let rest = line.strip_prefix("running ")?;
+    let num = rest
+        .strip_suffix(" tests")
+        .or_else(|| rest.strip_suffix(" test"))?;
+    if !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()) {
+        num.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// Zero-regex parser for `^ *(?:Running (?:unittests )?[^\s]+ \([^\r\n]+\)|Running [^\s]*target[/\\][^\s]+|Doc-tests [^\s]+)$`.
+fn is_cargo_test_target(line: &str) -> bool {
+    if !no_crlf(line) {
+        return false;
+    }
+    let s = line.trim_start_matches(' ');
+    if let Some(rest) = s.strip_prefix("Doc-tests ") {
+        return !rest.is_empty() && !rest.chars().any(char::is_whitespace);
+    }
+    let Some(rest) = s.strip_prefix("Running ") else {
+        return false;
+    };
+    let candidate = rest.strip_prefix("unittests ").unwrap_or(rest);
+    if let Some((tok, tail)) = candidate.split_once(" (")
+        && !tok.is_empty()
+        && !tok.chars().any(char::is_whitespace)
+        && tail.ends_with(')')
+        && tail.len() >= 2
+    {
+        return true;
+    }
+    if !rest.chars().any(char::is_whitespace) {
+        for pat in ["target/", "target\\"] {
+            if let Some(pos) = rest.find(pat)
+                && pos + pat.len() < rest.len()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Zero-regex parser for `^test result: FAILED\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?$`.
+fn is_cargo_result_failed(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("test result: FAILED. ") else {
+        return false;
+    };
+    let Some((_, rest)) = take_digits(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" passed; ") else {
+        return false;
+    };
+    let Some((_, rest)) = take_digits(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" failed; ") else {
+        return false;
+    };
+    let Some((_, rest)) = take_digits(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" ignored; ") else {
+        return false;
+    };
+    let Some((_, rest)) = take_digits(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" measured; ") else {
+        return false;
+    };
+    let Some((_, rest)) = take_digits(rest) else {
+        return false;
+    };
+    let Some(rest) = rest.strip_prefix(" filtered out") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    rest.strip_prefix("; finished in ")
+        .is_some_and(is_seconds_suffix)
+}
+
+/// Zero-regex parser for `^ *Finished [^\r\n]+$`.
+#[inline]
+fn is_cargo_finished(line: &str) -> bool {
+    no_crlf(line)
+        && line
+            .trim_start_matches(' ')
+            .strip_prefix("Finished ")
+            .is_some_and(|r| !r.is_empty())
+}
 
 /// npm's deprecation warning: the package spec, then npm's message for it.
 static NPM_DEPRECATED: LazyLock<Regex> =
@@ -209,18 +487,111 @@ fn is_trace_at(line: &str) -> bool {
         .and_then(|s| s.chars().next())
         .is_some_and(|c| !c.is_whitespace())
 }
-/// pip's progress bar of one download (Unicode or ASCII).
-static PIP_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^ +[━╸╺\-]+ [\d.]+/[\d.]+ [kMGT]?i?B [\d.]+ [kMGT]?i?B/s(?: +(?:eta +)?[\d:]+)?$")
-        .unwrap()
-});
-/// pip's metadata fetch below a `Collecting` line.
-static PIP_METADATA: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^  (?:Downloading|Using cached) ([^\s]+)\.metadata(?: \([^()]*\))?$").unwrap()
-});
-/// pip's download (or cache use) of a whole file with its size.
-static PIP_FILE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:Downloading|Using cached) ([^\s]+) \([^()]*\)$").unwrap());
+#[inline]
+fn take_pip_num(s: &str) -> Option<&str> {
+    let end = s
+        .bytes()
+        .position(|b| !b.is_ascii_digit() && b != b'.')
+        .unwrap_or(s.len());
+    if end == 0 { None } else { Some(&s[end..]) }
+}
+
+#[inline]
+fn strip_pip_unit(s: &str) -> Option<&str> {
+    let s = match s.as_bytes().first().copied() {
+        Some(b'k' | b'M' | b'G' | b'T') => &s[1..],
+        _ => s,
+    };
+    let s = s.strip_prefix('i').unwrap_or(s);
+    s.strip_prefix('B')
+}
+
+/// Zero-regex parser for `^ +[━╸╺\-]+ [\d.]+/[\d.]+ [kMGT]?i?B [\d.]+ [kMGT]?i?B/s(?: +(?:eta +)?[\d:]+)?$`.
+fn is_pip_progress(line: &str) -> bool {
+    if !line.starts_with(' ') {
+        return false;
+    }
+    let s = line.trim_start_matches(' ');
+    let bar_end = s
+        .char_indices()
+        .find(|&(_, c)| !matches!(c, '━' | '╸' | '╺' | '-'))
+        .map_or(s.len(), |(i, _)| i);
+    if bar_end == 0 {
+        return false;
+    }
+    let Some(rest) = s[bar_end..].strip_prefix(' ') else {
+        return false;
+    };
+    let Some(rest) = take_pip_num(rest).and_then(|r| r.strip_prefix('/')) else {
+        return false;
+    };
+    let Some(rest) = take_pip_num(rest).and_then(|r| r.strip_prefix(' ')) else {
+        return false;
+    };
+    let Some(rest) = strip_pip_unit(rest).and_then(|r| r.strip_prefix(' ')) else {
+        return false;
+    };
+    let Some(rest) = take_pip_num(rest).and_then(|r| r.strip_prefix(' ')) else {
+        return false;
+    };
+    let Some(rest) = strip_pip_unit(rest).and_then(|r| r.strip_prefix("/s")) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let after_spaces = rest.trim_start_matches(' ');
+    if after_spaces.len() == rest.len() {
+        return false;
+    }
+    let time_part = if let Some(after_eta) = after_spaces.strip_prefix("eta ") {
+        after_eta.trim_start_matches(' ')
+    } else {
+        after_spaces
+    };
+    !time_part.is_empty() && time_part.bytes().all(|b| b.is_ascii_digit() || b == b':')
+}
+
+/// Zero-regex parser for `^  (?:Downloading|Using cached) ([^\s]+)\.metadata(?: \([^()]*\))?$`.
+fn parse_pip_metadata(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("  Downloading ")
+        .or_else(|| line.strip_prefix("  Using cached "))?;
+    let before_paren = if let Some(without_close) = rest.strip_suffix(')') {
+        if let Some((lhs, inside)) = without_close.rsplit_once(" (")
+            && !inside.bytes().any(|b| b == b'(' || b == b')')
+        {
+            lhs
+        } else {
+            rest
+        }
+    } else {
+        rest
+    };
+    let file = before_paren.strip_suffix(".metadata")?;
+    if !file.is_empty() && !file.chars().any(char::is_whitespace) {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+/// Zero-regex parser for `^(?:Downloading|Using cached) ([^\s]+) \([^()]*\)$`.
+fn parse_pip_file(line: &str) -> Option<&str> {
+    let rest = line
+        .strip_prefix("Downloading ")
+        .or_else(|| line.strip_prefix("Using cached "))?;
+    let without_close = rest.strip_suffix(')')?;
+    let (file, inside) = without_close.split_once(" (")?;
+    if !file.is_empty()
+        && !file.chars().any(char::is_whitespace)
+        && !inside.bytes().any(|b| b == b'(' || b == b')')
+    {
+        Some(file)
+    } else {
+        None
+    }
+}
 /// Zero-regex parser for `^  File "([^"]+)", line \d+, in [^\r\n]+$`.
 fn parse_py_frame(line: &str) -> Option<&str> {
     if line.bytes().any(|b| b == b'\r' || b == b'\n') {
@@ -429,7 +800,7 @@ fn is_test_ok(line: &str) -> bool {
         return false;
     }
     // Only check the ignored regex if the line even contains " ... ignored".
-    !mid.contains(" ... ignored") || !CARGO_TEST_IGNORED.is_match(line)
+    !mid.contains(" ... ignored") || !is_cargo_test_ignored(line)
 }
 
 #[inline]
@@ -545,18 +916,16 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             for raw in lines() {
                 let line = strip(raw);
                 if line.contains(" RERUN") {
-                    if let Some(id) = PYTEST_RERUN
-                        .captures(line)
-                        .or_else(|| XDIST_RERUN.captures(line))
-                        .and_then(|c| c.get(1))
+                    if let Some(id) =
+                        parse_pytest_rerun(line).or_else(|| parse_xdist_status(line, "RERUN"))
                     {
-                        rerun.insert(id.as_str());
+                        rerun.insert(id);
                     }
                 } else if line.starts_with("[gw")
                     && line.contains("] PASSED ")
-                    && let Some(id) = XDIST_PASS.captures(line).and_then(|c| c.get(1))
+                    && let Some(id) = parse_xdist_status(line, "PASSED")
                 {
-                    *passed.entry(id.as_str()).or_default() += 1;
+                    *passed.entry(id).or_default() += 1;
                 }
             }
             if !rerun.is_empty() {
@@ -619,9 +988,9 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             }
         }
         if format == Format::Pip
-            && let Some(file) = PIP_METADATA.captures(line).and_then(|c| c.get(1))
+            && let Some(file) = parse_pip_metadata(line)
         {
-            pip_metadata.insert(file.as_str());
+            pip_metadata.insert(file);
         }
         let drop_line = eligible
             && match format {
@@ -629,14 +998,12 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                     if let Some(id) = parse_pytest_pass(line) {
                         !rerun.contains(id)
                     } else if line.starts_with("[gw") && line.contains("] PASSED ") {
-                        XDIST_PASS
-                            .captures(line)
-                            .is_some_and(|c| !rerun.contains(&c[1]))
+                        parse_xdist_status(line, "PASSED").is_some_and(|id| !rerun.contains(id))
                     } else if !xdist_passed.is_empty()
                         && line.ends_with(' ')
                         && line.contains("::")
-                        && XDIST_START.captures(line).is_some_and(|c| {
-                            match xdist_passed.get_mut(&c[1]) {
+                        && parse_xdist_start(line).is_some_and(|id| {
+                            match xdist_passed.get_mut(id) {
                                 Some(left) if *left > 0 => {
                                     *left -= 1;
                                     true
@@ -647,7 +1014,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                     {
                         true
                     } else {
-                        line.contains("...") && PYTEST_DOTS.is_match(line)
+                        line.contains("...") && is_pytest_dots(line)
                     }
                 }
                 Format::Vitest => is_vitest_pass(line),
@@ -668,10 +1035,8 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                         && line.ends_with(')')
                 }
                 Format::Pip => {
-                    PIP_PROGRESS.is_match(line)
-                        || PIP_FILE
-                            .captures(line)
-                            .is_some_and(|c| pip_metadata.contains(&c[1]))
+                    is_pip_progress(line)
+                        || parse_pip_file(line).is_some_and(|file| pip_metadata.contains(file))
                 }
                 _ => false,
             };
@@ -685,18 +1050,22 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         if eligible
             && format == Format::Cargo
             && looks_like_cargo_progress(line)
-            && CARGO_PROGRESS.is_match(line)
+            && parse_cargo_progress(line).is_some()
         {
             let mut counts = [0usize; 2];
-            let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
-                match CARGO_PROGRESS.captures(strip(next)) {
-                    Some(status) => {
-                        counts[usize::from(&status[1] == "Checking")] += 1;
+            let (run, bytes) = run_at(
+                input,
+                pos,
+                i + 1,
+                policy,
+                |next| match parse_cargo_progress(strip(next)) {
+                    Some(is_checking) => {
+                        counts[usize::from(is_checking)] += 1;
                         true
                     }
                     None => false,
-                }
-            });
+                },
+            );
             if run >= 3 {
                 let detail: Vec<String> = ["Compiling", "Checking"]
                     .iter()
@@ -798,7 +1167,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         out.push_str(raw);
         if protected_section
             && format == Format::Cargo
-            && CARGO_RESULT_FAILED.is_match(line)
+            && is_cargo_result_failed(line)
             && before == ReportTail::Blank
         {
             protected_section = false;
@@ -1154,47 +1523,35 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
         }
         if is_test_ok(line) {
             block.as_mut()?.passed += 1;
-        } else if looks_like_cargo_progress(line) && CARGO_PROGRESS.is_match(line) {
+        } else if looks_like_cargo_progress(line) && parse_cargo_progress(line).is_some() {
             continue;
-        } else if line.trim_start_matches(' ').starts_with("Finished ")
-            && CARGO_FINISHED.is_match(line)
-        {
+        } else if is_cargo_finished(line) {
             kept.push_str(raw);
             kept_lines += 1;
-        } else if {
-            let t = line.trim_start_matches(' ');
-            t.starts_with("Running ") || t.starts_with("Doc-tests ")
-        } && CARGO_TEST_TARGET.is_match(line)
-        {
+        } else if is_cargo_test_target(line) {
             if block.is_some() || pending {
                 return None;
             }
             pending = true;
-        } else if line.starts_with("running ")
-            && let Some(c) = CARGO_RUNNING_TESTS.captures(line)
-        {
+        } else if let Some(expected) = parse_cargo_running_tests(line) {
             if block.is_some() {
                 return None;
             }
             pending = false;
             block = Some(TestBlock {
-                expected: c[1].parse().ok()?,
+                expected,
                 passed: 0,
                 ignored: 0,
                 ignored_lines: String::new(),
             });
-        } else if line.starts_with("test ")
-            && line.contains(" ... ignored")
-            && CARGO_TEST_IGNORED.is_match(line)
-        {
+        } else if is_cargo_test_ignored(line) {
             let open = block.as_mut()?;
             open.ignored += 1;
             open.ignored_lines.push_str(raw);
             kept_lines += 1;
         } else {
-            let c = CARGO_RESULT_OK.captures(line)?;
+            let counts = parse_cargo_result_ok(line)?;
             let open = block.take()?;
-            let counts: Vec<usize> = (1..=4).map(|k| c[k].parse().ok()).collect::<Option<_>>()?;
             let (passed, ignored, measured) = (counts[0], counts[1], counts[2]);
             // Benchmarks are not part of `cargo test`, and no record can back a measured count.
             if measured != 0
@@ -2842,7 +3199,7 @@ mod fast_path_tests {
             "",
         ];
         for case in cases {
-            let expected = ok_re.is_match(case) && !CARGO_TEST_IGNORED.is_match(case);
+            let expected = ok_re.is_match(case) && !is_cargo_test_ignored(case);
             assert_eq!(is_test_ok(case), expected, "case={case:?}");
         }
     }
@@ -3160,6 +3517,174 @@ mod fast_path_tests {
                 after_at.is_some_and(is_dotnet_library_after_at),
                 dotnet_lib.is_match(case),
                 "dotnet {case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn zero_regex_pytest_cargo_pip_parsers_match_reference_regexes() {
+        let re_pytest_rerun = Regex::new(r"^([^\r\n]+::[^\r\n]+) RERUN(?: +\[ *\d+%\])?$").unwrap();
+        let re_pytest_dots = Regex::new(r"^(?:[^\s]+\.py +)?\.{3,}(?: +\[ *\d+%\])?$").unwrap();
+        let re_xdist_pass =
+            Regex::new(r"^\[gw\d+\] \[ *\d+%\] PASSED ([^\s][^\r\n]*::[^\r\n]*?) ?$").unwrap();
+        let re_xdist_rerun =
+            Regex::new(r"^\[gw\d+\] \[ *\d+%\] RERUN ([^\s][^\r\n]*::[^\r\n]*?) ?$").unwrap();
+        let re_xdist_start = Regex::new(r"^([^\s\[][^\r\n]*::[^\r\n]*[^\s]) $").unwrap();
+        let re_cargo_progress =
+            Regex::new(r"^ *(Compiling|Checking) [^\s]+ v[0-9][^\s]*(?: \([^\r\n]+\))?$").unwrap();
+        let re_cargo_result_ok = Regex::new(r"^test result: ok\. (\d+) passed; 0 failed; (\d+) ignored; (\d+) measured; (\d+) filtered out; finished in \d+(?:\.\d+)?s$").unwrap();
+        let re_cargo_ignored =
+            Regex::new(r"^test [^\r\n]+ \.\.\. ignored(?:, [^\r\n]*)?$").unwrap();
+        let re_cargo_running = Regex::new(r"^running (\d+) tests?$").unwrap();
+        let re_cargo_target = Regex::new(r"^ *(?:Running (?:unittests )?[^\s]+ \([^\r\n]+\)|Running [^\s]*target[/\\][^\s]+|Doc-tests [^\s]+)$").unwrap();
+        let re_cargo_failed = Regex::new(r"^test result: FAILED\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out(?:; finished in \d+(?:\.\d+)?s)?$").unwrap();
+        let re_cargo_finished = Regex::new(r"^ *Finished [^\r\n]+$").unwrap();
+        let re_pip_progress = Regex::new(
+            r"^ +[━╸╺\-]+ [\d.]+/[\d.]+ [kMGT]?i?B [\d.]+ [kMGT]?i?B/s(?: +(?:eta +)?[\d:]+)?$",
+        )
+        .unwrap();
+        let re_pip_metadata =
+            Regex::new(r"^  (?:Downloading|Using cached) ([^\s]+)\.metadata(?: \([^()]*\))?$")
+                .unwrap();
+        let re_pip_file =
+            Regex::new(r"^(?:Downloading|Using cached) ([^\s]+) \([^()]*\)$").unwrap();
+
+        let cases = [
+            "",
+            "tests/a.py::test_x RERUN",
+            "tests/a.py::test_x RERUN [ 50%]",
+            "::test_x RERUN",
+            "tests/a.py ... [ 10%]",
+            "....",
+            "..",
+            "[gw0] [ 50%] PASSED tests/a.py::test_x ",
+            "[gw12] [100%] PASSED tests/a.py::test_x",
+            "[gw0] [ 50%] RERUN tests/a.py::test_x ",
+            "tests/a.py::test_x ",
+            "[gw0]::test_x ",
+            "   Compiling serde v1.0.210",
+            "    Checking nikyu-core v0.1.1 (/work/crates/core)",
+            "   Compiling bad vxyz",
+            "test result: ok. 49 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.04s",
+            "test result: ok. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1s",
+            "test foo::bar ... ignored",
+            "test foo::bar ... ignored, slow",
+            "test  ... ignored",
+            "running 1 test",
+            "running 42 tests",
+            "running 0 tests",
+            "     Running unittests src/lib.rs (target/debug/deps/foo-123)",
+            "     Running target/debug/deps/foo-123",
+            "   Doc-tests nikyu_core",
+            "test result: FAILED. 10 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.2s",
+            "test result: FAILED. 10 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out",
+            "    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.23s",
+            "   ━━━━━━ 64.9/64.9 kB 12.4 MB/s eta 0:00:00",
+            "   ------ 1.0/2.0 MiB 500 KiB/s 0:01",
+            "  Downloading req-1.0.whl.metadata (4.6 kB)",
+            "  Using cached urllib3-2.2.whl.metadata",
+            "Downloading req-1.0.whl (64 kB)",
+            "Using cached urllib3-2.2.whl (126 kB)",
+        ];
+
+        for s in cases {
+            assert_eq!(
+                parse_pytest_rerun(s),
+                re_pytest_rerun
+                    .captures(s)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                "pytest_rerun: {s:?}"
+            );
+            assert_eq!(
+                is_pytest_dots(s),
+                re_pytest_dots.is_match(s),
+                "pytest_dots: {s:?}"
+            );
+            assert_eq!(
+                parse_xdist_status(s, "PASSED"),
+                re_xdist_pass
+                    .captures(s)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                "xdist_pass: {s:?}"
+            );
+            assert_eq!(
+                parse_xdist_status(s, "RERUN"),
+                re_xdist_rerun
+                    .captures(s)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                "xdist_rerun: {s:?}"
+            );
+            assert_eq!(
+                parse_xdist_start(s),
+                re_xdist_start
+                    .captures(s)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                "xdist_start: {s:?}"
+            );
+            assert_eq!(
+                parse_cargo_progress(s),
+                re_cargo_progress.captures(s).map(|c| &c[1] == "Checking"),
+                "cargo_progress: {s:?}"
+            );
+            assert_eq!(
+                parse_cargo_result_ok(s),
+                re_cargo_result_ok.captures(s).map(|c| [
+                    c[1].parse().unwrap(),
+                    c[2].parse().unwrap(),
+                    c[3].parse().unwrap(),
+                    c[4].parse().unwrap()
+                ]),
+                "cargo_result_ok: {s:?}"
+            );
+            assert_eq!(
+                is_cargo_test_ignored(s),
+                re_cargo_ignored.is_match(s),
+                "cargo_ignored: {s:?}"
+            );
+            assert_eq!(
+                parse_cargo_running_tests(s),
+                re_cargo_running.captures(s).map(|c| c[1].parse().unwrap()),
+                "cargo_running: {s:?}"
+            );
+            assert_eq!(
+                is_cargo_test_target(s),
+                re_cargo_target.is_match(s),
+                "cargo_target: {s:?}"
+            );
+            assert_eq!(
+                is_cargo_result_failed(s),
+                re_cargo_failed.is_match(s),
+                "cargo_failed: {s:?}"
+            );
+            assert_eq!(
+                is_cargo_finished(s),
+                re_cargo_finished.is_match(s),
+                "cargo_finished: {s:?}"
+            );
+            assert_eq!(
+                is_pip_progress(s),
+                re_pip_progress.is_match(s),
+                "pip_progress: {s:?}"
+            );
+            assert_eq!(
+                parse_pip_metadata(s),
+                re_pip_metadata
+                    .captures(s)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                "pip_metadata: {s:?}"
+            );
+            assert_eq!(
+                parse_pip_file(s),
+                re_pip_file
+                    .captures(s)
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str()),
+                "pip_file: {s:?}"
             );
         }
     }
