@@ -22,7 +22,7 @@ fn view(input: &str, format: Format) -> Compacted {
 }
 
 /// (fixture, format, least percentage of tokens that must be saved; 0 = output unchanged)
-const FIXTURES: [(&str, Format, usize); 49] = [
+const FIXTURES: [(&str, Format, usize); 52] = [
     ("pnpm/install-small.stdout.txt", Format::Pnpm, 40),
     ("pnpm/install-legacy-v12.stdout.txt", Format::Pnpm, 75),
     ("pnpm/install-legacy-v9.stdout.txt", Format::Pnpm, 60),
@@ -72,6 +72,9 @@ const FIXTURES: [(&str, Format, usize); 49] = [
     ("go-list/all.stdout.txt", Format::GoList, 60),
     ("go-list/small.stdout.txt", Format::GoList, 0),
     ("go-list/error.stderr.txt", Format::GoList, 0),
+    ("uv-tree/tree.stdout.txt", Format::UvTree, 35),
+    ("uv-tree/shallow.stdout.txt", Format::UvTree, 0),
+    ("uv-tree/error.stderr.txt", Format::UvTree, 0),
 ];
 
 #[test]

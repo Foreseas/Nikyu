@@ -1,0 +1,23 @@
+fonttools v4.65.0
+mammoth v1.11.0
+└── cobble v0.1.4
+markitdown v0.1.7
+├── beautifulsoup4 v4.15.0
+├── charset-normalizer v3.5.3
+├── defusedxml v0.7.1
+├── magika v0.6.3
+├── markdownify v1.2.4
+└── requests v2.34.2
+openpyxl v3.1.5
+└── et-xmlfile v2.0.0
+pandas v3.0.6
+├── numpy v2.5.5
+└── python-dateutil v4.0.0
+python-docx v1.2.0
+├── lxml v6.2.1
+└── typing-extensions v4.16.0
+python-pptx v1.0.2
+├── lxml v6.2.1
+├── pillow v13.0.0
+├── typing-extensions v4.16.0
+└── xlsxwriter v3.3.5

@@ -48,6 +48,7 @@ pub enum Format {
     PipList,
     PipFreeze,
     GoList,
+    UvTree,
 }
 
 impl Format {
@@ -82,6 +83,7 @@ impl Format {
         Self::PipList,
         Self::PipFreeze,
         Self::GoList,
+        Self::UvTree,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -116,6 +118,7 @@ impl Format {
             Self::PipList => "pip-list",
             Self::PipFreeze => "pip-freeze",
             Self::GoList => "go-list",
+            Self::UvTree => "uv-tree",
         }
     }
 

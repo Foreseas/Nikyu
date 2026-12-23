@@ -626,6 +626,9 @@ fn detect_command(args: &[OsString]) -> Format {
     if is_pip_freeze(&name, &rest) {
         return Format::PipFreeze;
     }
+    if is_uv_tree(&name, &rest) {
+        return Format::UvTree;
+    }
     if runs_python_module(&name, &rest, "mypy") {
         return if mypy_prints_text(&rest) {
             Format::Mypy
@@ -1324,6 +1327,71 @@ fn is_pip_freeze(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
     }
     false
 }
+/// Whether `uv tree` / `uv pip tree` arguments keep the default dependency tree
+/// (`-d`/`--depth`, `--invert`, `--outdated`, `--show-sizes`, and help/version
+/// flags stay raw).
+fn uv_tree_is_default_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
+    for arg in args.iter().map(AsRef::as_ref) {
+        if matches!(
+            arg,
+            "-d" | "--depth"
+                | "--invert"
+                | "--outdated"
+                | "--show-sizes"
+                | "-h"
+                | "--help"
+                | "-V"
+                | "--version"
+        ) || arg.starts_with("--depth=")
+        {
+            return false;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].bytes().any(|b| matches!(b, b'd' | b'h' | b'V'))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `uv tree` or `uv pip tree` in default view.
+fn is_uv_tree(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    if name != "uv" {
+        return false;
+    }
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_ref();
+        if matches!(
+            arg,
+            "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if arg == "tree" {
+            return uv_tree_is_default_view(&rest[i + 1..]);
+        }
+        if arg == "pip" {
+            let after_pip = &rest[i + 1..];
+            if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
+                && after_pip[pos].as_ref() == "tree"
+            {
+                return uv_tree_is_default_view(&after_pip[pos + 1..]);
+            }
+        }
+        break;
+    }
+    false
+}
+
 /// The Git format for a Git command: `status`, `diff`, and `log` or `show`
 /// after global options such as `-C path` or `--no-pager`. Word diffs have no
 /// line markers and keep raw passthrough.
@@ -3403,6 +3471,35 @@ mod tests {
             (&["go", "list", "--help"], Format::Raw),
             (&["go", "-C", "", "list", "-m", "all"], Format::Raw),
         ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn detects_uv_tree_and_uv_pip_tree_with_wrappers_and_guards() {
+        let cases: &[(&[&str], Format)] = &[
+            (&["uv", "tree"], Format::UvTree),
+            (&["uv", "pip", "tree"], Format::UvTree),
+            (&["uv", "pip", "tree", "--system"], Format::UvTree),
+            (&["uv", "--directory", "app", "tree"], Format::UvTree),
+            (&["uv", "-C", "app", "pip", "tree"], Format::UvTree),
+            (
+                &["env", "CI=1", "uv", "pip", "tree", "--system"],
+                Format::UvTree,
+            ),
+            (&["sh", "-c", "uv tree"], Format::UvTree),
+            (&["timeout", "30", "uv", "pip", "tree"], Format::UvTree),
+            (&["uv", "tree", "-d", "1"], Format::Raw),
+            (&["uv", "tree", "--depth", "2"], Format::Raw),
+            (&["uv", "tree", "--depth=1"], Format::Raw),
+            (&["uv", "tree", "-d1"], Format::Raw),
+            (&["uv", "pip", "tree", "--invert"], Format::Raw),
+            (&["uv", "tree", "--outdated"], Format::Raw),
+            (&["uv", "tree", "--show-sizes"], Format::Raw),
+            (&["uv", "tree", "-h"], Format::Raw),
+            (&["uv", "pip", "tree", "--help"], Format::Raw),
+        ];
+        for &(command, expected) in cases {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
     }

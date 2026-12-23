@@ -1,0 +1,1 @@
+error: No virtual environment or system Python installation found for path `/no/such/python`; run `uv venv` to create an environment

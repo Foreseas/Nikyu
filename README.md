@@ -21,7 +21,7 @@ Prebuilt global installers (`scripts/install.sh` for Linux/macOS, `scripts/insta
 Nikyu wraps a command (or compacts a file or stdin) and drops only what a model rarely needs: passing tests, progress noise, repeated records, JSON whitespace. Distinct failures, warnings and protected lines stay. Everything it removes is stored locally under a handle, so nothing is lost. A compacted output starts with a marker such as `[nikyu: 140 lines omitted; original=HANDLE; use nikyu read]`; when nothing is omitted, the output is the original, unchanged.
 
 - **Measured** with exact `o200k_base` token counts on 19 agent-style tasks: 33.1% fewer tokens (52,594 to 35,179), median 13.8%, with every checklist item still answered ([evaluation](docs/EVALUATION.md)).
-- **Where it helps:** `cargo test` / `build` (up to 67%), `pytest` with many passing tests (79%), `npm` at http log level (98%), `pip` (26%), `pip list` / `pip freeze` / `uv pip` (49-76%), `go list -m all` (64%), `git log` / `diff` (9-18%), deep stack traces (32%). Other output, such as compiler errors or minified JSON, passes through byte for byte.
+- **Where it helps:** `cargo test` / `build` (up to 67%), `pytest` with many passing tests (79%), `npm` at http log level (98%), `pip` (26%), `pip list` / `pip freeze` / `uv pip` (49-76%), `go list -m all` (64%), `uv tree` / `uv pip tree` (40%), `git log` / `diff` (9-18%), deep stack traces (32%). Other output, such as compiler errors or minified JSON, passes through byte for byte.
 - **Not lossless:** a summary can drop detail you later need. Recovery is byte-exact and checked by SHA-256, but each `nikyu read` costs tokens. Counts cover tool-output text only, not an API bill.
 
 ## Commands

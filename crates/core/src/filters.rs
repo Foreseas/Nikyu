@@ -902,6 +902,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::PipList => return Some(pip_list_view(input, policy)),
         Format::PipFreeze => return Some(pip_freeze_view(input, policy)),
         Format::GoList => return Some(go_list_view(input, policy)),
+        Format::UvTree => return Some(uv_tree_view(input, policy)),
         _ => {}
     }
     let view = line_view(input, format, policy);
@@ -4203,5 +4204,69 @@ mod fast_path_tests {
                 "rust_library_path: {s:?}"
             );
         }
+    }
+}
+
+fn strip_uv_tree_connector(s: &str) -> Option<&str> {
+    s.strip_prefix("├── ").or_else(|| s.strip_prefix("└── "))
+}
+
+/// True for a depth-1 `uv tree` / `uv pip tree` line (a direct dependency at column 0).
+fn is_uv_tree_depth1(line: &str) -> bool {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    strip_uv_tree_connector(trimmed).is_some()
+}
+
+/// Returns the node payload after the tree connector for a depth >= 2
+/// `uv tree` / `uv pip tree` line (4-column UTF-8 box-drawing indents).
+fn uv_tree_deep_payload(line: &str) -> Option<&str> {
+    let mut rest = line.trim_end_matches(['\r', '\n']);
+    let mut indents = 0usize;
+    while let Some(next) = rest
+        .strip_prefix("│   ")
+        .or_else(|| rest.strip_prefix("    "))
+    {
+        rest = next;
+        indents += 1;
+    }
+    if indents >= 1 {
+        strip_uv_tree_connector(rest)
+    } else {
+        None
+    }
+}
+
+/// `uv tree` / `uv pip tree`: keep root packages, direct (depth-1) dependencies,
+/// `--keep` lines, legend/environment lines, and warnings/errors; omit clean
+/// transitive dependency lines at depth >= 2 in O(1) extra memory. Shallow trees
+/// (`--depth 1`) and error output pass through unchanged.
+fn uv_tree_view(input: &str, policy: &Policy) -> (String, usize) {
+    let mut out = String::with_capacity(input.len());
+    let mut omitted = 0usize;
+    let mut in_tree = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if is_uv_tree_depth1(line) {
+            in_tree = true;
+            out.push_str(line);
+        } else if in_tree && let Some(payload) = uv_tree_deep_payload(line) {
+            if policy.protects(idx + 1, line)
+                || payload.starts_with("error:")
+                || payload.starts_with("warning:")
+            {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            in_tree = false;
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
     }
 }
