@@ -366,7 +366,7 @@ fn check_output_destination(dest: &Path, force: bool) -> Result<()> {
     }
 }
 
-fn write_output_atomically<F>(dest: &Path, force: bool, write_fn: F) -> Result<u64>
+pub(crate) fn write_output_atomically<F>(dest: &Path, force: bool, write_fn: F) -> Result<u64>
 where
     F: FnOnce(&mut std::fs::File) -> Result<u64>,
 {

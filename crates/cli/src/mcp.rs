@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 const MAX_MESSAGE: usize = 1024 * 1024;
@@ -75,6 +75,15 @@ struct DoctorArgs {}
 #[serde(deny_unknown_fields)]
 struct CountArgs {
     text: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportArgs {
+    handle: String,
+    path: String,
+    #[serde(default)]
+    overwrite: bool,
 }
 
 #[derive(Deserialize)]
@@ -160,7 +169,9 @@ fn tools() -> Value {
         {"name":"nikyu_doctor","description":"Run read-only local diagnostics for this Nikyu server and store (version, transform_version, store path, session, tokenizer, formats, limits).",
          "inputSchema":{"type":"object","properties":{},"additionalProperties":false}},
         {"name":"nikyu_count","description":"Count local o200k_base tokens, bytes, and lines for a UTF-8 text string without writing to the store.",
-         "inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}}
+         "inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false}},
+        {"name":"nikyu_export","description":"Stream an archived original (including payloads > 1 MiB) atomically to a file strictly within the configured MCP root without flooding context.",
+         "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"overwrite":{"type":"boolean","default":false}},"required":["handle","path"],"additionalProperties":false}}
     ]})
 }
 
@@ -529,6 +540,22 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                 "encoding": "o200k_base",
             }))?
         }
+        "nikyu_export" => {
+            let args: ExportArgs = serde_json::from_value(args)?;
+            ensure!(!args.handle.is_empty(), "handle must not be empty");
+            let dest = resolve_export_destination(ctx, root, &args.path, args.overwrite)?;
+            let store = ctx.open_store()?;
+            let bytes = crate::write_output_atomically(&dest, args.overwrite, |file| {
+                store
+                    .export_to_writer(&args.handle, file)
+                    .map_err(|e| explain_busy(e, "export incomplete; retry the tool call"))
+            })?;
+            serde_json::to_string(&json!({
+                "handle": args.handle,
+                "path": dest.display().to_string(),
+                "bytes": bytes,
+            }))?
+        }
         _ => bail!("unknown tool"),
     };
     ensure!(
@@ -536,6 +563,80 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
         "result exceeds 128 KiB; request a smaller line range"
     );
     Ok(text)
+}
+
+fn resolve_export_destination(
+    ctx: &Context,
+    root: &Path,
+    raw_path: &str,
+    overwrite: bool,
+) -> Result<PathBuf> {
+    ensure!(!raw_path.is_empty(), "export path must not be empty");
+    ensure!(
+        !raw_path.as_bytes().contains(&0),
+        "export path must not contain NUL bytes"
+    );
+    let requested = Path::new(raw_path);
+    ensure!(
+        !requested
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "path traversal ('..') is not allowed"
+    );
+    let candidate = if requested.is_absolute() {
+        requested.to_path_buf()
+    } else {
+        root.join(requested)
+    };
+    let file_name = candidate
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("export path must name a file"))?;
+    let parent = candidate
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("export path has no parent directory"))?;
+    let canon_parent = parent
+        .canonicalize()
+        .context("destination parent directory does not exist or is not accessible")?;
+    ensure!(
+        canon_parent.is_dir(),
+        "destination parent is not a directory"
+    );
+    ensure!(
+        canon_parent.starts_with(root),
+        "destination is outside the configured MCP root"
+    );
+    let dest = canon_parent.join(file_name);
+    let relative = dest
+        .strip_prefix(root)
+        .context("destination is outside the configured MCP root")?;
+    ensure!(
+        !relative
+            .components()
+            .any(|c| c.as_os_str() == ".git" || c.as_os_str() == ".nikyu"),
+        "internal repository/store paths are not writable"
+    );
+    if let Ok(store) = ctx.store.canonicalize() {
+        ensure!(
+            !dest.starts_with(&store),
+            "store files cannot be overwritten"
+        );
+    }
+    match fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to write to symlink destination");
+            }
+            if meta.is_dir() {
+                bail!("destination is a directory");
+            }
+            if !overwrite {
+                bail!("destination file already exists (set overwrite=true to replace)");
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err).context("inspecting export destination"),
+    }
+    Ok(dest)
 }
 
 fn error(id: Value, code: i64, message: &str) -> Value {
@@ -606,6 +707,7 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
                     | "nikyu_prune"
                     | "nikyu_doctor"
                     | "nikyu_count"
+                    | "nikyu_export"
             ) {
                 return Some(error(id, -32602, "unknown tool"));
             }
@@ -1814,7 +1916,7 @@ line7
         let root_path = root.path().canonicalize().unwrap();
         let mut init = true;
 
-        // tools/list advertises all 9 tools including nikyu_verify, nikyu_prune, nikyu_doctor, and nikyu_count
+        // tools/list advertises all 10 tools
         let listed = dispatch(
             &ctx,
             &root_path,
@@ -1823,7 +1925,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         let verify_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_verify")
@@ -2040,7 +2142,7 @@ line7
         let root_path = root.path().canonicalize().unwrap();
         let mut init = true;
 
-        // tools/list advertises 9 tools including nikyu_doctor and nikyu_count
+        // tools/list advertises 10 tools including nikyu_doctor, nikyu_count, and nikyu_export
         let listed = dispatch(
             &ctx,
             &root_path,
@@ -2049,7 +2151,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 10);
         let doctor_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_doctor")
@@ -2154,5 +2256,300 @@ line7
             .unwrap();
             assert_eq!(r["result"]["isError"], true);
         }
+    }
+
+    #[test]
+    fn mcp_export_streams_large_payload_enforces_confinement_and_atomicity() {
+        let outer = tempfile::tempdir().unwrap();
+        let root_dir = outer.path().join("workspace");
+        let outside_dir = outer.path().join("outside");
+        let store_dir = outer.path().join("store");
+        fs::create_dir_all(root_dir.join("exports")).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+        let root_path = root_dir.canonicalize().unwrap();
+
+        let ctx = Context {
+            store: store_dir.clone(),
+            session: "export-session".into(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 32 * 1024 * 1024,
+            lock_timeout: nikyu_store::DEFAULT_LOCK_TIMEOUT,
+        };
+
+        // Store a > 1 MiB payload (~1.2 MiB) directly in the session store
+        let mut big_payload = String::with_capacity(1_250_000);
+        for i in 0..25_000 {
+            if i == 0 || i == 24_999 {
+                big_payload.push_str(&format!(
+                    "2026-12-23T04:00:00Z ERROR checkpoint={i:05} payload=abcdefghij\n"
+                ));
+            } else {
+                big_payload.push_str(
+                    "2026-12-23T04:00:00Z INFO worker=steady status=ok payload=abcdefghij\n",
+                );
+            }
+        }
+        assert!(big_payload.len() > 1024 * 1024);
+
+        let store = ctx.open_store().unwrap();
+        let handle = nikyu_store::handle();
+        let compacted = nikyu_core::compact(
+            &big_payload,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &handle,
+            &Policy::default(),
+        );
+        assert!(compacted.report.changed);
+        store.record(&handle, &big_payload, &compacted).unwrap();
+
+        let mut init = true;
+
+        // 1. tools/list advertises 10 tools including nikyu_export
+        let listed = dispatch(
+            &ctx,
+            &root_path,
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = listed["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 10);
+        let export_tool = tools
+            .iter()
+            .find(|t| t["name"] == "nikyu_export")
+            .expect("nikyu_export listed");
+        assert_eq!(
+            export_tool["inputSchema"]["required"],
+            json!(["handle", "path"])
+        );
+        assert_eq!(export_tool["inputSchema"]["additionalProperties"], false);
+
+        // 2. Successful export of > 1 MiB payload to relative path inside root
+        let ok_resp = dispatch(
+            &ctx,
+            &root_path,
+            json!({
+                "jsonrpc":"2.0",
+                "id":2,
+                "method":"tools/call",
+                "params":{
+                    "name":"nikyu_export",
+                    "arguments":{"handle": handle, "path": "exports/full.log"}
+                }
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(ok_resp["result"]["isError"], false);
+        let ok_json: Value =
+            serde_json::from_str(ok_resp["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ok_json["handle"], handle);
+        assert_eq!(ok_json["bytes"], big_payload.len() as u64);
+        let exported_path = root_path.join("exports/full.log");
+        assert_eq!(ok_json["path"], exported_path.display().to_string());
+        assert_eq!(fs::read(&exported_path).unwrap(), big_payload.as_bytes());
+
+        // 3. overwrite: false (default) rejects overwriting existing file without modifying it
+        fs::write(&exported_path, b"keep-me").unwrap();
+        let no_overwrite = dispatch(
+            &ctx,
+            &root_path,
+            json!({
+                "jsonrpc":"2.0",
+                "id":3,
+                "method":"tools/call",
+                "params":{
+                    "name":"nikyu_export",
+                    "arguments":{"handle": handle, "path": "exports/full.log"}
+                }
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(no_overwrite["result"]["isError"], true);
+        assert_eq!(fs::read(&exported_path).unwrap(), b"keep-me");
+
+        // 4. overwrite: true atomically replaces existing file
+        let with_overwrite = dispatch(
+            &ctx,
+            &root_path,
+            json!({
+                "jsonrpc":"2.0",
+                "id":4,
+                "method":"tools/call",
+                "params":{
+                    "name":"nikyu_export",
+                    "arguments":{"handle": handle, "path": "exports/full.log", "overwrite": true}
+                }
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(with_overwrite["result"]["isError"], false);
+        assert_eq!(fs::read(&exported_path).unwrap(), big_payload.as_bytes());
+
+        // 5. Path traversal and outside-root absolute path are rejected
+        for (id, bad_path) in [
+            (5, "../outside/escape.log".to_string()),
+            (6, "exports/../../outside/escape.log".to_string()),
+            (7, outside_dir.join("escape.log").display().to_string()),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root_path,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "method":"tools/call",
+                    "params":{
+                        "name":"nikyu_export",
+                        "arguments":{"handle": handle, "path": bad_path}
+                    }
+                }),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
+        assert!(!outside_dir.join("escape.log").exists());
+
+        // 6. Symlink at destination path and symlink parent pointing outside root are rejected
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside_target = outside_dir.join("victim.txt");
+            fs::write(&outside_target, b"untouched").unwrap();
+            let sym_dest = root_path.join("exports/link.log");
+            symlink(&outside_target, &sym_dest).unwrap();
+
+            let sym_resp = dispatch(
+                &ctx,
+                &root_path,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":8,
+                    "method":"tools/call",
+                    "params":{
+                        "name":"nikyu_export",
+                        "arguments":{"handle": handle, "path": "exports/link.log", "overwrite": true}
+                    }
+                }),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(sym_resp["result"]["isError"], true);
+            assert_eq!(fs::read(&outside_target).unwrap(), b"untouched");
+
+            let sym_dir = root_path.join("link_dir");
+            symlink(&outside_dir, &sym_dir).unwrap();
+            let sym_dir_resp = dispatch(
+                &ctx,
+                &root_path,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":9,
+                    "method":"tools/call",
+                    "params":{
+                        "name":"nikyu_export",
+                        "arguments":{"handle": handle, "path": "link_dir/escape2.log"}
+                    }
+                }),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(sym_dir_resp["result"]["isError"], true);
+            assert!(!outside_dir.join("escape2.log").exists());
+        }
+
+        // 7. Unknown fields / wrong types -> isError: true; non-object arguments -> -32602
+        let non_obj = dispatch(
+            &ctx,
+            &root_path,
+            json!({
+                "jsonrpc":"2.0",
+                "id":10,
+                "method":"tools/call",
+                "params":{"name":"nikyu_export","arguments":"bad"}
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(non_obj["error"]["code"], -32602);
+
+        for (id, bad_args) in [
+            (
+                11,
+                json!({"handle": handle, "path": "exports/a.log", "extra": 1}),
+            ),
+            (12, json!({"handle": 123, "path": "exports/a.log"})),
+            (
+                13,
+                json!({"handle": handle, "path": "exports/a.log", "overwrite": "yes"}),
+            ),
+            (14, json!({"handle": handle})),
+        ] {
+            let r = dispatch(
+                &ctx,
+                &root_path,
+                json!({
+                    "jsonrpc":"2.0",
+                    "id":id,
+                    "method":"tools/call",
+                    "params":{"name":"nikyu_export","arguments":bad_args}
+                }),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(r["result"]["isError"], true);
+        }
+
+        // 8. Corrupt store payload (SHA-256 mismatch) leaves neither destination nor temp file behind
+        let corrupt_handle = nikyu_store::handle();
+        let corrupt_payload = "2026-12-23T04:00:00Z INFO steady heartbeat\n".repeat(40);
+        let corrupt_compacted = nikyu_core::compact(
+            &corrupt_payload,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &corrupt_handle,
+            &Policy::default(),
+        );
+        assert!(corrupt_compacted.report.changed);
+        store
+            .record(&corrupt_handle, &corrupt_payload, &corrupt_compacted)
+            .unwrap();
+        // Tamper with the archived original file in the store
+        let original_path = store_dir
+            .join("sessions")
+            .join("export-session")
+            .join(format!("{corrupt_handle}.txt"));
+        assert!(original_path.exists());
+        fs::write(&original_path, b"tampered-corrupt-data\n").unwrap();
+
+        let clean_dir = root_path.join("exports/corrupt_check");
+        fs::create_dir_all(&clean_dir).unwrap();
+        let corrupt_resp = dispatch(
+            &ctx,
+            &root_path,
+            json!({
+                "jsonrpc":"2.0",
+                "id":15,
+                "method":"tools/call",
+                "params":{
+                    "name":"nikyu_export",
+                    "arguments":{"handle": corrupt_handle, "path": "exports/corrupt_check/out.log"}
+                }
+            }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(corrupt_resp["result"]["isError"], true);
+        let leftovers: Vec<_> = fs::read_dir(&clean_dir).unwrap().collect();
+        assert!(
+            leftovers.is_empty(),
+            "corrupt export must leave neither destination nor temp files, found: {leftovers:?}"
+        );
     }
 }
