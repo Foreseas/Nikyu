@@ -31,7 +31,7 @@ Nikyu wraps a command (or compacts a file or stdin) and drops only what a model 
 | `nikyu run -- CMD...` | Run a command once, compact its output, keep the exit status (`--timeout-seconds`, exit 124 on timeout) |
 | `nikyu compact [FILE\|-]` | Compact a UTF-8 file or stdin (`--json` adds content and metrics) |
 | `nikyu read HANDLE` | Recover the exact original, optionally `--lines A:B`, `--head N`, `--tail N`, or `--grep PATTERN` |
-| `nikyu list` / `count` / `stats` / `prune` / `doctor` | List active handles, count tokens, show local savings, delete expired records, check the setup |
+| `nikyu info HANDLE` / `list` / `count` / `stats` / `prune` / `doctor` | Inspect handle metadata, list active handles, count tokens, show local savings, delete expired records, check the setup |
 | `nikyu mcp --root DIR` | Stdio MCP server confined to DIR: `nikyu_file`, `nikyu_read`, `nikyu_list`, `nikyu_stats` ([MCP](docs/MCP.md)) |
 | `nikyu completions SHELL` | Completion script for bash, zsh, fish, PowerShell or elvish |
 

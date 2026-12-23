@@ -15,6 +15,8 @@ pub struct GrepOptions {
     pub ignore_case: bool,
     /// Treat the pattern as a literal substring rather than a regular expression (`-F` / `--fixed-strings`).
     pub fixed_strings: bool,
+    /// Select non-matching lines (`-v` / `--invert-match`).
+    pub invert_match: bool,
     /// Number of context lines before and after each match (`-C` / `--context`).
     pub context: usize,
     /// Stop after matching at most this many lines (`--max-matches N`).
@@ -32,6 +34,7 @@ impl Default for GrepOptions {
         Self {
             ignore_case: false,
             fixed_strings: false,
+            invert_match: false,
             context: 0,
             max_matches: None,
             count_only: false,
@@ -252,12 +255,12 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
     }
 
     let use_literal = (options.fixed_strings || is_plain_literal(pattern)) && !options.ignore_case;
-    if use_literal && (options.context == 0 || options.count_only) {
+    if use_literal && !options.invert_match && (options.context == 0 || options.count_only) {
         return grep_literal_fast(text, pattern, options);
     }
 
     let matcher = if use_literal {
-        if pattern.contains('\n') || pattern.contains('\r') {
+        if !options.invert_match && (pattern.contains('\n') || pattern.contains('\r')) {
             return Ok(GrepOutput {
                 text: String::new(),
                 matches: 0,
@@ -285,7 +288,7 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
         let mut matches = 0usize;
         for raw_line in text.split_inclusive('\n') {
             let body = strip_line_ending(raw_line);
-            if matcher.is_match(body) {
+            if matcher.is_match(body) ^ options.invert_match {
                 matches += 1;
                 if options.max_matches == Some(matches) {
                     break;
@@ -309,7 +312,7 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
     for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
         let line_no = start.saturating_add(idx);
         let body = strip_line_ending(raw_line);
-        if !limit_reached && matcher.is_match(body) {
+        if !limit_reached && (matcher.is_match(body) ^ options.invert_match) {
             matches += 1;
             let first_to_emit = before.front().map_or(line_no, |&(n, _)| n);
             if options.context > 0 && last_emitted_line > 0 && first_to_emit > last_emitted_line + 1
@@ -619,5 +622,149 @@ mod tests {
         .unwrap();
         assert_eq!(res.matches, 2);
         assert_eq!(res.text, "10:foo foo\n12:foo baz foo\n");
+    }
+
+    #[test]
+    fn invert_match_works_with_regex_fixed_case_context_count_and_limits() {
+        let text = "INFO boot\nDEBUG noise\nWARN [a-z]+ disk\nINFO ready\nDEBUG tail\n";
+
+        // Basic regex invert
+        let inv = grep(
+            text,
+            "^DEBUG ",
+            GrepOptions {
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(inv.matches, 3);
+        assert_eq!(inv.text, "1:INFO boot\n3:WARN [a-z]+ disk\n4:INFO ready\n");
+
+        // Fixed strings + invert (metacharacters treated literally)
+        let fixed = grep(
+            text,
+            "[a-z]+",
+            GrepOptions {
+                fixed_strings: true,
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fixed.matches, 4);
+        assert!(!fixed.text.contains("WARN [a-z]+ disk"));
+
+        // Case-insensitive + invert
+        let icase = grep(
+            text,
+            "info|debug",
+            GrepOptions {
+                ignore_case: true,
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(icase.matches, 1);
+        assert_eq!(icase.text, "3:WARN [a-z]+ disk\n");
+
+        // Context hunks with inverted match: matching lines become '-' context, non-contiguous hunks get '--'
+        let hunk_text = "keep 1\ndrop a\ndrop b\ndrop c\ndrop d\nkeep 2\n";
+        let ctx = grep(
+            hunk_text,
+            "drop",
+            GrepOptions {
+                invert_match: true,
+                context: 1,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ctx.matches, 2);
+        assert_eq!(ctx.text, "1:keep 1\n2-drop a\n--\n5-drop d\n6:keep 2\n");
+
+        // count_only + max_matches + invert
+        let cnt = grep(
+            text,
+            "DEBUG",
+            GrepOptions {
+                invert_match: true,
+                count_only: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(cnt.matches, 3);
+        assert!(cnt.text.is_empty());
+
+        let capped = grep(
+            text,
+            "DEBUG",
+            GrepOptions {
+                invert_match: true,
+                max_matches: Some(2),
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(capped.matches, 2);
+        assert_eq!(capped.text, "1:INFO boot\n3:WARN [a-z]+ disk\n");
+    }
+
+    #[test]
+    fn invert_match_edge_cases_empty_all_match_none_match_and_newline_literal() {
+        // Empty input yields 0 matches even with invert_match
+        let empty = grep(
+            "",
+            "anything",
+            GrepOptions {
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(empty.matches, 0);
+        assert!(empty.text.is_empty());
+
+        // Every line matches pattern -> inverted returns 0
+        let all = grep(
+            "ok 1\nok 2\n",
+            "ok",
+            GrepOptions {
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(all.matches, 0);
+        assert!(all.text.is_empty());
+
+        // No line matches pattern -> inverted returns all lines
+        let none = grep(
+            "alpha\nbeta\n",
+            "zzz",
+            GrepOptions {
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(none.matches, 2);
+        assert_eq!(none.text, "1:alpha\n2:beta\n");
+
+        // Literal containing newline can never match a stripped line -> inverted selects all lines
+        let nl = grep(
+            "a\nb\n",
+            "a\nb",
+            GrepOptions {
+                fixed_strings: true,
+                invert_match: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(nl.matches, 2);
+        assert_eq!(nl.text, "1:a\n2:b\n");
     }
 }

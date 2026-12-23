@@ -2,8 +2,8 @@
 
 Run `nikyu mcp --root /absolute/project/path` in a host that supports stdio MCP. It exposes:
 
-- `nikyu_file`: read and compact a UTF-8 file before its contents enter model context, select a line range or leading/trailing lines (`head_lines`, `tail_lines`), or filter lines with a regular expression or literal substring (`grep`, `context`, `ignore_case`, `fixed_strings`, `max_matches`, `count_only`).
-- `nikyu_read`: retrieve exact original lines by handle, optionally bounded by line range, leading/trailing lines (`head_lines`, `tail_lines`), or filtered with a regular expression or literal substring (`grep`, `context`, `ignore_case`, `fixed_strings`, `max_matches`, `count_only`).
+- `nikyu_file`: read and compact a UTF-8 file before its contents enter model context, select a line range or leading/trailing lines (`head_lines`, `tail_lines`), or filter lines with a regular expression or literal substring (`grep`, `context`, `ignore_case`, `fixed_strings`, `invert_match`, `max_matches`, `count_only`).
+- `nikyu_read`: retrieve exact original lines by handle, optionally bounded by line range, leading/trailing lines (`head_lines`, `tail_lines`), or filtered with a regular expression or literal substring (`grep`, `context`, `ignore_case`, `fixed_strings`, `invert_match`, `max_matches`, `count_only`).
 - `nikyu_list`: list active handles in the current session, newest first, with size and format metadata (`limit`, default 20, `0` for all).
 - `nikyu_stats`: inspect local recorded output metrics.
 

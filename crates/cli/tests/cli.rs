@@ -1894,3 +1894,84 @@ fn read_grep_supports_fixed_strings_count_and_max_matches() {
         .unwrap();
     assert!(!bad.status.success());
 }
+
+#[test]
+fn read_grep_invert_match_and_info_and_doctor_json() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::new();
+    for _ in 0..45 {
+        input.push_str("INFO ok\n");
+    }
+    input.push_str("WARN low memory\nERROR crash\n");
+    let log_path = root.path().join("inv-info.log");
+    std::fs::write(&log_path, &input).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    let handle = parsed["source"].as_str().unwrap().to_owned();
+
+    // read --grep -v
+    let inv = nikyu(root.path())
+        .args(["read", &handle, "--grep", "INFO", "-v"])
+        .output()
+        .unwrap();
+    assert!(inv.status.success());
+    assert_eq!(
+        String::from_utf8(inv.stdout).unwrap(),
+        "46:WARN low memory\n47:ERROR crash\n"
+    );
+
+    // read --grep --invert-match -c
+    let inv_count = nikyu(root.path())
+        .args(["read", &handle, "--grep", "INFO", "--invert-match", "-c"])
+        .output()
+        .unwrap();
+    assert!(inv_count.status.success());
+    assert_eq!(String::from_utf8(inv_count.stdout).unwrap(), "2\n");
+
+    // nikyu info <handle> (text)
+    let info_txt = nikyu(root.path()).args(["info", &handle]).output().unwrap();
+    assert!(info_txt.status.success());
+    let info_str = String::from_utf8(info_txt.stdout).unwrap();
+    assert!(info_str.contains(&format!("Handle: {handle}")));
+    assert!(info_str.contains("Status: active"));
+    assert!(info_str.contains("47 lines"));
+    assert!(info_str.contains("SHA-256:"));
+
+    // nikyu info <handle> --json
+    let info_json = nikyu(root.path())
+        .args(["info", &handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let info_val: serde_json::Value = serde_json::from_slice(&info_json.stdout).unwrap();
+    assert_eq!(info_val["handle"], handle);
+    assert_eq!(info_val["status"], "active");
+    assert_eq!(info_val["source_lines"], 47);
+    assert_eq!(info_val["original_bytes"], input.len());
+    assert_eq!(info_val["format"], "logs");
+    assert_eq!(info_val["archived"], true);
+    assert_eq!(info_val["source_present"], true);
+
+    // nikyu doctor --json
+    let doc_json = nikyu(root.path())
+        .args(["doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(doc_json.status.success());
+    let doc_val: serde_json::Value = serde_json::from_slice(&doc_json.stdout).unwrap();
+    assert_eq!(doc_val["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(doc_val["network"], false);
+    assert_eq!(doc_val["telemetry"], false);
+    assert!(doc_val["formats"].as_array().is_some_and(|a| !a.is_empty()));
+}

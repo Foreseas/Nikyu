@@ -101,6 +101,9 @@ enum Commands {
         /// Treat --grep as a literal substring rather than a regular expression.
         #[arg(short = 'F', long, requires = "grep")]
         fixed_strings: bool,
+        /// Select non-matching lines for --grep.
+        #[arg(short = 'v', long, requires = "grep")]
+        invert_match: bool,
         /// Print only the count of matching lines for --grep.
         #[arg(short = 'c', long, requires = "grep")]
         count: bool,
@@ -114,6 +117,13 @@ enum Commands {
     Count {
         #[arg(default_value = "-")]
         input: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show metadata for one stored handle without dumping its payload.
+    Info {
+        handle: String,
+        /// Emit metadata as JSON.
         #[arg(long)]
         json: bool,
     },
@@ -134,7 +144,11 @@ enum Commands {
     /// Delete only expired records in the selected session.
     Prune,
     /// Check store access, selected encoding, and supported capabilities.
-    Doctor,
+    Doctor {
+        /// Emit diagnostics as JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a completion script for a shell (bash, zsh, fish, powershell, elvish).
     Completions {
         #[arg(value_enum)]
@@ -360,6 +374,7 @@ fn execute(cli: Cli) -> Result<i32> {
             context,
             ignore_case,
             fixed_strings,
+            invert_match,
             count,
             max_matches,
             max_bytes,
@@ -417,6 +432,7 @@ fn execute(cli: Cli) -> Result<i32> {
                     nikyu_core::GrepOptions {
                         ignore_case,
                         fixed_strings,
+                        invert_match,
                         context: context.unwrap_or(0),
                         max_matches,
                         count_only: count,
@@ -460,6 +476,57 @@ fn execute(cli: Cli) -> Result<i32> {
                     "{count} text tokens ({:?}, {})",
                     ctx.tokenizer,
                     ctx.tokenizer.count_kind()
+                )?;
+            }
+        }
+        Commands::Info { handle, json } => {
+            let info = ctx
+                .open_store()?
+                .info(&handle)
+                .map_err(|e| explain_busy(e, "handle metadata unavailable; retry"))?;
+            if json {
+                out!("{}", serde_json::to_string(&info)?)?;
+            } else {
+                out!("Handle: {}", info.handle)?;
+                out!("Status: {}", info.status)?;
+                out!(
+                    "Format: {} | Changed: {}",
+                    info.format.as_str(),
+                    info.changed
+                )?;
+                out!(
+                    "Archived: {} | Source present: {}",
+                    if info.archived { "yes" } else { "no" },
+                    if info.source_present { "yes" } else { "no" }
+                )?;
+                if let Some(lines) = info.source_lines {
+                    out!(
+                        "Original: {} bytes ({lines} lines) | Emitted: {} bytes | Omitted lines: {}",
+                        info.original_bytes,
+                        info.emitted_bytes,
+                        info.omitted_lines
+                    )?;
+                } else {
+                    out!(
+                        "Original: {} bytes | Emitted: {} bytes | Omitted lines: {}",
+                        info.original_bytes,
+                        info.emitted_bytes,
+                        info.omitted_lines
+                    )?;
+                }
+                out!(
+                    "Tokens ({:?}/{}): {} -> {} ({} saved)",
+                    info.tokenizer,
+                    info.count_kind,
+                    info.original_tokens,
+                    info.emitted_tokens,
+                    info.saved_tokens
+                )?;
+                out!("SHA-256: {}", info.sha256)?;
+                out!(
+                    "Created: {} | Expires: {}",
+                    info.created_at,
+                    info.expires_at
                 )?;
             }
         }
@@ -541,27 +608,45 @@ fn execute(cli: Cli) -> Result<i32> {
                 .map_err(|e| explain_busy(e, "nothing pruned; retry"))?;
             out!("Removed {removed} expired records.")?;
         }
-        Commands::Doctor => {
+        Commands::Doctor { json } => {
             ctx.open_store()?
                 .stats()
                 .map_err(|e| explain_busy(e, "store check incomplete; retry"))?;
-            out!("Nikyu {}", env!("CARGO_PKG_VERSION"))?;
-            out!("Store: {} | Session: {}", ctx.store.display(), ctx.session)?;
-            out!(
-                "Encoding: {:?} ({})",
-                ctx.tokenizer,
-                ctx.tokenizer.count_kind()
-            )?;
-            out!("Formats: {}", Format::all_names().join(", "))?;
-            out!("MCP: confined file access and recovery, no command execution")?;
-            out!(
-                "Originals: local, expires after {} seconds; session quota {} bytes",
-                ctx.ttl,
-                ctx.quota
-            )?;
-            out!(
-                "No network requests or telemetry. Host permissions still govern command execution."
-            )?;
+            if json {
+                out!(
+                    "{}",
+                    serde_json::json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "store": ctx.store,
+                        "session": ctx.session,
+                        "tokenizer": ctx.tokenizer,
+                        "count_kind": ctx.tokenizer.count_kind(),
+                        "formats": Format::all_names(),
+                        "ttl_seconds": ctx.ttl,
+                        "quota_bytes": ctx.quota,
+                        "network": false,
+                        "telemetry": false,
+                    })
+                )?;
+            } else {
+                out!("Nikyu {}", env!("CARGO_PKG_VERSION"))?;
+                out!("Store: {} | Session: {}", ctx.store.display(), ctx.session)?;
+                out!(
+                    "Encoding: {:?} ({})",
+                    ctx.tokenizer,
+                    ctx.tokenizer.count_kind()
+                )?;
+                out!("Formats: {}", Format::all_names().join(", "))?;
+                out!("MCP: confined file access and recovery, no command execution")?;
+                out!(
+                    "Originals: local, expires after {} seconds; session quota {} bytes",
+                    ctx.ttl,
+                    ctx.quota
+                )?;
+                out!(
+                    "No network requests or telemetry. Host permissions still govern command execution."
+                )?;
+            }
         }
         Commands::Completions { shell } => {
             let mut script = Vec::new();

@@ -6,6 +6,9 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- `nikyu read --grep` supports `-v`/`--invert-match` (and MCP `nikyu_read` / `nikyu_file` support `invert_match`) via `GrepOptions::invert_match` in `nikyu-core`.
+- `nikyu info HANDLE [--json]` (backed by `Store::info`) inspects metadata for a single stored handle (status, line count, SHA-256, bytes, tokens, timestamps) without loading the payload body into context, and `nikyu doctor --json` emits machine-readable diagnostics.
+
 - `nikyu read --grep` supports `-F`/`--fixed-strings`, `-c`/`--count`, and `--max-matches N` (and MCP `nikyu_read` / `nikyu_file` support `fixed_strings`, `count_only`, and `max_matches`), backed by a zero-regex whole-buffer literal fast path in `nikyu_core::grep`.
 
 - `nikyu read --head N` / `--tail N` and MCP `nikyu_read` / `nikyu_file` `head_lines` / `tail_lines` parameters for streaming, memory-bounded recovery of leading or trailing lines with original 1-based line numbers (combinable with `grep`, verifying SHA-256 on stored handles).

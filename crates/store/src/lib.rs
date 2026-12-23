@@ -89,6 +89,30 @@ pub struct Record {
     pub report: Report,
 }
 
+/// Detailed metadata for one stored handle, returned by [`Store::info`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HandleInfo {
+    pub handle: String,
+    pub status: String,
+    pub created_at: u64,
+    pub expires_at: u64,
+    pub sha256: String,
+    pub archived: bool,
+    pub source_present: bool,
+    pub source_lines: Option<usize>,
+    pub format: nikyu_core::Format,
+    pub tokenizer: nikyu_core::Tokenizer,
+    pub count_kind: String,
+    pub changed: bool,
+    pub reason: String,
+    pub original_bytes: usize,
+    pub emitted_bytes: usize,
+    pub original_tokens: usize,
+    pub emitted_tokens: usize,
+    pub saved_tokens: usize,
+    pub omitted_lines: usize,
+}
+
 /// Summary of an active record in the session store, returned by [`Store::list`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct StoredEntry {
@@ -194,6 +218,35 @@ fn regular_file(path: &Path) -> Result<()> {
         "refusing non-regular store file"
     );
     Ok(())
+}
+
+/// Count lines in a regular source file using a fixed buffer without loading
+/// the payload into memory. Matches `str::split_inclusive('\n').count()`.
+fn count_file_lines(path: &Path) -> Result<usize> {
+    let file = File::open(path)?;
+    let mut reader = file.take(MAX_SOURCE_BYTES + 1);
+    let mut buf = [0u8; 8192];
+    let mut total_bytes = 0u64;
+    let mut newlines = 0usize;
+    let mut last_byte = None;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total_bytes += n as u64;
+        ensure!(
+            total_bytes <= MAX_SOURCE_BYTES,
+            "archived source exceeds size limit"
+        );
+        newlines += buf[..n].iter().filter(|&&b| b == b'\n').count();
+        last_byte = Some(buf[n - 1]);
+    }
+    Ok(match last_byte {
+        None => 0,
+        Some(b'\n') => newlines,
+        Some(_) => newlines + 1,
+    })
 }
 
 /// A regular file that is not a symlink. Never follows links.
@@ -607,9 +660,8 @@ impl Store {
         Ok(())
     }
 
-    /// Validate handle, load unexpired archived metadata, and open the regular source file.
-    /// Caller must hold the session lock.
-    fn open_source_locked(&self, id: &str) -> Result<(Record, File)> {
+    /// Load metadata for one handle while holding the session lock.
+    fn load_record_locked(&self, id: &str) -> Result<Record> {
         let metadata = self.dir.join(format!("{id}.json"));
         let quarantined = || -> Result<bool> {
             let prefix = format!("{id}.json.corrupt-");
@@ -624,7 +676,7 @@ impl Store {
             }
             Ok(false)
         };
-        let record = match fs::symlink_metadata(&metadata) {
+        match fs::symlink_metadata(&metadata) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if quarantined()? {
                     return Err(QuarantinedRecord { handle: id.into() }.into());
@@ -632,7 +684,7 @@ impl Store {
                 bail!("source missing or unavailable in this session");
             }
             _ => match self.load_path(&metadata)? {
-                Loaded::Record(record) => record,
+                Loaded::Record(record) => Ok(record),
                 Loaded::Corrupt(reason) => {
                     if self.quarantine(&metadata, &reason) {
                         return Err(QuarantinedRecord { handle: id.into() }.into());
@@ -646,13 +698,64 @@ impl Store {
                     bail!("source missing or unavailable in this session: {reason}")
                 }
             },
-        };
+        }
+    }
+
+    /// Validate handle, load unexpired archived metadata, and open the regular source file.
+    /// Caller must hold the session lock.
+    fn open_source_locked(&self, id: &str) -> Result<(Record, File)> {
+        let record = self.load_record_locked(id)?;
         ensure!(record.expires_at > now(), "source expired");
         ensure!(record.archived, "unchanged output has no archived original");
         let path = self.dir.join(format!("{id}.txt"));
         regular_file(&path)?;
         let file = File::open(path)?;
         Ok((record, file))
+    }
+
+    /// Inspect metadata for a single handle without loading the archived payload into memory.
+    ///
+    /// Returns both active and still-unpruned expired records (distinguished by
+    /// [`HandleInfo::status`] being `"active"` or `"expired"`).
+    pub fn info(&self, id: &str) -> Result<HandleInfo> {
+        ensure!(valid_handle(id), "invalid source handle");
+        let _lock = self.lock()?;
+        let record = self.load_record_locked(id)?;
+        let status = if record.expires_at > now() {
+            "active"
+        } else {
+            "expired"
+        }
+        .to_owned();
+        let source_path = self.dir.join(format!("{id}.txt"));
+        let source_present = is_regular(&source_path);
+        let source_lines = if record.archived && source_present {
+            count_file_lines(&source_path).ok()
+        } else {
+            None
+        };
+        let saved_tokens = record.report.saved_tokens();
+        Ok(HandleInfo {
+            handle: record.handle,
+            status,
+            created_at: record.created_at,
+            expires_at: record.expires_at,
+            sha256: record.sha256,
+            archived: record.archived,
+            source_present,
+            source_lines,
+            format: record.report.format,
+            tokenizer: record.report.tokenizer,
+            count_kind: record.report.count_kind,
+            changed: record.report.changed,
+            reason: record.report.reason,
+            original_bytes: record.report.original_bytes,
+            emitted_bytes: record.report.emitted_bytes,
+            original_tokens: record.report.original_tokens,
+            emitted_tokens: record.report.emitted_tokens,
+            saved_tokens,
+            omitted_lines: record.report.omitted_lines,
+        })
     }
 
     pub fn read(&self, id: &str) -> Result<String> {
@@ -1547,5 +1650,51 @@ mod tests {
         fs::write(&txt_path, input.replace("final", "tampered")).unwrap();
         assert!(store.read_head(&id, 2, 1024).is_err());
         assert!(store.read_tail(&id, 2, 1024).is_err());
+    }
+
+    #[test]
+    fn store_info_reports_active_expired_and_invalid_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path(), "info-test").unwrap();
+        let mut input = String::new();
+        for i in 0..50 {
+            input.push_str("INFO repeated heartbeat\n");
+            if i == 49 {
+                input.push_str("ERROR final line");
+            }
+        }
+        let id = handle();
+        let compacted = nikyu_core::compact(
+            &input,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &id,
+            &nikyu_core::Policy::default(),
+        );
+        store.record(&id, &input, &compacted).unwrap();
+
+        let info = store.info(&id).unwrap();
+        assert_eq!(info.handle, id);
+        assert_eq!(info.status, "active");
+        assert!(info.archived);
+        assert!(info.source_present);
+        assert_eq!(info.source_lines, Some(51));
+        assert_eq!(info.sha256, hash(input.as_bytes()));
+        assert_eq!(info.original_bytes, input.len());
+        assert_eq!(info.format, nikyu_core::Format::Logs);
+
+        // Invalid & missing handles fail cleanly
+        assert!(store.info("../etc/passwd").is_err());
+        assert!(store.info(&handle()).is_err());
+
+        // Expired record still on disk reports status == "expired"
+        let meta_path = store.dir.join(format!("{id}.json"));
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+        raw["expires_at"] = serde_json::json!(1u64);
+        fs::write(&meta_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+
+        let expired = store.info(&id).unwrap();
+        assert_eq!(expired.status, "expired");
     }
 }

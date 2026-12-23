@@ -50,10 +50,13 @@ nikyu read HANDLE --head 50
 nikyu read HANDLE --tail 50 --grep "ERROR|FAIL" -i -C 2
 nikyu read HANDLE --grep "Error[E0308]" -F --max-matches 20
 nikyu read HANDLE --grep "WARN" -c
+nikyu read HANDLE --grep "DEBUG" -v
 
-# List active handles and inspect local metrics, separated by encoding.
+# Inspect handle metadata, list active handles, and check local metrics.
+nikyu info HANDLE --json
 nikyu list
 nikyu stats
+nikyu doctor --json
 nikyu prune
 ```
 
