@@ -44,6 +44,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Changed
 
+- Replaced eight per-line regular expressions in `nikyu-core` (`tsc`, `mypy`, `eslint`, `vitest`, `git-diff`, `git-log`, and `npm` HTTP log filters) with byte-identical zero-regex slice parsers backed by regex-equivalence tests, speeding up 4 MiB release-mode compaction by 3.9x for `tsc`, 3.7x for `mypy`, 1.8x for `eslint`, 1.4x for `git-log`, and 1.2x for `git-diff`.
+
 - Optimized `nikyu-core` hot paths with byte-identical output: `compact` avoids redundant full-input copies and comparisons on passthrough/unchanged inputs, `pytest` uses a single-pass pre-scan and zero-regex passing-line parser, `cargo` replaces per-line regex checks with slice fast paths, and `logs`/`ruff` skip repeat lookahead when the next line differs.
 
 - `run` unwraps `uv run` as a general command wrapper (including `-m` / `--module`), so formats apply to the inner command the same way as for `npx` or a shell `-c` string.

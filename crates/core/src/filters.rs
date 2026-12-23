@@ -19,8 +19,6 @@ static XDIST_RERUN: LazyLock<Regex> = LazyLock::new(|| {
 /// pytest-xdist's verbose start line: the node id followed by one space.
 static XDIST_START: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^([^\s\[][^\r\n]*::[^\r\n]*[^\s]) $").unwrap());
-static VITEST_PASS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\s*[✓✔] .+ \(\d+ tests?\) \d+(?:\.\d+)?m?s$").unwrap());
 /// Cargo's right-aligned progress status for one package.
 static CARGO_PROGRESS: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"^ *(Compiling|Checking) [^\s]+ v[0-9][^\s]*(?: \([^\r\n]+\))?$").unwrap()
@@ -49,21 +47,6 @@ static CARGO_RESULT_FAILED: LazyLock<Regex> = LazyLock::new(|| {
 static CARGO_FINISHED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^ *Finished [^\r\n]+$").unwrap());
 
-/// A hunk header of a two-way diff; combined diffs (`@@@`) never match.
-static GIT_HUNK: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@").unwrap());
-static GIT_INDEX: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}(?: [0-7]{6})?$").unwrap()
-});
-/// `git log`'s first header line: the full SHA-1 or SHA-256 hash and optional refs.
-static GIT_COMMIT: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^commit ([0-9a-f]{40}|[0-9a-f]{64})((?: \([^\r\n]*\))?)$").unwrap()
-});
-/// npm's `--loglevel http` (or more verbose) line of a successful request or a cache hit.
-static NPM_HTTP_OK: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^npm http (?:fetch (?:GET|HEAD|POST|PUT) (?:2\d\d|304) [^\s]+|cache [^\s]+)(?: [^\r\n]*)?$")
-        .unwrap()
-});
 /// npm's deprecation warning: the package spec, then npm's message for it.
 static NPM_DEPRECATED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^npm warn deprecated (\S+@\S*): (\S[^\r\n]*)$").unwrap());
@@ -100,17 +83,6 @@ fn is_bun_pass(line: &str) -> bool {
         .and_then(|rest| rest.chars().next())
         .is_some_and(|c| !c.is_whitespace())
 }
-/// A TypeScript diagnostic on one line: `src/a.ts(3,5): error TS2322: message`.
-static TSC_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\S[^\r\n]*?\(\d+,\d+\)): ((?:error|warning) TS\d+: \S[^\r\n]*)$").unwrap()
-});
-/// A mypy diagnostic: `path.py:3: error: message  [code]` (with or without a column).
-static MYPY_DIAGNOSTIC: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(\S[^\r\n]*?:\d+(?::\d+)?): ((?:error|warning): \S[^\r\n]*)$").unwrap()
-});
-/// A line of ESLint's stylish format: indent, `line:column`, then severity, message and rule.
-static ESLINT_PROBLEM: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^( +)(\d+:\d+) +((?:error|warning) {2,}\S[^\r\n]*)$").unwrap());
 /// A stack frame line of Node.js, the JVM or .NET (the code after `at` varies).
 /// `dotnet` restore chatter that carries no result: the start line, the up-to-date
 /// notice and the per-project `Restored` lines.
@@ -473,7 +445,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                         line.contains("...") && PYTEST_DOTS.is_match(line)
                     }
                 }
-                Format::Vitest => VITEST_PASS.is_match(line),
+                Format::Vitest => is_vitest_pass(line),
                 Format::Dotnet => {
                     DOTNET_RESTORE.is_match(line)
                         || DOTNET_PASSED.is_match(line)
@@ -539,9 +511,9 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             }
         }
         // A run of successful npm HTTP requests and cache hits becomes one counted line.
-        if eligible && format == Format::Npm && NPM_HTTP_OK.is_match(line) {
+        if eligible && format == Format::Npm && is_npm_http_ok(line) {
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
-                NPM_HTTP_OK.is_match(strip(next))
+                is_npm_http_ok(strip(next))
             });
             if run >= 3 {
                 out.push_str(&format!(
@@ -651,19 +623,18 @@ fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Dia
     let next = strip(next);
     match format {
         Format::Tsc => {
-            let found = TSC_DIAGNOSTIC.captures(line)?;
+            let (loc, message) = parse_tsc_diagnostic(line)?;
             if next.starts_with([' ', '\t']) {
                 return None;
             }
             Some(Diagnostic {
                 indent: "",
-                loc: found.get(1)?.as_str(),
-                message: found.get(2)?.as_str(),
+                loc,
+                message,
             })
         }
         Format::Mypy => {
-            let found = MYPY_DIAGNOSTIC.captures(line)?;
-            let loc = found.get(1)?.as_str();
+            let (loc, message) = parse_mypy_diagnostic(line)?;
             let note = next
                 .strip_prefix(loc)
                 .is_some_and(|rest| rest.starts_with(": note:"));
@@ -673,15 +644,15 @@ fn parse_diagnostic<'a>(format: Format, line: &'a str, next: &str) -> Option<Dia
             Some(Diagnostic {
                 indent: "",
                 loc,
-                message: found.get(2)?.as_str(),
+                message,
             })
         }
         Format::Eslint => {
-            let found = ESLINT_PROBLEM.captures(line)?;
+            let (indent, loc, message) = parse_eslint_problem(line)?;
             Some(Diagnostic {
-                indent: found.get(1)?.as_str(),
-                loc: found.get(2)?.as_str(),
-                message: found.get(3)?.as_str(),
+                indent,
+                loc,
+                message,
             })
         }
         _ => None,
@@ -1147,11 +1118,10 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
             continue;
         }
         if state != GitState::Outside
-            && let Some(hunk) = GIT_HUNK.captures(line)
+            && let Some((old, new)) = parse_git_hunk(line)
         {
             out.push_str(held.unwrap_or(""));
-            let count = |k: usize| hunk.get(k).map_or(Some(1), |m| m.as_str().parse().ok());
-            let (Some(old), Some(new)) = (count(1), count(2)) else {
+            let (Some(old), Some(new)) = (old, new) else {
                 return (input.to_owned(), 0);
             };
             state = if old == 0 && new == 0 {
@@ -1164,7 +1134,7 @@ fn git_view(input: &str, policy: &Policy, log: bool) -> (String, usize) {
             continue;
         }
         if state == GitState::Header && !protected {
-            if held.is_none() && GIT_INDEX.is_match(line) {
+            if held.is_none() && is_git_index(line) {
                 removed += 1;
                 continue;
             }
@@ -1218,8 +1188,8 @@ fn commit_header(
 ) -> Option<(String, usize, usize)> {
     let mut lines = input[start..].split_inclusive('\n');
     let first = lines.next()?;
-    let commit = GIT_COMMIT.captures(strip(first))?;
-    let mut parts = vec![format!("commit {}{}", &commit[1][..12], &commit[2])];
+    let (hash, refs) = parse_git_commit(strip(first))?;
+    let mut parts = vec![format!("commit {}{refs}", &hash[..12])];
     let mut count = 1;
     let mut bytes = first.len();
     let mut next = |prefix: &str| {
@@ -2056,6 +2026,328 @@ fn npm_ls_view(input: &str, policy: &Policy) -> (String, usize) {
     }
 }
 
+/// Zero-regex slice parser for single-line tsc diagnostics.
+fn parse_tsc_diagnostic(line: &str) -> Option<(&str, &str)> {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n')
+        || line.chars().next().is_none_or(char::is_whitespace)
+    {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut search_from = 0;
+    while let Some(rel) = line[search_from..].find("): ") {
+        let end_paren = search_from + rel;
+        let loc = &line[..end_paren + 1];
+        let msg = &line[end_paren + 3..];
+        if ends_with_paren_coords(loc.as_bytes()) && is_tsc_message(msg) {
+            return Some((loc, msg));
+        }
+        search_from = end_paren + 1;
+        if search_from >= bytes.len() {
+            break;
+        }
+    }
+    None
+}
+
+fn ends_with_paren_coords(b: &[u8]) -> bool {
+    if b.last() != Some(&b')') {
+        return false;
+    }
+    let mut i = b.len() - 1;
+    let d2_end = i;
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == d2_end || i == 0 || b[i - 1] != b',' {
+        return false;
+    }
+    i -= 1;
+    let d1_end = i;
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    i < d1_end && i > 1 && b[i - 1] == b'('
+}
+
+fn is_tsc_message(msg: &str) -> bool {
+    let Some(rest) = msg
+        .strip_prefix("error TS")
+        .or_else(|| msg.strip_prefix("warning TS"))
+    else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return false;
+    }
+    rest[digits..]
+        .strip_prefix(": ")
+        .and_then(|s| s.chars().next())
+        .is_some_and(|c| !c.is_whitespace())
+}
+
+/// Zero-regex slice parser for mypy diagnostics.
+fn parse_mypy_diagnostic(line: &str) -> Option<(&str, &str)> {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n')
+        || line.chars().next().is_none_or(char::is_whitespace)
+    {
+        return None;
+    }
+    let mut search_from = 0;
+    while let Some(rel) = line[search_from..].find(": ") {
+        let sep = search_from + rel;
+        let loc = &line[..sep];
+        let msg = &line[sep + 2..];
+        let valid_msg = msg
+            .strip_prefix("error: ")
+            .or_else(|| msg.strip_prefix("warning: "))
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| !c.is_whitespace());
+        if valid_msg && ends_with_mypy_line_col(loc.as_bytes()) {
+            return Some((loc, msg));
+        }
+        search_from = sep + 1;
+    }
+    None
+}
+
+fn ends_with_mypy_line_col(b: &[u8]) -> bool {
+    let mut i = b.len();
+    let d_end = i;
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == d_end || i == 0 || b[i - 1] != b':' {
+        return false;
+    }
+    // Either path:line or path:line:col; both require at least one byte before the colon.
+    i > 1
+}
+
+/// Zero-regex slice parser for ESLint stylish problem lines.
+fn parse_eslint_problem(line: &str) -> Option<(&str, &str, &str)> {
+    let b = line.as_bytes();
+    if b.first() != Some(&b' ') || b.iter().any(|&c| c == b'\r' || c == b'\n') {
+        return None;
+    }
+    let mut i = 0;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    let indent = &line[..i];
+    let loc_start = i;
+    let d1_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == d1_start || i >= b.len() || b[i] != b':' {
+        return None;
+    }
+    i += 1;
+    let d2_start = i;
+    while i < b.len() && b[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i == d2_start {
+        return None;
+    }
+    let loc = &line[loc_start..i];
+    let sp_start = i;
+    while i < b.len() && b[i] == b' ' {
+        i += 1;
+    }
+    if i == sp_start {
+        return None;
+    }
+    let msg = &line[i..];
+    let after_sev = msg
+        .strip_prefix("error  ")
+        .or_else(|| msg.strip_prefix("warning  "))?;
+    let after_spaces = after_sev.trim_start_matches(' ');
+    after_spaces
+        .chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace())
+        .then_some((indent, loc, msg))
+}
+
+/// Zero-regex slice check for passing Vitest file summary lines.
+fn is_vitest_pass(line: &str) -> bool {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return false;
+    }
+    let s = line.trim_start();
+    let Some(rest) = s.strip_prefix("✓ ").or_else(|| s.strip_prefix("✔ ")) else {
+        return false;
+    };
+    let Some(before_s) = rest.strip_suffix('s') else {
+        return false;
+    };
+    let before_unit = before_s.strip_suffix('m').unwrap_or(before_s);
+    let b = before_unit.as_bytes();
+    let mut i = b.len();
+    let frac_end = i;
+    while i > 0 && b[i - 1].is_ascii_digit() {
+        i -= 1;
+    }
+    if i == frac_end {
+        return false;
+    }
+    if i > 0 && b[i - 1] == b'.' {
+        i -= 1;
+        let int_end = i;
+        while i > 0 && b[i - 1].is_ascii_digit() {
+            i -= 1;
+        }
+        if i == int_end {
+            return false;
+        }
+    }
+    let Some(before_dur) = before_unit[..i].strip_suffix(' ') else {
+        return false;
+    };
+    let Some(before_tests) = before_dur
+        .strip_suffix(" tests)")
+        .or_else(|| before_dur.strip_suffix(" test)"))
+    else {
+        return false;
+    };
+    let bt = before_tests.as_bytes();
+    let mut j = bt.len();
+    let cnt_end = j;
+    while j > 0 && bt[j - 1].is_ascii_digit() {
+        j -= 1;
+    }
+    if j == cnt_end {
+        return false;
+    }
+    before_tests[..j]
+        .strip_suffix(" (")
+        .is_some_and(|name| !name.is_empty())
+}
+
+/// Zero-regex slice parser for two-way unified diff hunk headers.
+fn parse_git_hunk(line: &str) -> Option<(Option<usize>, Option<usize>)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (old, rest) = parse_hunk_range(rest)?;
+    let rest = rest.strip_prefix(" +")?;
+    let (new, rest) = parse_hunk_range(rest)?;
+    rest.starts_with(" @@").then_some((old, new))
+}
+
+fn parse_hunk_range(s: &str) -> Option<(Option<usize>, &str)> {
+    let d1 = s.bytes().take_while(u8::is_ascii_digit).count();
+    if d1 == 0 {
+        return None;
+    }
+    let rest = &s[d1..];
+    if let Some(after_comma) = rest.strip_prefix(',') {
+        let d2 = after_comma.bytes().take_while(u8::is_ascii_digit).count();
+        if d2 == 0 {
+            return None;
+        }
+        Some((after_comma[..d2].parse().ok(), &after_comma[d2..]))
+    } else {
+        Some((Some(1), rest))
+    }
+}
+
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Zero-regex slice check for git diff index header lines.
+fn is_git_index(line: &str) -> bool {
+    let Some(rest) = line.strip_prefix("index ") else {
+        return false;
+    };
+    let Some((left, right)) = rest.split_once("..") else {
+        return false;
+    };
+    if !(7..=64).contains(&left.len()) || !is_lower_hex(left) {
+        return false;
+    }
+    let (hash2, mode) = match right.split_once(' ') {
+        Some((h, m)) => (h, Some(m)),
+        None => (right, None),
+    };
+    if !(7..=64).contains(&hash2.len()) || !is_lower_hex(hash2) {
+        return false;
+    }
+    mode.is_none_or(|m| m.len() == 6 && m.bytes().all(|b| (b'0'..=b'7').contains(&b)))
+}
+
+/// Zero-regex slice parser for git log commit header lines.
+fn parse_git_commit(line: &str) -> Option<(&str, &str)> {
+    let rest = line.strip_prefix("commit ")?;
+    let hex_len = rest
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        .count();
+    if hex_len != 40 && hex_len != 64 {
+        return None;
+    }
+    let (hash, tail) = rest.split_at(hex_len);
+    if tail.is_empty()
+        || (tail.starts_with(" (")
+            && tail.ends_with(')')
+            && !tail.bytes().any(|b| b == b'\r' || b == b'\n'))
+    {
+        Some((hash, tail))
+    } else {
+        None
+    }
+}
+
+/// Zero-regex slice check for npm --loglevel http successful request/cache lines.
+fn is_npm_http_ok(line: &str) -> bool {
+    if line.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return false;
+    }
+    let Some(rest) = line.strip_prefix("npm http ") else {
+        return false;
+    };
+    let tail = if let Some(after_fetch) = rest.strip_prefix("fetch ") {
+        let Some(after_method) = after_fetch
+            .strip_prefix("GET ")
+            .or_else(|| after_fetch.strip_prefix("HEAD "))
+            .or_else(|| after_fetch.strip_prefix("POST "))
+            .or_else(|| after_fetch.strip_prefix("PUT "))
+        else {
+            return false;
+        };
+        let b = after_method.as_bytes();
+        if b.len() < 4 || b[3] != b' ' {
+            return false;
+        }
+        let ok_status =
+            (b[0] == b'2' && b[1].is_ascii_digit() && b[2].is_ascii_digit()) || &b[..3] == b"304";
+        if !ok_status {
+            return false;
+        }
+        &after_method[4..]
+    } else if let Some(after_cache) = rest.strip_prefix("cache ") {
+        after_cache
+    } else {
+        return false;
+    };
+    let mut chars = tail.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if first.is_whitespace() {
+        return false;
+    }
+    for c in chars {
+        if c.is_whitespace() {
+            return c == ' ';
+        }
+    }
+    true
+}
+
 #[cfg(test)]
 mod fast_path_tests {
     use super::*;
@@ -2104,6 +2396,157 @@ mod fast_path_tests {
         for case in cases {
             let expected = ok_re.is_match(case) && !CARGO_TEST_IGNORED.is_match(case);
             assert_eq!(is_test_ok(case), expected, "case={case:?}");
+        }
+    }
+
+    #[test]
+    fn zero_regex_diagnostics_vitest_git_and_npm_match_reference_regexes() {
+        let tsc_re =
+            Regex::new(r"^(\S[^\r\n]*?\(\d+,\d+\)): ((?:error|warning) TS\d+: \S[^\r\n]*)$")
+                .unwrap();
+        for case in [
+            "src/a.ts(3,5): error TS2322: Type 'string' is not assignable",
+            "src/a (1).ts(10,20): warning TS1005: expected",
+            "(1,2): error TS1: x",
+            " src/a.ts(3,5): error TS2322: leading space",
+            "src/a.ts(3,): error TS2322: missing col",
+            "src/a.ts(3,5): error TS: missing code",
+            "src/a.ts(3,5): error TS2322:  leading space in msg",
+            "src/a.ts(1,2): nope(3,4): error TS99: second parens",
+            "",
+        ] {
+            let expected = tsc_re
+                .captures(case)
+                .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str()));
+            assert_eq!(parse_tsc_diagnostic(case), expected, "tsc case={case:?}");
+        }
+
+        let mypy_re =
+            Regex::new(r"^(\S[^\r\n]*?:\d+(?::\d+)?): ((?:error|warning): \S[^\r\n]*)$").unwrap();
+        for case in [
+            "pkg/mod.py:42: error: Incompatible types  [assignment]",
+            "pkg/mod.py:42:10: warning: Unused ignore",
+            ":42: error: empty path",
+            " pkg/mod.py:42: error: leading space",
+            "pkg/mod.py:42: note: See docs",
+            "pkg/mod.py:42: error:  leading space in msg",
+            "",
+        ] {
+            let expected = mypy_re
+                .captures(case)
+                .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str()));
+            assert_eq!(parse_mypy_diagnostic(case), expected, "mypy case={case:?}");
+        }
+
+        let eslint_re = Regex::new(r"^( +)(\d+:\d+) +((?:error|warning) {2,}\S[^\r\n]*)$").unwrap();
+        for case in [
+            "  12:5  error    Unexpected var  no-var",
+            "    1:1  warning  Unused  no-unused-vars",
+            "12:5  error  no leading indent",
+            "  12:5  error only one space",
+            "  12:  error  missing col",
+            "  12:5  info  bad severity",
+            "",
+        ] {
+            let expected = eslint_re.captures(case).map(|c| {
+                (
+                    c.get(1).unwrap().as_str(),
+                    c.get(2).unwrap().as_str(),
+                    c.get(3).unwrap().as_str(),
+                )
+            });
+            assert_eq!(parse_eslint_problem(case), expected, "eslint case={case:?}");
+        }
+
+        let vitest_re = Regex::new(r"^\s*[✓✔] .+ \(\d+ tests?\) \d+(?:\.\d+)?m?s$").unwrap();
+        for case in [
+            " ✓ src/math.test.ts (3 tests) 12ms",
+            "   ✔ src/one.test.ts (1 test) 1.25s",
+            "✓ (2 tests) 4ms",
+            " ✓ src/x.test.ts (0 tests) 0ms",
+            " ✓ src/x.test.ts (2 tests) .5ms",
+            " × src/fail.test.ts (2 tests) 12ms",
+            "",
+        ] {
+            assert_eq!(
+                is_vitest_pass(case),
+                vitest_re.is_match(case),
+                "vitest case={case:?}"
+            );
+        }
+
+        let hunk_re = Regex::new(r"^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@").unwrap();
+        for case in [
+            "@@ -1,5 +1,7 @@ fn main()",
+            "@@ -1 +1,0 @@",
+            "@@ -0,0 +1,3 @@",
+            "@@@ -1,2 -1,2 +1,3 @@@",
+            "@@ -1, +1,2 @@",
+            "@@ -1,2 +1,2 @",
+            "",
+        ] {
+            let expected = hunk_re.captures(case).map(|c| {
+                let f = |k: usize| c.get(k).map_or(Some(1), |m| m.as_str().parse().ok());
+                (f(1), f(2))
+            });
+            assert_eq!(parse_git_hunk(case), expected, "hunk case={case:?}");
+        }
+
+        let index_re =
+            Regex::new(r"^index [0-9a-f]{7,64}\.\.[0-9a-f]{7,64}(?: [0-7]{6})?$").unwrap();
+        for case in [
+            "index 1234567..89abcdef 100644",
+            "index 1234567..89abcdef",
+            "index 123456..89abcdef 100644",
+            "index 1234567..89abcdef 100648",
+            "index 1234567..89ABCDEF 100644",
+            "",
+        ] {
+            assert_eq!(
+                is_git_index(case),
+                index_re.is_match(case),
+                "index case={case:?}"
+            );
+        }
+
+        let commit_re =
+            Regex::new(r"^commit ([0-9a-f]{40}|[0-9a-f]{64})((?: \([^\r\n]*\))?)$").unwrap();
+        let sha40 = "a".repeat(40);
+        let sha64 = "b".repeat(64);
+        for case in [
+            format!("commit {sha40}"),
+            format!("commit {sha40} (HEAD -> main)"),
+            format!("commit {sha64} (tag: v1.0)"),
+            format!("commit {} extra", sha40),
+            format!("commit {} (unclosed", sha40),
+            "commit 1234567".to_owned(),
+            String::new(),
+        ] {
+            let expected = commit_re
+                .captures(&case)
+                .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str()));
+            assert_eq!(parse_git_commit(&case), expected, "commit case={case:?}");
+        }
+
+        let npm_re = Regex::new(
+            r"^npm http (?:fetch (?:GET|HEAD|POST|PUT) (?:2\d\d|304) [^\s]+|cache [^\s]+)(?: [^\r\n]*)?$",
+        )
+        .unwrap();
+        for case in [
+            "npm http fetch GET 200 https://registry.npmjs.org/chalk 42ms (cache hit)",
+            "npm http fetch GET 304 https://registry.npmjs.org/chalk 12ms",
+            "npm http fetch GET 404 https://registry.npmjs.org/missing 12ms",
+            "npm http cache https://registry.npmjs.org/chalk 1ms",
+            "npm http fetch DELETE 200 https://registry.npmjs.org/x 1ms",
+            "npm http fetch GET 200 https://registry.npmjs.org/x\t42ms",
+            "npm http fetch GET 200 ",
+            "",
+        ] {
+            assert_eq!(
+                is_npm_http_ok(case),
+                npm_re.is_match(case),
+                "npm case={case:?}"
+            );
         }
     }
 }
