@@ -98,6 +98,15 @@ enum Commands {
         /// Case-insensitive matching for --grep.
         #[arg(short = 'i', long, requires = "grep")]
         ignore_case: bool,
+        /// Treat --grep as a literal substring rather than a regular expression.
+        #[arg(short = 'F', long, requires = "grep")]
+        fixed_strings: bool,
+        /// Print only the count of matching lines for --grep.
+        #[arg(short = 'c', long, requires = "grep")]
+        count: bool,
+        /// Stop --grep after matching at most N lines.
+        #[arg(long, requires = "grep")]
+        max_matches: Option<usize>,
         #[arg(long, default_value_t = 1048576)]
         max_bytes: usize,
     },
@@ -350,10 +359,14 @@ fn execute(cli: Cli) -> Result<i32> {
             grep,
             context,
             ignore_case,
+            fixed_strings,
+            count,
+            max_matches,
             max_bytes,
         } => {
             ensure!(head != Some(0), "--head must be at least 1");
             ensure!(tail != Some(0), "--tail must be at least 1");
+            ensure!(max_matches != Some(0), "--max-matches must be at least 1");
             let range = lines.as_deref().map(parse_lines).transpose()?;
             let (content, start_line) = if let Some(count) = head {
                 let slice = ctx
@@ -403,21 +416,28 @@ fn execute(cli: Cli) -> Result<i32> {
                     pattern,
                     nikyu_core::GrepOptions {
                         ignore_case,
+                        fixed_strings,
                         context: context.unwrap_or(0),
+                        max_matches,
+                        count_only: count,
                         start_line,
                         max_bytes,
                     },
                 )
                 .map_err(|err| match err {
                     nikyu_core::GrepError::OutputTooLarge { .. } => anyhow::anyhow!(
-                        "grep output exceeds max-bytes; narrow --grep, reduce --context, add --lines START:END, or increase --max-bytes"
+                        "grep output exceeds max-bytes; narrow --grep, reduce --context, add --lines START:END, --max-matches N, or increase --max-bytes"
                     ),
                     other => anyhow::Error::new(other),
                 })?;
-                if res.matches == 0 {
-                    nikyu_store::warn!("no lines matched --grep pattern");
+                if count {
+                    format!("{}\n", res.matches)
+                } else {
+                    if res.matches == 0 {
+                        nikyu_store::warn!("no lines matched --grep pattern");
+                    }
+                    res.text
                 }
-                res.text
             } else {
                 ensure!(
                     content.len() <= max_bytes,

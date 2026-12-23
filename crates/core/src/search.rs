@@ -1,4 +1,4 @@
-//! Memory-bounded, single-pass regex search over stored source text.
+//! Memory-bounded, single-pass regex and literal search over stored source text.
 use regex::RegexBuilder;
 use std::collections::VecDeque;
 use std::fmt::{self, Write as _};
@@ -13,8 +13,14 @@ pub const MAX_GREP_CONTEXT: usize = 100;
 pub struct GrepOptions {
     /// Case-insensitive matching (`-i` / `--ignore-case`).
     pub ignore_case: bool,
+    /// Treat the pattern as a literal substring rather than a regular expression (`-F` / `--fixed-strings`).
+    pub fixed_strings: bool,
     /// Number of context lines before and after each match (`-C` / `--context`).
     pub context: usize,
+    /// Stop after matching at most this many lines (`--max-matches N`).
+    pub max_matches: Option<usize>,
+    /// Return only the count of matching lines (`-c` / `--count`); `GrepOutput::text` is empty.
+    pub count_only: bool,
     /// One-based line number assigned to the first line of `text`.
     pub start_line: usize,
     /// Maximum output size in bytes before aborting with [`GrepError::OutputTooLarge`].
@@ -25,7 +31,10 @@ impl Default for GrepOptions {
     fn default() -> Self {
         Self {
             ignore_case: false,
+            fixed_strings: false,
             context: 0,
+            max_matches: None,
+            count_only: false,
             start_line: 1,
             max_bytes: 1024 * 1024,
         }
@@ -36,7 +45,7 @@ impl Default for GrepOptions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepOutput {
     /// Formatted matching and context lines (`N:line` for matches, `N-line` for context,
-    /// `--` between non-contiguous hunks when `context > 0`).
+    /// `--` between non-contiguous hunks when `context > 0`). Empty when `count_only` is true.
     pub text: String,
     /// Number of matching lines (excluding context lines).
     pub matches: usize,
@@ -47,6 +56,8 @@ pub struct GrepOutput {
 pub enum GrepError {
     /// The search pattern was empty.
     EmptyPattern,
+    /// `max_matches` was set to zero.
+    InvalidMaxMatches,
     /// Requested context exceeded [`MAX_GREP_CONTEXT`].
     ContextTooLarge { requested: usize, max: usize },
     /// The regular expression failed to compile or exceeded size limits.
@@ -59,6 +70,7 @@ impl fmt::Display for GrepError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::EmptyPattern => write!(f, "grep pattern must not be empty"),
+            Self::InvalidMaxMatches => write!(f, "grep max_matches must be at least 1"),
             Self::ContextTooLarge { requested, max } => {
                 write!(f, "grep context {requested} exceeds maximum of {max} lines")
             }
@@ -75,6 +87,49 @@ impl std::error::Error for GrepError {}
 fn strip_line_ending(line: &str) -> &str {
     let line = line.strip_suffix('\n').unwrap_or(line);
     line.strip_suffix('\r').unwrap_or(line)
+}
+
+/// True when `pattern` contains no regex metacharacters and can be matched
+/// literally without compiling a regular expression.
+fn is_plain_literal(pattern: &str) -> bool {
+    !pattern.bytes().any(|b| {
+        matches!(
+            b,
+            b'\\'
+                | b'.'
+                | b'+'
+                | b'*'
+                | b'?'
+                | b'('
+                | b')'
+                | b'|'
+                | b'['
+                | b']'
+                | b'{'
+                | b'}'
+                | b'^'
+                | b'$'
+        )
+    })
+}
+
+/// Count `\n` bytes in `bytes` using fixed-size chunks that LLVM auto-vectorizes
+/// into SIMD byte-compare instructions.
+#[inline]
+fn count_newlines(bytes: &[u8]) -> usize {
+    let mut total = 0usize;
+    let (chunks, remainder) = bytes.as_chunks::<64>();
+    for chunk in chunks {
+        let mut acc = 0u8;
+        for &b in chunk {
+            acc += u8::from(b == b'\n');
+        }
+        total += acc as usize;
+    }
+    for &b in remainder {
+        total += usize::from(b == b'\n');
+    }
+    total
 }
 
 fn push_checked(out: &mut String, s: &str, max_bytes: usize) -> Result<(), GrepError> {
@@ -107,7 +162,77 @@ fn push_line_checked(
     Ok(())
 }
 
-/// Search `text` line by line with a regular expression in a single pass.
+/// Fast whole-buffer literal scan for case-sensitive exact substrings when no
+/// context lines are requested. Jumps directly between matches without splitting
+/// non-matching lines.
+fn grep_literal_fast(
+    text: &str,
+    needle: &str,
+    options: GrepOptions,
+) -> Result<GrepOutput, GrepError> {
+    // Line endings are stripped before matching, so a literal containing CR or LF
+    // can never match any single line.
+    if needle.contains('\n') || needle.contains('\r') {
+        return Ok(GrepOutput {
+            text: String::new(),
+            matches: 0,
+        });
+    }
+
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut matches = 0usize;
+    let mut pos = 0usize;
+    let mut counted_pos = 0usize;
+    let mut line_no = options.start_line.max(1);
+
+    while pos < text.len() {
+        let Some(rel) = text[pos..].find(needle) else {
+            break;
+        };
+        let hit = pos + rel;
+        let line_end = text[hit..].find('\n').map_or(text.len(), |i| hit + i);
+
+        matches += 1;
+
+        if !options.count_only {
+            let line_start = text[..hit].rfind('\n').map_or(0, |i| i + 1);
+            let newlines = count_newlines(&bytes[counted_pos..line_start]);
+            line_no = line_no.saturating_add(newlines);
+            counted_pos = line_start;
+            let body = strip_line_ending(&text[line_start..line_end]);
+            push_line_checked(&mut out, line_no, ':', body, options.max_bytes)?;
+        }
+
+        if options.max_matches == Some(matches) {
+            break;
+        }
+        pos = if line_end < text.len() {
+            line_end + 1
+        } else {
+            text.len()
+        };
+    }
+
+    Ok(GrepOutput { text: out, matches })
+}
+
+enum Matcher<'a> {
+    Literal(&'a str),
+    Regex(regex::Regex),
+}
+
+impl Matcher<'_> {
+    #[inline]
+    fn is_match(&self, body: &str) -> bool {
+        match self {
+            Self::Literal(needle) => body.contains(needle),
+            Self::Regex(re) => re.is_match(body),
+        }
+    }
+}
+
+/// Search `text` line by line with a regular expression or fixed string in a single pass.
 ///
 /// Matches are formatted as `<line_no>:<line>`, context lines as `<line_no>-<line>`,
 /// and non-contiguous hunks are separated by `--` when `options.context > 0`.
@@ -116,18 +241,62 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
     if pattern.is_empty() {
         return Err(GrepError::EmptyPattern);
     }
+    if options.max_matches == Some(0) {
+        return Err(GrepError::InvalidMaxMatches);
+    }
     if options.context > MAX_GREP_CONTEXT {
         return Err(GrepError::ContextTooLarge {
             requested: options.context,
             max: MAX_GREP_CONTEXT,
         });
     }
-    let regex = RegexBuilder::new(pattern)
-        .case_insensitive(options.ignore_case)
-        .size_limit(MAX_REGEX_BYTES)
-        .dfa_size_limit(MAX_REGEX_BYTES)
-        .build()
-        .map_err(|e| GrepError::InvalidPattern(e.to_string()))?;
+
+    let use_literal = (options.fixed_strings || is_plain_literal(pattern)) && !options.ignore_case;
+    if use_literal && (options.context == 0 || options.count_only) {
+        return grep_literal_fast(text, pattern, options);
+    }
+
+    let matcher = if use_literal {
+        if pattern.contains('\n') || pattern.contains('\r') {
+            return Ok(GrepOutput {
+                text: String::new(),
+                matches: 0,
+            });
+        }
+        Matcher::Literal(pattern)
+    } else {
+        let escaped;
+        let compiled_pat = if options.fixed_strings {
+            escaped = regex::escape(pattern);
+            escaped.as_str()
+        } else {
+            pattern
+        };
+        let regex = RegexBuilder::new(compiled_pat)
+            .case_insensitive(options.ignore_case)
+            .size_limit(MAX_REGEX_BYTES)
+            .dfa_size_limit(MAX_REGEX_BYTES)
+            .build()
+            .map_err(|e| GrepError::InvalidPattern(e.to_string()))?;
+        Matcher::Regex(regex)
+    };
+
+    if options.count_only {
+        let mut matches = 0usize;
+        for raw_line in text.split_inclusive('\n') {
+            let body = strip_line_ending(raw_line);
+            if matcher.is_match(body) {
+                matches += 1;
+                if options.max_matches == Some(matches) {
+                    break;
+                }
+            }
+        }
+        return Ok(GrepOutput {
+            text: String::new(),
+            matches,
+        });
+    }
 
     let start = options.start_line.max(1);
     let mut out = String::new();
@@ -135,11 +304,12 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
     let mut before: VecDeque<(usize, &str)> = VecDeque::with_capacity(options.context);
     let mut after_remaining = 0usize;
     let mut last_emitted_line = 0usize;
+    let mut limit_reached = false;
 
     for (idx, raw_line) in text.split_inclusive('\n').enumerate() {
         let line_no = start.saturating_add(idx);
         let body = strip_line_ending(raw_line);
-        if regex.is_match(body) {
+        if !limit_reached && matcher.is_match(body) {
             matches += 1;
             let first_to_emit = before.front().map_or(line_no, |&(n, _)| n);
             if options.context > 0 && last_emitted_line > 0 && first_to_emit > last_emitted_line + 1
@@ -152,10 +322,21 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
             push_line_checked(&mut out, line_no, ':', body, options.max_bytes)?;
             last_emitted_line = line_no;
             after_remaining = options.context;
+            if options.max_matches == Some(matches) {
+                limit_reached = true;
+                if after_remaining == 0 {
+                    break;
+                }
+            }
         } else if after_remaining > 0 {
             push_line_checked(&mut out, line_no, '-', body, options.max_bytes)?;
             last_emitted_line = line_no;
             after_remaining -= 1;
+            if limit_reached && after_remaining == 0 {
+                break;
+            }
+        } else if limit_reached {
+            break;
         } else if options.context > 0 {
             if before.len() == options.context {
                 before.pop_front();
@@ -262,6 +443,17 @@ mod tests {
                 "a\n",
                 "a",
                 GrepOptions {
+                    max_matches: Some(0),
+                    ..GrepOptions::default()
+                }
+            ),
+            Err(GrepError::InvalidMaxMatches)
+        );
+        assert_eq!(
+            grep(
+                "a\n",
+                "a",
+                GrepOptions {
                     context: MAX_GREP_CONTEXT + 1,
                     ..GrepOptions::default()
                 }
@@ -298,5 +490,134 @@ mod tests {
         let none = grep("a\nb\nc\n", "zzz", GrepOptions::default()).unwrap();
         assert_eq!(none.matches, 0);
         assert!(none.text.is_empty());
+    }
+
+    #[test]
+    fn fixed_strings_matches_metacharacters_literally_and_supports_ignore_case() {
+        let text = "price is $10.00 (USD)\nregex [a-z]+ match\nPRICE IS $10.00 (usd)\n";
+        let res = grep(
+            text,
+            "$10.00 (USD)",
+            GrepOptions {
+                fixed_strings: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.matches, 1);
+        assert_eq!(res.text, "1:price is $10.00 (USD)\n");
+
+        let ci = grep(
+            text,
+            "$10.00 (USD)",
+            GrepOptions {
+                fixed_strings: true,
+                ignore_case: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(ci.matches, 2);
+        assert_eq!(
+            ci.text,
+            "1:price is $10.00 (USD)\n3:PRICE IS $10.00 (usd)\n"
+        );
+
+        let bracket = grep(
+            text,
+            "[a-z]+",
+            GrepOptions {
+                fixed_strings: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(bracket.matches, 1);
+        assert_eq!(bracket.text, "2:regex [a-z]+ match\n");
+
+        // Pattern with newline never matches single stripped lines
+        let nl = grep(
+            text,
+            "a\nb",
+            GrepOptions {
+                fixed_strings: true,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(nl.matches, 0);
+    }
+
+    #[test]
+    fn max_matches_stops_early_and_count_only_returns_counts() {
+        let text = "ok 1\nERR a\nok 2\nERR b\nok 3\nERR c\nok 4\n";
+        let limited = grep(
+            text,
+            "ERR",
+            GrepOptions {
+                max_matches: Some(2),
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(limited.matches, 2);
+        assert_eq!(limited.text, "2:ERR a\n4:ERR b\n");
+
+        // With context, trailing context after the Nth match is still emitted
+        let limited_ctx = grep(
+            text,
+            "ERR",
+            GrepOptions {
+                max_matches: Some(1),
+                context: 1,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(limited_ctx.matches, 1);
+        assert_eq!(limited_ctx.text, "1-ok 1\n2:ERR a\n3-ok 2\n");
+
+        // count_only returns count with empty text and does not trip max_bytes
+        let counted = grep(
+            text,
+            "ERR",
+            GrepOptions {
+                count_only: true,
+                max_bytes: 1,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(counted.matches, 3);
+        assert!(counted.text.is_empty());
+
+        let counted_capped = grep(
+            text,
+            "ERR",
+            GrepOptions {
+                count_only: true,
+                max_matches: Some(2),
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(counted_capped.matches, 2);
+        assert!(counted_capped.text.is_empty());
+    }
+
+    #[test]
+    fn literal_fast_path_handles_multiple_hits_per_line_crlf_and_start_line() {
+        let text = "foo foo\r\nbar\r\nfoo baz foo";
+        let res = grep(
+            text,
+            "foo",
+            GrepOptions {
+                start_line: 10,
+                ..GrepOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(res.matches, 2);
+        assert_eq!(res.text, "10:foo foo\n12:foo baz foo\n");
     }
 }

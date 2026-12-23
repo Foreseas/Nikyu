@@ -48,6 +48,8 @@ nikyu --tokenizer o200k_base compact tests.txt --format pytest --json
 nikyu read HANDLE --lines 80:130
 nikyu read HANDLE --head 50
 nikyu read HANDLE --tail 50 --grep "ERROR|FAIL" -i -C 2
+nikyu read HANDLE --grep "Error[E0308]" -F --max-matches 20
+nikyu read HANDLE --grep "WARN" -c
 
 # List active handles and inspect local metrics, separated by encoding.
 nikyu list

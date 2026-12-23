@@ -1837,3 +1837,60 @@ fn read_head_and_tail_support_streaming_truncation_grep_and_reject_conflicts() {
         assert!(!out.status.success(), "expected failure for {args:?}");
     }
 }
+
+#[test]
+fn read_grep_supports_fixed_strings_count_and_max_matches() {
+    let root = tempfile::tempdir().unwrap();
+    let mut input = String::new();
+    for _ in 0..45 {
+        input.push_str("INFO ok\n");
+    }
+    input.push_str("ERR (a|b) first\nERR (a|b) second\nERR (a|b) third\n");
+    let log_path = root.path().join("grep-ext.log");
+    std::fs::write(&log_path, &input).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            log_path.to_str().unwrap(),
+            "--format",
+            "logs",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    let handle = parsed["source"].as_str().unwrap().to_owned();
+
+    let fixed = nikyu(root.path())
+        .args([
+            "read",
+            &handle,
+            "--grep",
+            "(a|b)",
+            "-F",
+            "--max-matches",
+            "2",
+        ])
+        .output()
+        .unwrap();
+    assert!(fixed.status.success());
+    assert_eq!(
+        String::from_utf8(fixed.stdout).unwrap(),
+        "46:ERR (a|b) first\n47:ERR (a|b) second\n"
+    );
+
+    let counted = nikyu(root.path())
+        .args(["read", &handle, "--grep", "(a|b)", "-F", "-c"])
+        .output()
+        .unwrap();
+    assert!(counted.status.success());
+    assert_eq!(String::from_utf8(counted.stdout).unwrap(), "3\n");
+
+    let bad = nikyu(root.path())
+        .args(["read", &handle, "--grep", "ERR", "--max-matches", "0"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+}
