@@ -1,8 +1,6 @@
 use crate::{Format, Policy};
-use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::sync::LazyLock;
 
 #[inline]
 fn no_crlf(s: &str) -> bool {
@@ -326,12 +324,42 @@ fn is_cargo_finished(line: &str) -> bool {
             .is_some_and(|r| !r.is_empty())
 }
 
-/// npm's deprecation warning: the package spec, then npm's message for it.
-static NPM_DEPRECATED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^npm warn deprecated (\S+@\S*): (\S[^\r\n]*)$").unwrap());
-/// npm's funding count, which the line "run npm fund" below it only explains.
-static NPM_FUNDING: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^\d+ packages? (?:is|are) looking for funding$").unwrap());
+/// Zero-regex parser for `^npm warn deprecated (\S+@\S*): (\S[^\r\n]*)$`.
+fn parse_npm_deprecated(line: &str) -> Option<(&str, &str)> {
+    if !no_crlf(line) {
+        return None;
+    }
+    let rest = line.strip_prefix("npm warn deprecated ")?;
+    let ws = rest.find(char::is_whitespace)?;
+    if ws == 0 || rest.as_bytes()[ws] != b' ' || rest.as_bytes()[ws - 1] != b':' {
+        return None;
+    }
+    let spec = &rest[..ws - 1];
+    if !spec.rfind('@').is_some_and(|at| at > 0) {
+        return None;
+    }
+    let msg = &rest[ws + 1..];
+    msg.chars()
+        .next()
+        .is_some_and(|c| !c.is_whitespace())
+        .then_some((spec, msg))
+}
+
+/// Zero-regex parser for `^\d+ packages? (?:is|are) looking for funding$`.
+fn is_npm_funding(line: &str) -> bool {
+    let n = line.bytes().take_while(u8::is_ascii_digit).count();
+    if n == 0 {
+        return false;
+    }
+    matches!(
+        &line[n..],
+        " package is looking for funding"
+            | " package are looking for funding"
+            | " packages is looking for funding"
+            | " packages are looking for funding"
+    )
+}
+
 const NPM_FUND_HINT: &str = "  run `npm fund` for details";
 /// The fixed advice npm prints below the vulnerability count of an install.
 const NPM_AUDIT_ADVICE: [&str; 8] = [
@@ -344,10 +372,43 @@ const NPM_AUDIT_ADVICE: [&str; 8] = [
     "a different dependency.",
     "Run `npm audit` for details.",
 ];
-/// yarn classic's deprecation warning: the dependency path ending in a package spec, then
-/// the message. `warning "x" has unmet peer dependency` lines never match.
-static YARN_DEPRECATED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^warning ((?:\S+ > )*\S+@[^\s:]+): (\S[^\r\n]*)$").unwrap());
+
+/// Zero-regex parser for `^warning ((?:\S+ > )*\S+@[^\s:]+): (\S[^\r\n]*)$`.
+/// `warning "x" has unmet peer dependency` lines never match.
+fn parse_yarn_deprecated(line: &str) -> Option<(&str, &str)> {
+    if !no_crlf(line) {
+        return None;
+    }
+    let rest = line.strip_prefix("warning ")?;
+    let mut cursor = 0;
+    let mut best: Option<(&str, &str)> = None;
+    while let Some(rel_ws) = rest[cursor..].find(char::is_whitespace) {
+        if rel_ws == 0 {
+            break;
+        }
+        let ws = cursor + rel_ws;
+        let token = &rest[cursor..ws];
+        if rest.as_bytes()[ws] == b' '
+            && let Some(last_pkg) = token.strip_suffix(':')
+            && let Some(at) = last_pkg.rfind('@')
+            && at > 0
+        {
+            let ver = &last_pkg[at + 1..];
+            if !ver.is_empty() && !ver.contains(':') {
+                let msg = &rest[ws + 1..];
+                if msg.chars().next().is_some_and(|c| !c.is_whitespace()) {
+                    best = Some((&rest[..ws - 1], msg));
+                }
+            }
+        }
+        if rest[ws..].starts_with(" > ") {
+            cursor = ws + 3;
+        } else {
+            break;
+        }
+    }
+    best
+}
 /// Zero-regex parser for `^Progress: resolved \d+, reused \d+, downloaded \d+, added \d+(?:, done)?$`.
 fn is_pnpm_progress(line: &str) -> bool {
     let Some(s) = line.strip_prefix("Progress: resolved ") else {
@@ -612,11 +673,70 @@ fn parse_py_frame(line: &str) -> Option<&str> {
     (!func.is_empty()).then_some(path)
 }
 
-/// Third-party packages, the frozen import machinery and the standard library.
-static PY_LIBRARY: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)[/\\](?:site|dist)-packages[/\\]|^<frozen |[/\\]lib[/\\]python3[\d.]*[/\\]|[/\\]python3\d*[/\\]lib[/\\]|[/\\]pythoncore-[^/\\]+[/\\]lib[/\\]")
-        .unwrap()
-});
+/// Zero-regex parser for third-party Python packages, frozen import machinery, and stdlib paths:
+/// `(?i)[/\\](?:site|dist)-packages[/\\]|^<frozen |[/\\]lib[/\\]python3[\d.]*[/\\]|[/\\]python3\d*[/\\]lib[/\\]|[/\\]pythoncore-[^/\\]+[/\\]lib[/\\]`.
+fn is_py_library(path: &str) -> bool {
+    #[inline]
+    fn is_sep(b: u8) -> bool {
+        b == b'/' || b == b'\\'
+    }
+    #[inline]
+    fn strip_prefix_ci<'a>(s: &'a [u8], prefix: &[u8]) -> Option<&'a [u8]> {
+        (s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix))
+            .then(|| &s[prefix.len()..])
+    }
+    let b = path.as_bytes();
+    if strip_prefix_ci(b, b"<frozen ").is_some() {
+        return true;
+    }
+    for (i, &byte) in b.iter().enumerate() {
+        if !is_sep(byte) {
+            continue;
+        }
+        let after = &b[i + 1..];
+        if let Some(rest) = strip_prefix_ci(after, b"site-packages")
+            .or_else(|| strip_prefix_ci(after, b"dist-packages"))
+            && rest.first().copied().is_some_and(is_sep)
+        {
+            return true;
+        }
+        if let Some(after_lib) = strip_prefix_ci(after, b"lib")
+            && after_lib.first().copied().is_some_and(is_sep)
+            && let Some(after_py3) = strip_prefix_ci(&after_lib[1..], b"python3")
+        {
+            let n = after_py3
+                .iter()
+                .take_while(|&&c| c.is_ascii_digit() || c == b'.')
+                .count();
+            if after_py3.get(n).copied().is_some_and(is_sep) {
+                return true;
+            }
+        }
+        if let Some(after_py3) = strip_prefix_ci(after, b"python3") {
+            let n = after_py3
+                .iter()
+                .take_while(|&&c| c.is_ascii_digit())
+                .count();
+            if after_py3.get(n).copied().is_some_and(is_sep)
+                && let Some(after_lib) = strip_prefix_ci(&after_py3[n + 1..], b"lib")
+                && after_lib.first().copied().is_some_and(is_sep)
+            {
+                return true;
+            }
+        }
+        if let Some(after_core) = strip_prefix_ci(after, b"pythoncore-") {
+            let n = after_core.iter().take_while(|&&c| !is_sep(c)).count();
+            if n > 0
+                && after_core.get(n).copied().is_some_and(is_sep)
+                && let Some(after_lib) = strip_prefix_ci(&after_core[n + 1..], b"lib")
+                && after_lib.first().copied().is_some_and(is_sep)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// True if `s` contains `[/\\]node_modules[/\\]`.
 fn has_node_modules_segment(s: &str) -> bool {
@@ -706,10 +826,39 @@ fn is_rust_at(line: &str) -> bool {
     let trimmed = line.trim_start_matches(' ');
     trimmed.len() < line.len() && trimmed.strip_prefix("at ").is_some_and(|r| !r.is_empty())
 }
-/// Sources of the Rust toolchain (`/rustc/<hash>/library`) or of a crate from a registry.
-static RUST_LIBRARY_PATH: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[/\\]rustc[/\\][0-9a-f]{40}[/\\]|[/\\]\.cargo[/\\]registry[/\\]").unwrap()
-});
+/// Zero-regex parser for Rust toolchain sources (`/rustc/<hash>/library`) or registry crates:
+/// `[/\\]rustc[/\\][0-9a-f]{40}[/\\]|[/\\]\.cargo[/\\]registry[/\\]`.
+fn is_rust_library_path(s: &str) -> bool {
+    #[inline]
+    fn is_sep(b: u8) -> bool {
+        b == b'/' || b == b'\\'
+    }
+    let b = s.as_bytes();
+    for (i, &byte) in b.iter().enumerate() {
+        if !is_sep(byte) {
+            continue;
+        }
+        let after = &b[i + 1..];
+        if let Some(rest) = after.strip_prefix(b"rustc")
+            && rest.len() >= 42
+            && is_sep(rest[0])
+            && rest[1..41]
+                .iter()
+                .all(|&c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            && is_sep(rest[41])
+        {
+            return true;
+        }
+        if let Some(rest) = after.strip_prefix(b".cargo")
+            && rest.first().copied().is_some_and(is_sep)
+            && let Some(after_reg) = rest[1..].strip_prefix(b"registry")
+            && after_reg.first().copied().is_some_and(is_sep)
+        {
+            return true;
+        }
+    }
+    false
+}
 /// Symbols of the Rust runtime, the standard library and the platform start-up code.
 const RUST_LIBRARY: [&str; 17] = [
     "std::",
@@ -1101,13 +1250,13 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         // A run of deprecation warnings states each distinct message once, followed by
         // every package version it applies to.
         if eligible
-            && let Some((warning, prefix)) = deprecation_style(format)
-            && warning.is_match(line)
+            && let Some((parse, prefix)) = deprecation_style(format)
+            && parse(line).is_some()
         {
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
-                warning.is_match(strip(next))
+                parse(strip(next)).is_some()
             });
-            match group_deprecations(&input[pos..pos + bytes], warning, prefix) {
+            match group_deprecations(&input[pos..pos + bytes], parse, prefix) {
                 Some((grouped, omitted)) => {
                     out.push_str(&grouped);
                     removed += omitted;
@@ -1123,7 +1272,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         if eligible
             && format == Format::Npm
             && line == NPM_FUND_HINT
-            && previous_line(input, pos).is_some_and(|before| NPM_FUNDING.is_match(before))
+            && previous_line(input, pos).is_some_and(is_npm_funding)
         {
             removed += 1;
             pos += raw.len();
@@ -1400,12 +1549,14 @@ struct Deprecation<'a> {
     specs: Vec<(&'a str, usize)>,
 }
 
-/// The deprecation warning of npm or yarn and the text in front of its package
-/// specs. Each match has the spec as group 1 and the message as group 2.
-fn deprecation_style(format: Format) -> Option<(&'static Regex, &'static str)> {
+type DeprecationParser = fn(&str) -> Option<(&str, &str)>;
+
+/// The deprecation warning parser of npm or yarn and the text in front of its package
+/// specs. Each parser returns `(spec, message)`.
+fn deprecation_style(format: Format) -> Option<(DeprecationParser, &'static str)> {
     match format {
-        Format::Npm => Some((&NPM_DEPRECATED, "npm warn deprecated ")),
-        Format::Yarn => Some((&YARN_DEPRECATED, "warning ")),
+        Format::Npm => Some((parse_npm_deprecated, "npm warn deprecated ")),
+        Format::Yarn => Some((parse_yarn_deprecated, "warning ")),
         _ => None,
     }
 }
@@ -1416,14 +1567,17 @@ fn deprecation_style(format: Format) -> Option<(&'static Regex, &'static str)> {
 /// version, its count and every message stays; only the repetition of the text and the
 /// order between different messages is lost. Returns the lines and how many fewer
 /// there are, or `None` when no message repeats.
-fn group_deprecations(run: &str, warning: &Regex, prefix: &str) -> Option<(String, usize)> {
+fn group_deprecations(
+    run: &str,
+    parse: DeprecationParser,
+    prefix: &str,
+) -> Option<(String, usize)> {
     let mut groups: Vec<Deprecation> = Vec::new();
     let mut by_message: HashMap<&str, usize> = HashMap::new();
     let mut by_spec: HashMap<(usize, &str), usize> = HashMap::new();
     let mut lines = 0;
     for raw in run.split_inclusive('\n') {
-        let found = warning.captures(strip(raw))?;
-        let (spec, message) = (found.get(1)?.as_str(), found.get(2)?.as_str());
+        let (spec, message) = parse(strip(raw))?;
         let group = *by_message.entry(message).or_insert_with(|| {
             groups.push(Deprecation {
                 message,
@@ -1846,13 +2000,13 @@ fn library_frame(rest: &str) -> Option<Family> {
     let mut lines = rest.split_inclusive('\n').map(strip);
     let line = lines.next()?;
     if let Some(path) = parse_py_frame(line) {
-        return PY_LIBRARY.is_match(path).then_some(Family::Python);
+        return is_py_library(path).then_some(Family::Python);
     }
     if let Some(symbol) = parse_rust_frame(line) {
         let runtime = RUST_LIBRARY.iter().any(|prefix| symbol.starts_with(prefix))
             || lines
                 .next()
-                .is_some_and(|at| is_rust_at(at) && RUST_LIBRARY_PATH.is_match(at));
+                .is_some_and(|at| is_rust_at(at) && is_rust_library_path(at));
         return runtime.then_some(Family::Rust);
     }
     let after_at = strip_leading_ws(line)?.strip_prefix("at ")?;
@@ -3156,6 +3310,7 @@ fn is_npm_http_ok(line: &str) -> bool {
 #[cfg(test)]
 mod fast_path_tests {
     use super::*;
+    use regex::Regex;
 
     #[test]
     fn parse_pytest_pass_matches_reference_regex_on_edge_cases() {
@@ -3685,6 +3840,113 @@ mod fast_path_tests {
                     .and_then(|c| c.get(1))
                     .map(|m| m.as_str()),
                 "pip_file: {s:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn final_five_zero_regex_parsers_match_original_regexes() {
+        let re_npm_dep = Regex::new(r"^npm warn deprecated (\S+@\S*): (\S[^\r\n]*)$").unwrap();
+        let re_npm_fund = Regex::new(r"^\d+ packages? (?:is|are) looking for funding$").unwrap();
+        let re_yarn_dep = Regex::new(r"^warning ((?:\S+ > )*\S+@[^\s:]+): (\S[^\r\n]*)$").unwrap();
+        let re_py_lib = Regex::new(
+            r"(?i)[/\\](?:site|dist)-packages[/\\]|^<frozen |[/\\]lib[/\\]python3[\d.]*[/\\]|[/\\]python3\d*[/\\]lib[/\\]|[/\\]pythoncore-[^/\\]+[/\\]lib[/\\]",
+        )
+        .unwrap();
+        let re_rust_lib_path =
+            Regex::new(r"[/\\]rustc[/\\][0-9a-f]{40}[/\\]|[/\\]\.cargo[/\\]registry[/\\]").unwrap();
+
+        let dep_and_fund_cases = [
+            "",
+            "npm warn deprecated inflight@1.0.6: This module is not supported",
+            "npm warn deprecated @babel/plugin-proposal@7.0.0: use @babel/plugin-transform",
+            "npm warn deprecated @humanwhocodes/config-array@0.11.14: Use @eslint/config-array instead",
+            "npm warn deprecated pkg@: empty version still matches",
+            "npm warn deprecated pkg@http://example.com:8080: colon inside spec",
+            "npm warn deprecated pkg@1.0: : colon message",
+            "npm warn deprecated pkg@1.0:  two spaces fail",
+            "npm warn deprecated @1.0: missing name fails",
+            "npm warn deprecated pkg: no at sign fails",
+            "npm warn deprecated pkg@1.0: ",
+            "npm warn deprecated pkg@1.0: msg\nwith newline",
+            "npm warn deprecated pkg@1.0: msg\rwith cr",
+            "1 package is looking for funding",
+            "42 packages are looking for funding",
+            "1 packages is looking for funding",
+            "0 package are looking for funding",
+            "packages are looking for funding",
+            " 42 packages are looking for funding",
+            "42 packages are looking for funding ",
+            "warning inflight@1.0.6: This module is not supported",
+            "warning a > b > c@1.2.3: deprecated chain",
+            "warning @scope/a@1.0 > @scope/b@2.0: scoped chain",
+            "warning a@1: > b@2: greedy chain consumes colon",
+            "warning a@1: > not-a-spec",
+            "warning a@1:2: colon in version fails",
+            "warning a@: empty version fails",
+            "warning @1.0: missing name fails",
+            r#"warning "x" has unmet peer dependency"#,
+            "warning a@1.0:  two spaces fail",
+            "warning  a@1.0: leading space fails",
+            "warning a@1.0: ok\nnewline",
+        ];
+
+        for s in dep_and_fund_cases {
+            assert_eq!(
+                parse_npm_deprecated(s),
+                re_npm_dep
+                    .captures(s)
+                    .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str())),
+                "npm_deprecated: {s:?}"
+            );
+            assert_eq!(
+                is_npm_funding(s),
+                re_npm_fund.is_match(s),
+                "npm_funding: {s:?}"
+            );
+            assert_eq!(
+                parse_yarn_deprecated(s),
+                re_yarn_dep
+                    .captures(s)
+                    .map(|c| (c.get(1).unwrap().as_str(), c.get(2).unwrap().as_str())),
+                "yarn_deprecated: {s:?}"
+            );
+        }
+
+        let path_cases = [
+            "",
+            "<frozen importlib._bootstrap>",
+            "<FROZEN runpy>",
+            " <frozen importlib>",
+            "/usr/lib/python3.12/site-packages/requests/api.py",
+            "C:\\Users\\dev\\venv\\Lib\\SITE-PACKAGES\\pkg\\mod.py",
+            "/usr/lib/python3/dist-packages/urllib3/poolmanager.py",
+            "/usr/lib/python3.11/json/__init__.py",
+            "/usr/LIB/PYTHON3/os.py",
+            "/usr/lib/python3.12.1/http/client.py",
+            "/usr/lib/python2.7/os.py",
+            "C:\\Python312\\Lib\\urllib\\request.py",
+            "/opt/python3/lib/asyncio/base_events.py",
+            "C:\\Program Files\\PythonCore-3.13\\Lib\\socket.py",
+            "/opt/pythoncore-/lib/os.py",
+            "/home/user/project/src/app.py",
+            "/home/user/site-packages-extra/app.py",
+            "at /rustc/4eb161250e340c8f48f66e2b929ef4a5bed7c181/library/std/src/panicking.rs:645:5",
+            "at C:\\rustc\\0123456789abcdef0123456789abcdef01234567\\library\\core\\src\\ops.rs:1:1",
+            "at /rustc/4eb161250e340c8f48f66e2b929ef4a5bed7c18/library/std/src/panicking.rs:1:1",
+            "at /rustc/4EB161250E340C8F48F66E2B929EF4A5BED7C181/library/std/src/panicking.rs:1:1",
+            "at /home/user/.cargo/registry/src/index.crates.io-6f17d22bba15001f/tokio-1.0.0/src/lib.rs:10:5",
+            "at C:\\Users\\dev\\.cargo\\registry\\src\\foo\\lib.rs:1:1",
+            "at /home/user/cargo/registry/src/lib.rs:1:1",
+            "at ./src/main.rs:42:5",
+        ];
+
+        for s in path_cases {
+            assert_eq!(is_py_library(s), re_py_lib.is_match(s), "py_library: {s:?}");
+            assert_eq!(
+                is_rust_library_path(s),
+                re_rust_lib_path.is_match(s),
+                "rust_library_path: {s:?}"
             );
         }
     }
