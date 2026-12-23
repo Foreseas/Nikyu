@@ -906,14 +906,24 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitLsFiles => return Some(git_ls_files_view(input, policy)),
         _ => {}
     }
-    let view = line_view(input, format, policy);
     if format == Format::Cargo
         && !policy.no_summary
-        && let Some(summary) = cargo_test_success(input, policy)
-        && marked_len(&summary) < marked_len(&view)
+        && let Some((summary, provably_shorter)) = cargo_test_success(input, policy)
     {
-        return Some(summary);
+        if provably_shorter {
+            return Some(summary);
+        }
+        let view = line_view(input, format, policy);
+        if marked_len(&summary) < marked_len(&view) {
+            return Some(summary);
+        }
+        return if view.1 == 0 && view.0.len() == input.len() && view.0 == input {
+            None
+        } else {
+            Some(view)
+        };
     }
+    let view = line_view(input, format, policy);
     if view.1 == 0 && view.0.len() == input.len() && view.0 == input {
         None
     } else {
@@ -966,7 +976,7 @@ fn looks_like_cargo_progress(line: &str) -> bool {
 /// Pure-slice equivalent of `PYTEST_PASS` (`^([^\r\n]+::[^\r\n]+) PASSED(?: +\[ *\d+%\])?$`).
 #[inline]
 fn parse_pytest_pass(line: &str) -> Option<&str> {
-    if line.contains('\r') {
+    if !matches!(line.as_bytes().last(), Some(b'D' | b']')) || line.contains('\r') {
         return None;
     }
     let before_pct = if let Some(without_close) = line.strip_suffix(']') {
@@ -1019,9 +1029,10 @@ fn run_at(
     policy: &Policy,
     mut member: impl FnMut(&str) -> bool,
 ) -> (usize, usize) {
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
     let (mut lines, mut bytes) = (0, 0);
     for raw in input[pos..].split_inclusive('\n') {
-        if policy.protects(line + lines, raw) || !member(raw) {
+        if (has_policy && policy.protects(line + lines, raw)) || !member(raw) {
             break;
         }
         lines += 1;
@@ -1058,51 +1069,73 @@ impl ReportTail {
 /// Walks the input once without an index of its lines: memory stays proportional to
 /// the input, not to its line count (16 MiB of one-byte lines would otherwise need
 /// 256 MiB of line slices). Look-ahead rescans from the current byte offset.
+#[inline]
+fn enters_test_protected_section(line: &str) -> bool {
+    let bytes = line.as_bytes();
+    if bytes.contains(&b'F')
+        && (line.contains("FAILURES")
+            || line.contains("Failed Tests")
+            || line.trim_start().starts_with("FAIL "))
+    {
+        return true;
+    }
+    if line.contains("ERRORS") {
+        return true;
+    }
+    if bytes.contains(&b'U') && line.contains("Unhandled Errors") {
+        return true;
+    }
+    if line.contains("summary")
+        && (line.contains("warnings summary") || line.contains("short test summary"))
+    {
+        return true;
+    }
+    false
+}
+
 fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
+    use std::fmt::Write as _;
     let lines = || input.split_inclusive('\n');
     let mut out = String::with_capacity(input.len());
     let mut removed = 0;
     let mut protected_section = false;
-    // A test that pytest-rerunfailures had to rerun is a flaky signal, so every
-    // line of a node id with a RERUN line (classic `<id> RERUN [ n%]` or xdist
-    // `[gwN] [ n%] RERUN <id> `) stays verbatim: its RERUN lines (never matched by
-    // a drop rule), its start lines, and its final PASSED line. Passing tests
-    // without a rerun are omitted as before.
-    let (rerun, mut xdist_passed): (HashSet<&str>, HashMap<&str, usize>) =
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
+    let (has_xdist, rerun, mut xdist_passed): (bool, HashSet<&str>, HashMap<&str, usize>) =
         if format == Format::Pytest {
+            let has_rerun = input.contains(" RERUN");
+            let has_xdist = input.contains("[gw");
             let mut rerun: HashSet<&str> = HashSet::new();
             let mut passed: HashMap<&str, usize> = HashMap::new();
-            // Single pass with cheap substring pre-filters avoids 3 full-file regex scans.
-            for raw in lines() {
-                let line = strip(raw);
-                if line.contains(" RERUN") {
-                    if let Some(id) =
-                        parse_pytest_rerun(line).or_else(|| parse_xdist_status(line, "RERUN"))
-                    {
-                        rerun.insert(id);
+            if has_rerun || has_xdist {
+                for raw in lines() {
+                    if has_rerun && raw.contains(" RERUN") {
+                        let line = strip(raw);
+                        if let Some(id) =
+                            parse_pytest_rerun(line).or_else(|| parse_xdist_status(line, "RERUN"))
+                        {
+                            rerun.insert(id);
+                        }
+                    } else if has_xdist && raw.starts_with("[gw") && raw.contains("] PASSED ") {
+                        let line = strip(raw);
+                        if let Some(id) = parse_xdist_status(line, "PASSED") {
+                            *passed.entry(id).or_default() += 1;
+                        }
                     }
-                } else if line.starts_with("[gw")
-                    && line.contains("] PASSED ")
-                    && let Some(id) = parse_xdist_status(line, "PASSED")
-                {
-                    *passed.entry(id).or_default() += 1;
+                }
+                if !rerun.is_empty() {
+                    passed.retain(|id, _| !rerun.contains(id));
                 }
             }
-            if !rerun.is_empty() {
-                passed.retain(|id, _| !rerun.contains(id));
-            }
-            (rerun, passed)
+            (has_xdist, rerun, passed)
         } else {
-            (HashSet::new(), HashMap::new())
+            (false, HashSet::new(), HashMap::new())
         };
-    // pip names each file it fetches twice: as `.metadata` under its `Collecting`
-    // line and again when it downloads the file itself. The second one is omitted.
+    let is_test_runner = matches!(format, Format::Pytest | Format::Vitest);
+    let is_git_status_header = format == Format::GitStatus
+        && (input.starts_with("On branch ") || input.starts_with("HEAD detached "));
     let mut pip_metadata: HashSet<&str> = HashSet::new();
-    // MSBuild prints every diagnostic again below `Build succeeded.` or `Build FAILED.`.
-    // The second copy of a line that was shown before that result is omitted.
     let mut dotnet_seen: HashSet<&str> = HashSet::new();
     let mut dotnet_summary = false;
-    // pnpm redraws one progress line in place; only the last one is a result.
     let last_progress = if format == Format::Pnpm {
         let mut offset = 0;
         let mut last = None;
@@ -1117,26 +1150,33 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         None
     };
     let mut tail = ReportTail::Other;
+    let mut copy_start: Option<usize> = None;
+    let mut copy_end = 0usize;
     let (mut pos, mut i) = (0, 0);
     while pos < input.len() {
         let raw = next_line(&input[pos..]);
         let line = strip(raw);
-        let protected = policy.protects(i + 1, raw);
-        let before = tail;
-        tail = tail.next(line);
-        if matches!(format, Format::Pytest | Format::Vitest)
-            && (line.contains("FAILURES")
-                || line.contains("ERRORS")
-                || line.contains("warnings summary")
-                || line.contains("short test summary")
-                || line.contains("Failed Tests")
-                || line.contains("Unhandled Errors")
-                || line.trim_start().starts_with("FAIL "))
-        {
-            protected_section = true;
+        let protected = has_policy && policy.protects(i + 1, raw);
+        let before = if format == Format::Cargo {
+            let b = tail;
+            tail = tail.next(line);
+            b
+        } else {
+            ReportTail::Other
+        };
+        if !protected_section && is_test_runner && enters_test_protected_section(line) {
+            // For Pytest and Vitest, protected_section is never exited: the entire tail stays verbatim.
+            emit_verbatim(
+                &mut out,
+                input,
+                &mut copy_start,
+                &mut copy_end,
+                pos,
+                input.len(),
+            );
+            break;
         }
-        // libtest's failure report: captured output, panics, and the failed names.
-        if format == Format::Cargo && line == "failures:" {
+        if !protected_section && format == Format::Cargo && line == "failures:" {
             protected_section = true;
         }
         let eligible = !protected && !protected_section;
@@ -1156,9 +1196,10 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             && match format {
                 Format::Pytest => {
                     if let Some(id) = parse_pytest_pass(line) {
-                        !rerun.contains(id)
-                    } else if line.starts_with("[gw") && line.contains("] PASSED ") {
-                        parse_xdist_status(line, "PASSED").is_some_and(|id| !rerun.contains(id))
+                        rerun.is_empty() || !rerun.contains(id)
+                    } else if has_xdist && line.starts_with("[gw") && line.contains("] PASSED ") {
+                        parse_xdist_status(line, "PASSED")
+                            .is_some_and(|id| rerun.is_empty() || !rerun.contains(id))
                     } else if !xdist_passed.is_empty()
                         && line.ends_with(' ')
                         && line.contains("::")
@@ -1174,7 +1215,9 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                     {
                         true
                     } else {
-                        line.contains("...") && is_pytest_dots(line)
+                        matches!(line.as_bytes().last(), Some(b'.' | b']'))
+                            && line.contains("...")
+                            && is_pytest_dots(line)
                     }
                 }
                 Format::Vitest => is_vitest_pass(line),
@@ -1189,10 +1232,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 }
                 Format::Bun => is_bun_pass(line),
                 Format::GitStatus => {
-                    // Only the exact standard advice syntax; paths and status are retained.
-                    (input.starts_with("On branch ") || input.starts_with("HEAD detached "))
-                        && line.starts_with("  (use \"git ")
-                        && line.ends_with(')')
+                    is_git_status_header && line.starts_with("  (use \"git ") && line.ends_with(')')
                 }
                 Format::Pip => {
                     is_pip_progress(line)
@@ -1206,7 +1246,6 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             i += 1;
             continue;
         }
-        // A run of Cargo progress lines becomes one counted marker line.
         if eligible
             && format == Format::Cargo
             && looks_like_cargo_progress(line)
@@ -1227,39 +1266,42 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 },
             );
             if run >= 3 {
-                let detail: Vec<String> = ["Compiling", "Checking"]
-                    .iter()
-                    .zip(counts)
-                    .filter(|(_, count)| *count > 0)
-                    .map(|(status, count)| format!("{status} {count}"))
-                    .collect();
-                out.push_str(&format!(
-                    "[nikyu: {run} cargo progress lines collapsed: {}]\n",
-                    detail.join(", ")
-                ));
+                flush_copy(&mut out, input, &mut copy_start, copy_end);
+                let _ = write!(out, "[nikyu: {run} cargo progress lines collapsed: ");
+                let mut wrote_any = false;
+                if counts[0] > 0 {
+                    let _ = write!(out, "Compiling {}", counts[0]);
+                    wrote_any = true;
+                }
+                if counts[1] > 0 {
+                    if wrote_any {
+                        out.push_str(", ");
+                    }
+                    let _ = write!(out, "Checking {}", counts[1]);
+                }
+                out.push_str("]\n");
                 removed += run;
                 pos += bytes;
                 i += run;
                 continue;
             }
         }
-        // A run of successful npm HTTP requests and cache hits becomes one counted line.
         if eligible && format == Format::Npm && is_npm_http_ok(line) {
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| {
                 is_npm_http_ok(strip(next))
             });
             if run >= 3 {
-                out.push_str(&format!(
-                    "[nikyu: {run} successful npm http requests and cache hits omitted]\n"
-                ));
+                flush_copy(&mut out, input, &mut copy_start, copy_end);
+                let _ = writeln!(
+                    out,
+                    "[nikyu: {run} successful npm http requests and cache hits omitted]"
+                );
                 removed += run;
                 pos += bytes;
                 i += run;
                 continue;
             }
         }
-        // A run of deprecation warnings states each distinct message once, followed by
-        // every package version it applies to.
         if eligible
             && let Some((parse, prefix)) = deprecation_style(format)
             && parse(line).is_some()
@@ -1269,17 +1311,23 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             });
             match group_deprecations(&input[pos..pos + bytes], parse, prefix) {
                 Some((grouped, omitted)) => {
+                    flush_copy(&mut out, input, &mut copy_start, copy_end);
                     out.push_str(&grouped);
                     removed += omitted;
                 }
-                None => out.push_str(&input[pos..pos + bytes]),
+                None => emit_verbatim(
+                    &mut out,
+                    input,
+                    &mut copy_start,
+                    &mut copy_end,
+                    pos,
+                    pos + bytes,
+                ),
             }
             pos += bytes;
             i += run;
             continue;
         }
-        // The explanation of the funding count and the advice below the vulnerability
-        // count are the same fixed text on every install.
         if eligible
             && format == Format::Npm
             && line == NPM_FUND_HINT
@@ -1295,7 +1343,6 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 let next = strip(next);
                 next.is_empty() || NPM_AUDIT_ADVICE.contains(&next)
             });
-            // The advice ends with its last line; blank lines after it stay.
             let (mut lines, mut kept, mut offset) = (0, 0, 0);
             for (k, advice) in input[pos..pos + bytes].split_inclusive('\n').enumerate() {
                 offset += advice.len();
@@ -1308,8 +1355,6 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
             i += lines;
             continue;
         }
-        // Ruff's concise format and explicit log mode support consecutive exact
-        // repeats. Never deduplicate across intervening events or protected lines.
         if eligible
             && matches!(format, Format::Logs | Format::Ruff)
             && !line.trim().is_empty()
@@ -1317,6 +1362,7 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         {
             let (run, bytes) = run_at(input, pos, i + 1, policy, |next| next == raw);
             if run >= 3 {
+                flush_copy(&mut out, input, &mut copy_start, copy_end);
                 push_repeat(&mut out, raw, run);
                 removed += run - 1;
                 pos += bytes;
@@ -1324,7 +1370,14 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
                 continue;
             }
         }
-        out.push_str(raw);
+        emit_verbatim(
+            &mut out,
+            input,
+            &mut copy_start,
+            &mut copy_end,
+            pos,
+            pos + raw.len(),
+        );
         if protected_section
             && format == Format::Cargo
             && is_cargo_result_failed(line)
@@ -1335,9 +1388,9 @@ fn line_view(input: &str, format: Format, policy: &Policy) -> (String, usize) {
         pos += raw.len();
         i += 1;
     }
+    flush_copy(&mut out, input, &mut copy_start, copy_end);
     (out, removed)
 }
-
 /// One compiler or linter diagnostic split into the part that differs (where it is) and
 /// the part that repeats (what it says).
 struct Diagnostic<'a> {
@@ -1668,7 +1721,7 @@ struct TestBlock {
 /// both). Anything else returns `None` so the line-based view applies instead: a
 /// failure, a warning, captured output, a truncated run or a protected line.
 /// Returns the view and the number of omitted lines.
-fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
+fn cargo_test_success(input: &str, policy: &Policy) -> Option<((String, usize), bool)> {
     let mut kept = String::new();
     let mut kept_lines = 0;
     let mut block: Option<TestBlock> = None;
@@ -1678,14 +1731,17 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
     let (mut ran, mut executed) = (0usize, 0usize);
     // a test target announced by cargo whose `running N tests` line has not arrived yet
     let mut pending = false;
+    let has_policy = !policy.keep.is_empty() || !policy.protected.is_empty();
     let mut total_lines = 0;
+    let mut extra_dropped_bytes = 0usize;
     for (i, raw) in input.split_inclusive('\n').enumerate() {
         total_lines += 1;
-        if policy.protects(i + 1, raw) {
+        if has_policy && policy.protects(i + 1, raw) {
             return None;
         }
-        let line = raw.trim_end_matches(['\r', '\n']);
-        if line.trim().is_empty() {
+        let line = strip(raw);
+        if line.is_empty() || line.trim().is_empty() {
+            extra_dropped_bytes += raw.len();
             continue;
         }
         if is_test_ok(line) {
@@ -1699,11 +1755,13 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
             if block.is_some() || pending {
                 return None;
             }
+            extra_dropped_bytes += raw.len();
             pending = true;
         } else if let Some(expected) = parse_cargo_running_tests(line) {
             if block.is_some() {
                 return None;
             }
+            extra_dropped_bytes += raw.len();
             pending = false;
             block = Some(TestBlock {
                 expected,
@@ -1720,7 +1778,6 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
             let counts = parse_cargo_result_ok(line)?;
             let open = block.take()?;
             let (passed, ignored, measured) = (counts[0], counts[1], counts[2]);
-            // Benchmarks are not part of `cargo test`, and no record can back a measured count.
             if measured != 0
                 || (open.passed, open.ignored) != (passed, ignored)
                 || open.expected != passed.checked_add(ignored)?
@@ -1733,6 +1790,8 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
                 kept.push_str(&open.ignored_lines);
                 kept.push_str(raw);
                 kept_lines += 1;
+            } else {
+                extra_dropped_bytes += raw.len();
             }
             for (total, n) in totals.iter_mut().zip(&counts) {
                 *total = total.checked_add(*n)?;
@@ -1741,15 +1800,14 @@ fn cargo_test_success(input: &str, policy: &Policy) -> Option<(String, usize)> {
     }
     let omitted = total_lines - kept_lines;
     let [passed, ignored, measured, filtered] = totals;
-    // A run that executed no test is not an "all passed" run (for example a filter
-    // that matched nothing): the line-based view keeps its result lines as they are.
     if block.is_some() || pending || ran == 0 || omitted == 0 || passed == 0 {
         return None;
     }
     let head = format!(
         "cargo test: all passed: {passed} passed, 0 failed, {ignored} ignored, {measured} measured, {filtered} filtered out; {executed} of {ran} test binaries ran tests\n"
     );
-    Some((head + &kept, omitted))
+    let provably_shorter = extra_dropped_bytes > head.len() + 32;
+    Some(((head + &kept, omitted), provably_shorter))
 }
 
 /// Unchanged lines of a hunk waiting for the next changed line or the hunk's end.
@@ -2443,7 +2501,7 @@ mod tests {
                     "\n".repeat(blanks)
                 );
                 let view = line_view(&input, Format::Cargo, &policy);
-                let Some(summary) = cargo_test_success(&input, &policy) else {
+                let Some((summary, _)) = cargo_test_success(&input, &policy) else {
                     continue;
                 };
                 let chosen = transform(&input, Format::Cargo, &policy).unwrap();
