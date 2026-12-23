@@ -915,6 +915,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::GitTag => return Some(git_tag_view(input, policy)),
         Format::GitStashList => return Some(git_stash_list_view(input, policy)),
         Format::GitReflog => return Some(git_reflog_view(input, policy)),
+        Format::GitSubmoduleStatus => return Some(git_submodule_status_view(input, policy)),
         Format::Pnpm => return Some(pnpm_view(input, policy)),
         Format::Yarn => return Some(yarn_view(input, policy)),
         Format::Ruff => return Some(ruff_view(input, policy)),
@@ -4796,6 +4797,109 @@ fn git_reflog_view(input: &str, policy: &Policy) -> (String, usize) {
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_reflog_line(line) == GitReflogLine::OmittableEntry
+            && !policy.protects(idx + 1, line)
+        {
+            seen_omittable += 1;
+            if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitSubmoduleStatusLine {
+    Empty,
+    Diagnostic,
+    DirtyEntry,
+    CleanEntry,
+    Invalid,
+}
+
+fn classify_git_submodule_status_line(line: &str) -> GitSubmoduleStatusLine {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
+        return GitSubmoduleStatusLine::Invalid;
+    }
+    if body.is_empty() {
+        return GitSubmoduleStatusLine::Empty;
+    }
+    if is_git_ls_files_diagnostic(body) {
+        return GitSubmoduleStatusLine::Diagnostic;
+    }
+    if body.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return GitSubmoduleStatusLine::Invalid;
+    }
+    let prefix = body.as_bytes()[0];
+    if !matches!(prefix, b' ' | b'-' | b'+' | b'U') {
+        return GitSubmoduleStatusLine::Invalid;
+    }
+    let rest = &body[1..];
+    let Some((sha, path)) = rest.split_once(' ') else {
+        return GitSubmoduleStatusLine::Invalid;
+    };
+    if !(sha.len() == 40 || sha.len() == 64) || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return GitSubmoduleStatusLine::Invalid;
+    }
+    if path.is_empty() || path.starts_with(' ') {
+        return GitSubmoduleStatusLine::Invalid;
+    }
+    if prefix == b' ' {
+        GitSubmoduleStatusLine::CleanEntry
+    } else {
+        GitSubmoduleStatusLine::DirtyEntry
+    }
+}
+
+fn git_submodule_status_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_entries = 0usize;
+    let mut total_omittable = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_submodule_status_line(line) {
+            GitSubmoduleStatusLine::Invalid => return (input.to_owned(), 0),
+            GitSubmoduleStatusLine::Empty | GitSubmoduleStatusLine::Diagnostic => {}
+            GitSubmoduleStatusLine::DirtyEntry => {
+                total_entries += 1;
+            }
+            GitSubmoduleStatusLine::CleanEntry => {
+                total_entries += 1;
+                if !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_entries == 0
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len().min(4096));
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if classify_git_submodule_status_line(line) == GitSubmoduleStatusLine::CleanEntry
             && !policy.protects(idx + 1, line)
         {
             seen_omittable += 1;

@@ -1434,8 +1434,38 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("tag") if !has_git_tag_raw_flag(&mut args) => Format::GitTag,
         Some("stash") if is_git_stash_list_compactable(&mut args) => Format::GitStashList,
         Some("reflog") if is_git_reflog_compactable(&mut args) => Format::GitReflog,
+        Some("submodule") if is_git_submodule_status_compactable(&mut args) => {
+            Format::GitSubmoduleStatus
+        }
         _ => Format::Raw,
     }
+}
+
+fn is_git_submodule_status_compactable<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    let subcmd = loop {
+        match args.next() {
+            Some("-q" | "--quiet") => continue,
+            other => break other,
+        }
+    };
+    if subcmd != Some("status") {
+        return false;
+    }
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return false;
+        }
+        if let Some(short) = arg.strip_prefix('-')
+            && !short.starts_with('-')
+            && short.bytes().any(|b| b == b'h')
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_git_reflog_compactable<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3841,6 +3871,84 @@ mod tests {
             &["git", "ls-files", "--help"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_submodule_status_detection_and_option_guards() {
+        for command in [
+            &["git", "submodule", "status"][..],
+            &["git", "submodule", "--quiet", "status"][..],
+            &["git", "submodule", "-q", "status", "--cached"][..],
+            &["git", "submodule", "status", "--recursive"][..],
+            &[
+                "git",
+                "submodule",
+                "status",
+                "--cached",
+                "--recursive",
+                "libs/",
+            ][..],
+            &["git", "submodule", "status", "--", "-h"][..],
+            &["git", "-C", "repo", "submodule", "status"][..],
+            &[
+                "git",
+                "--no-pager",
+                "--git-dir=.git",
+                "--work-tree=.",
+                "submodule",
+                "status",
+            ][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::GitSubmoduleStatus,
+                "expected GitSubmoduleStatus for {command:?}"
+            );
+        }
+
+        for command in [
+            &["git", "submodule"][..],
+            &[
+                "git",
+                "submodule",
+                "add",
+                "https://example.com/repo.git",
+                "libs/a",
+            ][..],
+            &["git", "submodule", "init"][..],
+            &["git", "submodule", "update", "--init", "--recursive"][..],
+            &["git", "submodule", "deinit", "-f", "libs/a"][..],
+            &["git", "submodule", "sync"][..],
+            &["git", "submodule", "absorbgitdirs"][..],
+            &[
+                "git",
+                "submodule",
+                "set-branch",
+                "--branch",
+                "main",
+                "libs/a",
+            ][..],
+            &[
+                "git",
+                "submodule",
+                "set-url",
+                "libs/a",
+                "https://example.com/new.git",
+            ][..],
+            &["git", "submodule", "foreach", "git status"][..],
+            &["git", "submodule", "summary"][..],
+            &["git", "submodule", "-h"][..],
+            &["git", "submodule", "--help"][..],
+            &["git", "submodule", "status", "-h"][..],
+            &["git", "submodule", "status", "--help"][..],
+            &["git", "submodule", "status", "-qh"][..],
+        ] {
+            assert_eq!(
+                detect(&args(command)),
+                Format::Raw,
+                "expected Raw for {command:?}"
+            );
         }
     }
 

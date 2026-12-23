@@ -54,6 +54,7 @@ pub enum Format {
     GitTag,
     GitStashList,
     GitReflog,
+    GitSubmoduleStatus,
 }
 
 impl Format {
@@ -94,6 +95,7 @@ impl Format {
         Self::GitTag,
         Self::GitStashList,
         Self::GitReflog,
+        Self::GitSubmoduleStatus,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -134,6 +136,7 @@ impl Format {
             Self::GitTag => "git-tag",
             Self::GitStashList => "git-stash-list",
             Self::GitReflog => "git-reflog",
+            Self::GitSubmoduleStatus => "git-submodule-status",
         }
     }
 
