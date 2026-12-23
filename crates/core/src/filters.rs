@@ -906,6 +906,7 @@ pub(crate) fn transform(input: &str, format: Format, policy: &Policy) -> Option<
         Format::UvTree => return Some(uv_tree_view(input, policy)),
         Format::GitLsFiles => return Some(git_ls_files_view(input, policy)),
         Format::GitBranch => return Some(git_branch_view(input, policy)),
+        Format::GitTag => return Some(git_tag_view(input, policy)),
         _ => {}
     }
     if format == Format::Cargo
@@ -4001,6 +4002,99 @@ fn git_branch_view(input: &str, policy: &Policy) -> (String, usize) {
 
     for (idx, line) in input.split_inclusive('\n').enumerate() {
         if classify_git_branch_line(line) == GitBranchLine::OmittableBranch
+            && !policy.protects(idx + 1, line)
+        {
+            seen_omittable += 1;
+            if seen_omittable <= HEAD_ROWS || seen_omittable > total_omittable - TAIL_ROWS {
+                out.push_str(line);
+            } else {
+                omitted += 1;
+            }
+        } else {
+            out.push_str(line);
+        }
+    }
+
+    if omitted == 0 {
+        (input.to_owned(), 0)
+    } else {
+        (out, omitted)
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum GitTagLine {
+    Empty,
+    Diagnostic,
+    OmittableTag,
+    Invalid,
+}
+
+fn classify_git_tag_line(line: &str) -> GitTagLine {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let body = body.strip_suffix('\r').unwrap_or(body);
+    if body.bytes().any(|b| b == 0 || b == b'\t' || b == b'\r') {
+        return GitTagLine::Invalid;
+    }
+    if body.is_empty() {
+        return GitTagLine::Empty;
+    }
+    if is_git_ls_files_diagnostic(body) {
+        return GitTagLine::Diagnostic;
+    }
+    if body
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b < 0x20 || b == 0x7f)
+    {
+        return GitTagLine::Invalid;
+    }
+    GitTagLine::OmittableTag
+}
+
+fn git_tag_view(input: &str, policy: &Policy) -> (String, usize) {
+    const HEAD_ROWS: usize = 8;
+    const TAIL_ROWS: usize = 4;
+
+    let mut total_lines = 0usize;
+    let mut total_tags = 0usize;
+    let mut total_omittable = 0usize;
+    let mut has_multi_char_tag = false;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        total_lines += 1;
+        match classify_git_tag_line(line) {
+            GitTagLine::Invalid => return (input.to_owned(), 0),
+            GitTagLine::Empty | GitTagLine::Diagnostic => {}
+            GitTagLine::OmittableTag => {
+                total_tags += 1;
+                if !has_multi_char_tag {
+                    let body = line.strip_suffix('\n').unwrap_or(line);
+                    let body = body.strip_suffix('\r').unwrap_or(body);
+                    if body.len() >= 2 {
+                        has_multi_char_tag = true;
+                    }
+                }
+                if !policy.protects(idx + 1, line) {
+                    total_omittable += 1;
+                }
+            }
+        }
+    }
+
+    if total_tags == 0
+        || !has_multi_char_tag
+        || total_lines <= HEAD_ROWS + TAIL_ROWS
+        || total_omittable <= HEAD_ROWS + TAIL_ROWS
+    {
+        return (input.to_owned(), 0);
+    }
+
+    let mut out = String::with_capacity(input.len());
+    let mut seen_omittable = 0usize;
+    let mut omitted = 0usize;
+
+    for (idx, line) in input.split_inclusive('\n').enumerate() {
+        if classify_git_tag_line(line) == GitTagLine::OmittableTag
             && !policy.protects(idx + 1, line)
         {
             seen_omittable += 1;

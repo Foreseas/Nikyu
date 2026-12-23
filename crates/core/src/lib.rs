@@ -51,6 +51,7 @@ pub enum Format {
     UvTree,
     GitLsFiles,
     GitBranch,
+    GitTag,
 }
 
 impl Format {
@@ -88,6 +89,7 @@ impl Format {
         Self::UvTree,
         Self::GitLsFiles,
         Self::GitBranch,
+        Self::GitTag,
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
@@ -125,6 +127,7 @@ impl Format {
             Self::UvTree => "uv-tree",
             Self::GitLsFiles => "git-ls-files",
             Self::GitBranch => "git-branch",
+            Self::GitTag => "git-tag",
         }
     }
 

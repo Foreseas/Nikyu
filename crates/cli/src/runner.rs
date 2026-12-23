@@ -1431,8 +1431,92 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("log" | "show") => Format::GitLog,
         Some("ls-files") if !has_git_ls_files_raw_flag(&mut args) => Format::GitLsFiles,
         Some("branch") if !has_git_branch_raw_flag(&mut args) => Format::GitBranch,
+        Some("tag") if !has_git_tag_raw_flag(&mut args) => Format::GitTag,
         _ => Format::Raw,
     }
+}
+
+fn has_git_tag_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
+    let mut args = args.peekable();
+    let mut list_mode = false;
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return !list_mode && args.peek().is_some();
+        }
+        if matches!(
+            arg,
+            "-n" | "--format"
+                | "--column"
+                | "-h"
+                | "--help"
+                | "-a"
+                | "--annotate"
+                | "-s"
+                | "--sign"
+                | "--no-sign"
+                | "-u"
+                | "--local-user"
+                | "-d"
+                | "--delete"
+                | "-v"
+                | "--verify"
+                | "-f"
+                | "--force"
+                | "-m"
+                | "--message"
+                | "-F"
+                | "--file"
+                | "--cleanup"
+                | "--create-reflog"
+                | "-e"
+                | "--edit"
+        ) || arg.starts_with("--format=")
+            || arg.starts_with("--column=")
+            || arg.starts_with("--local-user=")
+            || arg.starts_with("--message=")
+            || arg.starts_with("--file=")
+            || arg.starts_with("--cleanup=")
+        {
+            return true;
+        }
+        if arg == "--list" {
+            list_mode = true;
+            continue;
+        }
+        if arg == "--sort" {
+            args.next();
+            continue;
+        }
+        if matches!(
+            arg,
+            "--points-at" | "--contains" | "--no-contains" | "--merged" | "--no-merged" | "--color"
+        ) {
+            if args.peek().is_some_and(|next| !next.starts_with('-')) {
+                args.next();
+            }
+            continue;
+        }
+        if let Some(short) = arg.strip_prefix('-') {
+            if !short.starts_with('-') {
+                if short.bytes().any(|b| {
+                    matches!(
+                        b,
+                        b'n' | b'h' | b'a' | b's' | b'u' | b'd' | b'v' | b'f' | b'm' | b'F' | b'e'
+                    )
+                }) {
+                    return true;
+                }
+                if short.bytes().any(|b| b == b'l') {
+                    list_mode = true;
+                }
+            }
+            continue;
+        }
+        if !list_mode {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_git_branch_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -3668,6 +3752,78 @@ mod tests {
             &["git", "ls-files", "-sz"],
             &["git", "ls-files", "-cs"],
             &["git", "ls-files", "--help"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn git_tag_detection_and_mutation_or_annotated_guards() {
+        for command in [
+            &["git", "tag"][..],
+            &["git", "tag", "-l"],
+            &["git", "tag", "--list"],
+            &["git", "tag", "-l", "v1.*"],
+            &["git", "tag", "--list", "v1.*", "v2.*"],
+            &["git", "tag", "--list", "--", "v1.*"],
+            &["git", "tag", "-li", "v1.*"],
+            &["git", "tag", "--sort=-v:refname"],
+            &["git", "tag", "--sort", "-creatordate"],
+            &["git", "tag", "--points-at", "HEAD"],
+            &["git", "tag", "--merged", "main"],
+            &["git", "tag", "--contains", "HEAD~5"],
+            &["git", "-C", "repo", "--no-pager", "tag"],
+            &[
+                "git",
+                "--git-dir",
+                ".git",
+                "--work-tree",
+                ".",
+                "tag",
+                "-l",
+                "v*",
+            ],
+            &["env", "LC_ALL=C", "git", "tag", "--list"],
+        ] {
+            assert_eq!(detect(&args(command)), Format::GitTag, "{command:?}");
+        }
+        for command in [
+            &["git", "tag", "-n"][..],
+            &["git", "tag", "-n1"],
+            &["git", "tag", "-n99"],
+            &["git", "tag", "-ln"],
+            &["git", "tag", "-ln3"],
+            &["git", "tag", "--format", "%(refname:short) %(subject)"],
+            &["git", "tag", "--format=%(refname:short)"],
+            &["git", "tag", "--column"],
+            &["git", "tag", "--column=dense"],
+            &["git", "tag", "-h"],
+            &["git", "tag", "--help"],
+            &["git", "tag", "v1.0.0"],
+            &["git", "tag", "--", "v1.0.0"],
+            &["git", "tag", "-a", "v1.0.0", "-m", "release"],
+            &["git", "tag", "--annotate", "v1.0.0"],
+            &["git", "tag", "-s", "v1.0.0"],
+            &["git", "tag", "--sign", "v1.0.0"],
+            &["git", "tag", "--no-sign", "v1.0.0"],
+            &["git", "tag", "-u", "KEYID", "v1.0.0"],
+            &["git", "tag", "--local-user=KEYID", "v1.0.0"],
+            &["git", "tag", "-d", "v1.0.0"],
+            &["git", "tag", "--delete", "v1.0.0"],
+            &["git", "tag", "-ld", "v1.0.0"],
+            &["git", "tag", "-v", "v1.0.0"],
+            &["git", "tag", "--verify", "v1.0.0"],
+            &["git", "tag", "-f", "v1.0.0"],
+            &["git", "tag", "--force", "v1.0.0"],
+            &["git", "tag", "-m", "msg", "v1.0.0"],
+            &["git", "tag", "--message=msg", "v1.0.0"],
+            &["git", "tag", "-F", "msg.txt", "v1.0.0"],
+            &["git", "tag", "--file=msg.txt", "v1.0.0"],
+            &["git", "tag", "--cleanup=strip", "v1.0.0"],
+            &["git", "tag", "--create-reflog", "v1.0.0"],
+            &["git", "tag", "-e", "v1.0.0"],
+            &["git", "tag", "--edit", "v1.0.0"],
+            &["git", "tag", "-am", "release", "v1.0.0"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
         }
