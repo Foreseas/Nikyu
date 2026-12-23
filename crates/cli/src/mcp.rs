@@ -73,6 +73,10 @@ struct DoctorArgs {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct SessionsArgs {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct CountArgs {
     text: String,
 }
@@ -179,7 +183,9 @@ fn tools() -> Value {
         {"name":"nikyu_export","description":"Stream an archived original (including payloads > 1 MiB) atomically to a file strictly within the configured MCP root without flooding context.",
          "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1},"path":{"type":"string","minLength":1},"overwrite":{"type":"boolean","default":false}},"required":["handle","path"],"additionalProperties":false}},
         {"name":"nikyu_delete","description":"Delete a single stored Nikyu handle (metadata and archived original) from this session.",
-         "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1}},"required":["handle"],"additionalProperties":false}}
+         "inputSchema":{"type":"object","properties":{"handle":{"type":"string","minLength":1}},"required":["handle"],"additionalProperties":false}},
+        {"name":"nikyu_sessions","description":"List all local Nikyu sessions in the configured store (read-only, newest first) with record counts, active/expired breakdown, stored payload bytes, last update timestamp, and current session marker.",
+         "inputSchema":{"type":"object","properties":{},"additionalProperties":false}}
     ]})
 }
 
@@ -548,6 +554,11 @@ fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
                 "encoding": "o200k_base",
             }))?
         }
+        "nikyu_sessions" => {
+            let _args: SessionsArgs = serde_json::from_value(args)?;
+            let sessions = ctx.open_store()?.list_sessions()?;
+            serde_json::to_string(&sessions)?
+        }
         "nikyu_delete" => {
             let args: DeleteArgs = serde_json::from_value(args)?;
             ensure!(!args.handle.is_empty(), "handle must not be empty");
@@ -726,6 +737,7 @@ fn dispatch(ctx: &Context, root: &Path, message: Value, initialized: &mut bool) 
                     | "nikyu_count"
                     | "nikyu_export"
                     | "nikyu_delete"
+                    | "nikyu_sessions"
             ) {
                 return Some(error(id, -32602, "unknown tool"));
             }
@@ -1943,7 +1955,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let verify_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_verify")
@@ -2169,7 +2181,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let doctor_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_doctor")
@@ -2333,7 +2345,7 @@ line7
         )
         .unwrap();
         let tools = listed["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         let export_tool = tools
             .iter()
             .find(|t| t["name"] == "nikyu_export")
@@ -2595,7 +2607,7 @@ line7
         )
         .unwrap();
         let tools = list_resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 11);
+        assert_eq!(tools.len(), 12);
         assert!(tools.iter().any(|t| t["name"] == "nikyu_delete"));
 
         // Seed two handles
@@ -2731,6 +2743,122 @@ line7
                 "method":"tools/call",
                 "params":{"name":"nikyu_delete","arguments":["bad"]}
             }),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(non_obj["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn nikyu_sessions_lists_multiple_sessions_readonly_and_validates_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let store_dir = tempfile::tempdir().unwrap();
+
+        let s_main = nikyu_store::Store::open(store_dir.path(), "sess-main").unwrap();
+        let h1 = nikyu_store::handle();
+        let t1 = "INFO main line\n".repeat(16);
+        let c1 = nikyu_core::compact(
+            &t1,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h1,
+            &nikyu_core::Policy::default(),
+        );
+        s_main.record(&h1, &t1, &c1).unwrap();
+
+        let s_other_exp = nikyu_store::Store::open(store_dir.path(), "sess-other")
+            .unwrap()
+            .with_limits(0, 128 * 1024 * 1024);
+        let h2 = nikyu_store::handle();
+        let t2 = "INFO expired line\n".repeat(16);
+        let c2 = nikyu_core::compact(
+            &t2,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h2,
+            &nikyu_core::Policy::default(),
+        );
+        s_other_exp.record(&h2, &t2, &c2).unwrap();
+
+        let s_other = nikyu_store::Store::open(store_dir.path(), "sess-other").unwrap();
+        let h3 = nikyu_store::handle();
+        let t3 = "INFO other active\n".repeat(16);
+        let c3 = nikyu_core::compact(
+            &t3,
+            Format::Logs,
+            Tokenizer::Estimate,
+            &h3,
+            &nikyu_core::Policy::default(),
+        );
+        s_other.record(&h3, &t3, &c3).unwrap();
+
+        let ctx = Context {
+            store: store_dir.path().to_path_buf(),
+            session: "sess-main".to_string(),
+            tokenizer: Tokenizer::Estimate,
+            ttl: 3600,
+            quota: 50 * 1024 * 1024,
+            lock_timeout: std::time::Duration::from_secs(2),
+        };
+        let mut init = true;
+
+        let list_resp = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            &mut init,
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 12);
+        assert!(tools.iter().any(|t| t["name"] == "nikyu_sessions"));
+
+        for (id, params) in [
+            (3, json!({"name":"nikyu_sessions","arguments":{}})),
+            (4, json!({"name":"nikyu_sessions"})),
+        ] {
+            let resp = dispatch(
+                &ctx,
+                dir.path(),
+                json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":params}),
+                &mut init,
+            )
+            .unwrap();
+            assert_eq!(resp["result"]["isError"], false);
+            let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+            let arr: Vec<Value> = serde_json::from_str(text).unwrap();
+            assert_eq!(arr.len(), 2);
+            let main_entry = arr.iter().find(|s| s["session_id"] == "sess-main").unwrap();
+            assert_eq!(main_entry["current"], true);
+            assert_eq!(main_entry["records"], 1);
+            assert_eq!(main_entry["active_records"], 1);
+            assert_eq!(main_entry["expired_records"], 0);
+            assert_eq!(main_entry["total_bytes"], t1.len());
+
+            let other_entry = arr
+                .iter()
+                .find(|s| s["session_id"] == "sess-other")
+                .unwrap();
+            assert_eq!(other_entry["current"], false);
+            assert_eq!(other_entry["records"], 2);
+            assert_eq!(other_entry["active_records"], 1);
+            assert_eq!(other_entry["expired_records"], 1);
+            assert_eq!(other_entry["total_bytes"], t2.len() + t3.len());
+        }
+
+        let bad_field = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"nikyu_sessions","arguments":{"extra":1}}}),
+            &mut init,
+        )
+        .unwrap();
+        assert_eq!(bad_field["result"]["isError"], true);
+
+        let non_obj = dispatch(
+            &ctx,
+            dir.path(),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"nikyu_sessions","arguments":["bad"]}}),
             &mut init,
         )
         .unwrap();

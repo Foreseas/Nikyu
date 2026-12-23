@@ -200,7 +200,7 @@ fn mcp_handshake_file_compaction_recovery_and_root_confinement() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "nikyu");
     let list = exchange(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 12);
     let file = exchange(
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"nikyu_file","arguments":{"path":"tool.txt","format":"logs"}}}),
     );
@@ -413,7 +413,7 @@ fn oversized_mcp_message_is_rejected_and_the_server_keeps_serving() {
     assert_eq!(responses[3]["id"], 4);
     assert_eq!(
         responses[3]["result"]["tools"].as_array().unwrap().len(),
-        11
+        12
     );
 }
 
@@ -2879,4 +2879,76 @@ fn cli_rm_deletes_single_handle_and_validates_errors() {
     assert!(v["issues"].as_array().unwrap().is_empty());
     assert_eq!(v["checked_records"], 0);
     assert_eq!(v["orphan_files"], 0);
+}
+
+#[test]
+fn sessions_cli_lists_sessions_in_text_and_json_readonly() {
+    let store = tempfile::tempdir().unwrap();
+    let payload = "INFO hello world\n".repeat(20);
+
+    for sess in ["sess-one", "sess-two"] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+            .args([
+                "--store",
+                store.path().to_str().unwrap(),
+                "--session",
+                sess,
+                "compact",
+                "--format",
+                "logs",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+    }
+
+    let text_out = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "sess-one",
+            "sessions",
+        ])
+        .output()
+        .unwrap();
+    assert!(text_out.status.success());
+    let text = String::from_utf8(text_out.stdout).unwrap();
+    assert!(text.contains("SESSION"));
+    assert!(text.contains("sess-one"));
+    assert!(text.contains("sess-two"));
+    assert!(text.contains("*"));
+
+    let json_out = Command::new(env!("CARGO_BIN_EXE_nikyu"))
+        .args([
+            "--store",
+            store.path().to_str().unwrap(),
+            "--session",
+            "sess-two",
+            "sessions",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(json_out.status.success());
+    let arr: Vec<serde_json::Value> = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(arr.len(), 2);
+    let one = arr.iter().find(|v| v["session_id"] == "sess-one").unwrap();
+    let two = arr.iter().find(|v| v["session_id"] == "sess-two").unwrap();
+    assert_eq!(one["current"], false);
+    assert_eq!(two["current"], true);
+    assert_eq!(one["records"], 1);
+    assert_eq!(one["active_records"], 1);
+    assert_eq!(one["expired_records"], 0);
+    assert_eq!(one["total_bytes"], payload.len());
 }

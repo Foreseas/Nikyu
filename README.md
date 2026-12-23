@@ -32,7 +32,7 @@ Nikyu wraps a command (or compacts a file or stdin) and drops only what a model 
 | `nikyu compact [FILE\|-]` | Compact a UTF-8 file or stdin (`--json` adds content and metrics) |
 | `nikyu read HANDLE` (or `-o FILE` to stream atomically to disk) | Recover the exact original, optionally `--lines A:B`, `--head N`, `--tail N`, or `--grep PATTERN` (`-B`/`-A`/`-C`, `-i`, `-F`, `-v`, `-c`) |
 | `nikyu info HANDLE` / `rm HANDLE` / `list` / `count` / `stats` / `verify` / `prune` / `doctor` | Inspect or delete a handle, list handles (`--format`, `--expired`), count tokens, show local savings, verify archive integrity, preview (`--dry-run`) or delete expired records, check the setup |
-| `nikyu mcp --root DIR` | Stdio MCP server confined to DIR: `nikyu_file`, `nikyu_read`, `nikyu_info`, `nikyu_list`, `nikyu_stats`, `nikyu_verify`, `nikyu_prune`, `nikyu_doctor`, `nikyu_count`, `nikyu_export`, `nikyu_delete` ([MCP](docs/MCP.md)) |
+| `nikyu mcp --root DIR` | Stdio MCP server confined to DIR: `nikyu_file`, `nikyu_read`, `nikyu_info`, `nikyu_list`, `nikyu_stats`, `nikyu_verify`, `nikyu_prune`, `nikyu_doctor`, `nikyu_count`, `nikyu_export`, `nikyu_delete`, `nikyu_sessions` ([MCP](docs/MCP.md)) |
 | `nikyu completions SHELL` | Completion script for bash, zsh, fish, PowerShell or elvish |
 
 `run` picks the format from the command, also through `bash -c`, `pwsh -Command`, `cmd /c` or `npx`: cargo, pytest, vitest, ruff, git, npm, pnpm, yarn, bun, tsc, eslint, mypy, pip, dotnet, go test, node --test, unittest, cargo tree, npm ls, pnpm ls, the `package.json` script behind `npm test` or `npm run <script>`, and stack traces. Options and environment variables: [docs/USAGE.md](docs/USAGE.md). Formats: [docs/FORMATS.md](docs/FORMATS.md).

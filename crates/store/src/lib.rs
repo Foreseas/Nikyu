@@ -271,6 +271,18 @@ pub struct PruneReport {
     pub entries: Vec<PruneEntry>,
 }
 
+/// Read-only summary of one local session directory, returned by [`Store::list_sessions`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionSummary {
+    pub session_id: String,
+    pub records: usize,
+    pub active_records: usize,
+    pub expired_records: usize,
+    pub total_bytes: u64,
+    pub last_updated_unix: u64,
+    pub current: bool,
+}
+
 /// Summary of a single handle removed by [`Store::delete`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeleteReport {
@@ -299,6 +311,14 @@ pub fn handle() -> String {
 }
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
+}
+
+fn valid_session_name(session: &str) -> bool {
+    !session.is_empty()
+        && session.len() <= 64
+        && session
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
 }
 
 fn valid_handle(handle: &str) -> bool {
@@ -1077,6 +1097,93 @@ impl Store {
                 .then_with(|| a.handle.cmp(&b.handle))
         });
         Ok(entries)
+    }
+
+    /// List all local sessions in this store without modifying, locking,
+    /// quarantining, or deleting any files.
+    ///
+    /// Sorted deterministically by `last_updated_unix` descending (newest
+    /// updated session first), then by `session_id` ascending.
+    pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
+        let sessions_dir = self
+            .dir
+            .parent()
+            .context("store session directory has no parent")?;
+        let current_session = file_name(&self.dir);
+        let current_time = now();
+
+        let mut summaries = Vec::new();
+        for entry in fs::read_dir(sessions_dir)? {
+            let entry = entry?;
+            let session_path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&session_path) else {
+                continue;
+            };
+            if !meta.is_dir() || meta.file_type().is_symlink() {
+                continue;
+            }
+            let session_id = file_name(&session_path).to_owned();
+            if !valid_session_name(&session_id) {
+                continue;
+            }
+
+            let mut records = 0usize;
+            let mut active_records = 0usize;
+            let mut expired_records = 0usize;
+            let mut total_bytes = 0u64;
+            let mut last_updated_unix = 0u64;
+
+            if let Ok(entries) = fs::read_dir(&session_path) {
+                for item in entries.flatten() {
+                    let path = item.path();
+                    let stem = path.file_stem().and_then(|v| v.to_str());
+                    let ext = path.extension().and_then(|v| v.to_str());
+                    if ext != Some("json") || !stem.is_some_and(valid_handle) {
+                        continue;
+                    }
+                    if !is_regular(&path) {
+                        continue;
+                    }
+                    if let Ok(Loaded::Record(record)) = self.load_path(&path) {
+                        records += 1;
+                        if record.expires_at <= current_time {
+                            expired_records += 1;
+                        } else {
+                            active_records += 1;
+                        }
+                        if record.created_at > last_updated_unix {
+                            last_updated_unix = record.created_at;
+                        }
+                        if record.archived {
+                            let src_path = session_path.join(format!("{}.txt", record.handle));
+                            if let Ok(src_meta) = fs::symlink_metadata(&src_path)
+                                && src_meta.is_file()
+                                && !src_meta.file_type().is_symlink()
+                            {
+                                total_bytes = total_bytes.saturating_add(src_meta.len());
+                            }
+                        }
+                    }
+                }
+            }
+
+            summaries.push(SessionSummary {
+                current: session_id == current_session,
+                session_id,
+                records,
+                active_records,
+                expired_records,
+                total_bytes,
+                last_updated_unix,
+            });
+        }
+
+        summaries.sort_by(|a, b| {
+            b.last_updated_unix
+                .cmp(&a.last_updated_unix)
+                .then_with(|| a.session_id.cmp(&b.session_id))
+        });
+        Ok(summaries)
     }
 
     pub fn stats(&self) -> Result<Stats> {
@@ -3302,5 +3409,121 @@ INFO line 15
                 "bad handle {bad:?} gave: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn list_sessions_reports_counts_bytes_current_and_is_readonly() {
+        let dir = tempfile::tempdir().unwrap();
+        let s_alpha = Store::open(dir.path(), "alpha").unwrap();
+        let s_beta = Store::open(dir.path(), "beta").unwrap();
+        let s_empty = Store::open(dir.path(), "empty").unwrap();
+
+        let text_a = "INFO line 1\n".repeat(20);
+        let h_a = handle();
+        let comp_a = nikyu_core::compact(
+            &text_a,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_a,
+            &nikyu_core::Policy::default(),
+        );
+        s_alpha.record(&h_a, &text_a, &comp_a).unwrap();
+
+        // Expired record in beta + active record in beta
+        let s_beta_expired = Store::open(dir.path(), "beta")
+            .unwrap()
+            .with_limits(0, DEFAULT_QUOTA);
+        let h_b_exp = handle();
+        let text_b_exp = "INFO expired\n".repeat(15);
+        let comp_b_exp = nikyu_core::compact(
+            &text_b_exp,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_b_exp,
+            &nikyu_core::Policy::default(),
+        );
+        s_beta_expired
+            .record(&h_b_exp, &text_b_exp, &comp_b_exp)
+            .unwrap();
+
+        let h_b_act = handle();
+        let text_b_act = "INFO active\n".repeat(18);
+        let comp_b_act = nikyu_core::compact(
+            &text_b_act,
+            nikyu_core::Format::Logs,
+            nikyu_core::Tokenizer::Estimate,
+            &h_b_act,
+            &nikyu_core::Policy::default(),
+        );
+        s_beta.record(&h_b_act, &text_b_act, &comp_b_act).unwrap();
+
+        // Corrupt metadata in alpha must NOT be quarantined by list_sessions (read-only).
+        let corrupt_path = dir
+            .path()
+            .join("sessions")
+            .join("alpha")
+            .join(format!("{}.json", handle()));
+        fs::write(&corrupt_path, "{not json").unwrap();
+
+        // Foreign invalid directory name is ignored.
+        fs::create_dir(dir.path().join("sessions").join("bad name!")).unwrap();
+
+        let sessions = s_beta.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 3);
+        assert!(
+            corrupt_path.exists(),
+            "list_sessions must not quarantine files"
+        );
+
+        let by_id: std::collections::BTreeMap<&str, &SessionSummary> = sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s))
+            .collect();
+
+        let alpha = by_id["alpha"];
+        assert!(!alpha.current);
+        assert_eq!(alpha.records, 1);
+        assert_eq!(alpha.active_records, 1);
+        assert_eq!(alpha.expired_records, 0);
+        assert_eq!(alpha.total_bytes, text_a.len() as u64);
+        assert!(alpha.last_updated_unix > 0);
+
+        let beta = by_id["beta"];
+        assert!(beta.current);
+        assert_eq!(beta.records, 2);
+        assert_eq!(beta.active_records, 1);
+        assert_eq!(beta.expired_records, 1);
+        assert_eq!(
+            beta.total_bytes,
+            (text_b_exp.len() + text_b_act.len()) as u64
+        );
+        assert!(beta.last_updated_unix > 0);
+
+        let empty = by_id["empty"];
+        assert!(!empty.current);
+        assert_eq!(empty.records, 0);
+        assert_eq!(empty.active_records, 0);
+        assert_eq!(empty.expired_records, 0);
+        assert_eq!(empty.total_bytes, 0);
+        assert_eq!(empty.last_updated_unix, 0);
+        // Empty session (last_updated_unix == 0) must sort last.
+        assert_eq!(sessions.last().unwrap().session_id, "empty");
+
+        // Opening from empty marks empty as current.
+        let from_empty = s_empty.list_sessions().unwrap();
+        assert!(
+            from_empty
+                .iter()
+                .find(|s| s.session_id == "empty")
+                .unwrap()
+                .current
+        );
+        assert!(
+            !from_empty
+                .iter()
+                .find(|s| s.session_id == "beta")
+                .unwrap()
+                .current
+        );
     }
 }

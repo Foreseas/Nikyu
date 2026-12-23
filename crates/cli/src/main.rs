@@ -168,6 +168,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// List local sessions in the store (read-only, newest first).
+    Sessions {
+        /// Emit a JSON array instead of a table.
+        #[arg(long)]
+        json: bool,
+    },
     /// Delete a single stored handle (metadata and archived original) from the session.
     #[command(visible_alias = "delete")]
     Rm {
@@ -957,6 +963,44 @@ fn execute(cli: Cli) -> Result<i32> {
             }
             if !report.is_clean() {
                 return Ok(1);
+            }
+        }
+        Commands::Sessions { json } => {
+            let sessions = ctx.open_store()?.list_sessions()?;
+            if json {
+                out!("{}", serde_json::to_string(&sessions)?)?;
+            } else if sessions.is_empty() {
+                out!("No sessions found in this store.")?;
+            } else {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs();
+                out!(
+                    "{:<24}  {:<7}  {:>7}  {:>6}  {:>7}  {:>10}  UPDATED",
+                    "SESSION",
+                    "CURRENT",
+                    "RECORDS",
+                    "ACTIVE",
+                    "EXPIRED",
+                    "BYTES"
+                )?;
+                for s in &sessions {
+                    let updated = if s.last_updated_unix == 0 {
+                        "-".to_owned()
+                    } else {
+                        format_age(now.saturating_sub(s.last_updated_unix))
+                    };
+                    out!(
+                        "{:<24}  {:<7}  {:>7}  {:>6}  {:>7}  {:>10}  {updated}",
+                        s.session_id,
+                        if s.current { "*" } else { "-" },
+                        s.records,
+                        s.active_records,
+                        s.expired_records,
+                        s.total_bytes
+                    )?;
+                }
             }
         }
         Commands::Rm { handle, json } => {
