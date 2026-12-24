@@ -1147,25 +1147,45 @@ fn versioned(name: &str, prefix: &str) -> bool {
 
 /// `pip install`, `download` or `wheel` (also `pip3.12` and `python -m pip`).
 fn is_pip_install(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    let install_subcommand = |args: &[std::borrow::Cow<'_, str>]| {
-        args.iter()
-            .take_while(|s| s.as_ref() != "--")
-            .find(|s| !s.starts_with('-'))
-            .is_some_and(|s| matches!(s.as_ref(), "install" | "download" | "wheel"))
+    let install = |args: &[std::borrow::Cow<'_, str>]| {
+        split_pip_subcommand(args)
+            .is_some_and(|(sub, _, _)| matches!(sub, "install" | "download" | "wheel"))
     };
     if versioned(name, "pip") {
-        return install_subcommand(rest);
+        return install(rest);
     }
-    if !runs_python_module(name, rest, "pip") {
-        return false;
-    }
+    python_after_module(name, rest, "pip").is_some_and(install)
+}
+
+type PipArgs<'a> = &'a [std::borrow::Cow<'a, str>];
+
+/// The first non-flag token before `--` with the arguments before and after it.
+fn split_pip_subcommand<'a>(
+    args: &'a [std::borrow::Cow<'a, str>],
+) -> Option<(&'a str, PipArgs<'a>, PipArgs<'a>)> {
+    let end = args
+        .iter()
+        .position(|s| s.as_ref() == "--")
+        .unwrap_or(args.len());
+    let pos = args[..end].iter().position(|s| !s.starts_with('-'))?;
+    Some((args[pos].as_ref(), &args[..pos], &args[pos + 1..]))
+}
+
+/// The arguments after `-m <module>` / `-m<module>` of a Python interpreter
+/// (`python`, `python3.12`, the Windows launcher `py`), skipping interpreter
+/// options; `None` when another module runs or none is given.
+fn python_after_module<'a>(
+    name: &str,
+    rest: &'a [std::borrow::Cow<'a, str>],
+    module: &str,
+) -> Option<&'a [std::borrow::Cow<'a, str>]> {
     let launcher = name == "py";
+    if !launcher && !versioned(name, "python") {
+        return None;
+    }
     let mut i = 0usize;
     if launcher {
-        let Some(arg) = rest.get(i) else {
-            return false;
-        };
-        let arg = arg.as_ref();
+        let arg = rest.first()?.as_ref();
         if arg.strip_prefix("-V:").is_some_and(|tag| !tag.is_empty())
             || arg.strip_prefix('-').is_some_and(|version| {
                 let version = version
@@ -1179,42 +1199,30 @@ fn is_pip_install(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
             i += 1;
         }
     }
-    let after_pip = loop {
-        let Some(arg) = rest.get(i) else {
-            return false;
-        };
-        match arg.as_ref() {
+    loop {
+        let arg = rest.get(i)?.as_ref();
+        match arg {
             "-m" => {
-                if rest.get(i + 1).is_some_and(|s| s.as_ref() == "pip") {
-                    break &rest[i + 2..];
-                }
-                if rest.get(i + 1).is_some() {
-                    i += 2;
-                    continue;
-                }
-                return false;
+                let value = rest.get(i + 1)?;
+                return (value.as_ref() == module).then(|| &rest[i + 2..]);
             }
-            "-mpip" => break &rest[i + 1..],
             "-X" | "-W" => {
-                if rest.get(i + 1).is_some() {
-                    i += 2;
-                    continue;
-                }
-                return false;
+                rest.get(i + 1)?;
+                i += 2;
             }
-            arg if arg.starts_with("-X") || arg.starts_with("-W") => {
-                i += 1;
+            _ if arg.starts_with("-m") => {
+                return (&arg[2..] == module).then(|| &rest[i + 1..]);
             }
-            arg if arg.strip_prefix('-').is_some_and(|flags| {
+            _ if arg.starts_with("-X") || arg.starts_with("-W") => i += 1,
+            _ if arg.strip_prefix('-').is_some_and(|flags| {
                 !flags.is_empty() && flags.chars().all(|c| "bBdEIOPqRsSuvx".contains(c))
             }) =>
             {
                 i += 1;
             }
-            _ => return false,
+            _ => return None,
         }
-    };
-    install_subcommand(after_pip)
+    }
 }
 
 /// Whether `pip list` / `uv pip list` arguments keep the default human-readable
@@ -1223,6 +1231,9 @@ fn is_pip_install(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
 fn pip_list_is_columns_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
     let mut iter = args.iter().map(AsRef::as_ref);
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
         if arg == "--format" {
             let Some(val) = iter.next() else {
                 return false;
@@ -1259,27 +1270,18 @@ fn pip_list_is_columns_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
 
 /// `pip list`, `pip3 list`, `python -m pip list`, or `uv pip list` in columns mode.
 fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    let list = |args: &[std::borrow::Cow<'_, str>]| {
+        matches!(
+            split_pip_subcommand(args),
+            Some(("list", before, after))
+                if pip_list_is_columns_view(before) && pip_list_is_columns_view(after)
+        )
+    };
     if versioned(name, "pip") {
-        if let Some(pos) = rest.iter().position(|s| !s.starts_with('-'))
-            && rest[pos].as_ref() == "list"
-        {
-            return pip_list_is_columns_view(&rest[pos + 1..]);
-        }
-        return false;
+        return list(rest);
     }
-    if runs_python_module(name, rest, "pip") {
-        if let Some(pip_pos) = rest
-            .iter()
-            .position(|s| s.as_ref() == "pip" || s.as_ref() == "-mpip")
-        {
-            let after_pip = &rest[pip_pos + 1..];
-            if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
-                && after_pip[pos].as_ref() == "list"
-            {
-                return pip_list_is_columns_view(&after_pip[pos + 1..]);
-            }
-        }
-        return false;
+    if let Some(after_pip) = python_after_module(name, rest, "pip") {
+        return list(after_pip);
     }
     if name == "uv" {
         let mut i = 0;
@@ -1297,12 +1299,7 @@ fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
                 continue;
             }
             if arg == "pip" {
-                let after_pip = &rest[i + 1..];
-                if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
-                    && after_pip[pos].as_ref() == "list"
-                {
-                    return pip_list_is_columns_view(&after_pip[pos + 1..]);
-                }
+                return list(&rest[i + 1..]);
             }
             break;
         }
@@ -1314,6 +1311,9 @@ fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// (`-r`/`--requirement` diff-style output and help/version flags stay raw).
 fn pip_freeze_is_plain_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
     for arg in args.iter().map(AsRef::as_ref) {
+        if arg == "--" {
+            break;
+        }
         if matches!(
             arg,
             "-r" | "--requirement" | "-h" | "--help" | "-V" | "--version"
@@ -1334,27 +1334,18 @@ fn pip_freeze_is_plain_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
 
 /// `pip freeze`, `pip3 freeze`, `python -m pip freeze`, or `uv pip freeze`.
 fn is_pip_freeze(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
+    let freeze = |args: &[std::borrow::Cow<'_, str>]| {
+        matches!(
+            split_pip_subcommand(args),
+            Some(("freeze", before, after))
+                if pip_freeze_is_plain_view(before) && pip_freeze_is_plain_view(after)
+        )
+    };
     if versioned(name, "pip") {
-        if let Some(pos) = rest.iter().position(|s| !s.starts_with('-'))
-            && rest[pos].as_ref() == "freeze"
-        {
-            return pip_freeze_is_plain_view(&rest[pos + 1..]);
-        }
-        return false;
+        return freeze(rest);
     }
-    if runs_python_module(name, rest, "pip") {
-        if let Some(pip_pos) = rest
-            .iter()
-            .position(|s| s.as_ref() == "pip" || s.as_ref() == "-mpip")
-        {
-            let after_pip = &rest[pip_pos + 1..];
-            if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
-                && after_pip[pos].as_ref() == "freeze"
-            {
-                return pip_freeze_is_plain_view(&after_pip[pos + 1..]);
-            }
-        }
-        return false;
+    if let Some(after_pip) = python_after_module(name, rest, "pip") {
+        return freeze(after_pip);
     }
     if name == "uv" {
         let mut i = 0;
@@ -1372,23 +1363,22 @@ fn is_pip_freeze(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
                 continue;
             }
             if arg == "pip" {
-                let after_pip = &rest[i + 1..];
-                if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
-                    && after_pip[pos].as_ref() == "freeze"
-                {
-                    return pip_freeze_is_plain_view(&after_pip[pos + 1..]);
-                }
+                return freeze(&rest[i + 1..]);
             }
             break;
         }
     }
     false
 }
+
 /// Whether `uv tree` / `uv pip tree` arguments keep the default dependency tree
 /// (`-d`/`--depth`, `--invert`, `--outdated`, `--show-sizes`, and help/version
 /// flags stay raw).
 fn uv_tree_is_default_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
     for arg in args.iter().map(AsRef::as_ref) {
+        if arg == "--" {
+            break;
+        }
         if matches!(
             arg,
             "-d" | "--depth"
@@ -1436,13 +1426,10 @@ fn is_uv_tree(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
         if arg == "tree" {
             return uv_tree_is_default_view(&rest[i + 1..]);
         }
-        if arg == "pip" {
-            let after_pip = &rest[i + 1..];
-            if let Some(pos) = after_pip.iter().position(|s| !s.starts_with('-'))
-                && after_pip[pos].as_ref() == "tree"
-            {
-                return uv_tree_is_default_view(&after_pip[pos + 1..]);
-            }
+        if arg == "pip"
+            && let Some(("tree", _, after)) = split_pip_subcommand(&rest[i + 1..])
+        {
+            return uv_tree_is_default_view(after);
         }
         break;
     }
@@ -4034,6 +4021,60 @@ mod tests {
             (&["pip", "freeze", "--help"], Format::Raw),
             (&["uv", "pip", "freeze", "-h"], Format::Raw),
             (&["python3", "-m", "pip", "freeze", "-V"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn pip_list_and_freeze_share_python_option_parsing_and_boundary() {
+        for (command, expected) in [
+            (
+                &["python", "-X", "pip", "-m", "pip", "list"][..],
+                Format::PipList,
+            ),
+            (
+                &["python", "-W", "pip", "-m", "pip", "freeze"],
+                Format::PipFreeze,
+            ),
+            (&["python", "-X", "utf8", "-mpip", "list"], Format::PipList),
+            (
+                &["python", "-X", "utf8", "-mpip", "freeze"],
+                Format::PipFreeze,
+            ),
+            (&["python", "-Xutf8", "-m", "pip", "list"], Format::PipList),
+            (&["py", "-3.12", "-m", "pip", "freeze"], Format::PipFreeze),
+            (&["py", "-V:3.12", "-mpip", "list"], Format::PipList),
+            (
+                &["python", "-m", "pytest", "-m", "pip", "list"],
+                Format::Pytest,
+            ),
+            // Global flags before the subcommand stay raw
+            (&["pip", "-v", "list"], Format::Raw),
+            (&["pip", "--verbose", "list"], Format::Raw),
+            (&["python", "-m", "pip", "-v", "list"], Format::Raw),
+            (&["python3", "-m", "pip", "--verbose", "list"], Format::Raw),
+            (&["uv", "pip", "-v", "list"], Format::Raw),
+            (&["pip", "-h", "list"], Format::Raw),
+            (&["pip", "-V", "list"], Format::Raw),
+            (&["pip", "-h", "freeze"], Format::Raw),
+            (&["pip", "-V", "freeze"], Format::Raw),
+            (&["python", "-m", "pip", "--help", "freeze"], Format::Raw),
+            (&["pip", "--format", "list"], Format::Raw),
+            (&["pip", "-q", "list"], Format::PipList),
+            (&["pip", "-q", "freeze"], Format::PipFreeze),
+            // `--` before the subcommand stays raw
+            (&["pip", "--", "list"], Format::Raw),
+            (&["python", "-m", "pip", "--", "list"], Format::Raw),
+            (&["uv", "pip", "--", "list"], Format::Raw),
+            (&["pip", "--", "freeze"], Format::Raw),
+            (&["python", "-m", "pip", "--", "freeze"], Format::Raw),
+            (&["uv", "pip", "--", "freeze"], Format::Raw),
+            (&["uv", "pip", "--", "tree"], Format::Raw),
+            // Option guards stop at `--`
+            (&["pip", "list", "--", "--outdated"], Format::PipList),
+            (&["pip", "freeze", "--", "-r"], Format::PipFreeze),
+            (&["uv", "pip", "tree", "--", "-d"], Format::UvTree),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
         }
