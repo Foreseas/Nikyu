@@ -1268,6 +1268,53 @@ fn pip_list_is_columns_view(args: &[std::borrow::Cow<'_, str>]) -> bool {
     true
 }
 
+/// The first `uv` subcommand word and the arguments after it. Global options
+/// are skipped; `--`, help/version flags, and short-flag clusters containing
+/// `h` or `V` return `None` so those invocations stay raw.
+fn uv_subcommand<'a>(
+    rest: &'a [std::borrow::Cow<'a, str>],
+) -> Option<(&'a str, &'a [std::borrow::Cow<'a, str>])> {
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_ref();
+        if arg == "--" {
+            return None;
+        }
+        if matches!(
+            arg,
+            "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
+        ) {
+            i += 2;
+            continue;
+        }
+        if (arg.starts_with("-C") && !arg.starts_with("--"))
+            || arg.starts_with("--directory=")
+            || arg.starts_with("--project=")
+            || arg.starts_with("--config-file=")
+            || arg.starts_with("--cache-dir=")
+        {
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "-h" | "--help" | "-V" | "--version") {
+            return None;
+        }
+        if arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].bytes().any(|b| matches!(b, b'h' | b'V'))
+        {
+            return None;
+        }
+        if arg.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some((arg, &rest[i + 1..]));
+    }
+    None
+}
+
 /// `pip list`, `pip3 list`, `python -m pip list`, or `uv pip list` in columns mode.
 fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
     let list = |args: &[std::borrow::Cow<'_, str>]| {
@@ -1283,26 +1330,10 @@ fn is_pip_list(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
     if let Some(after_pip) = python_after_module(name, rest, "pip") {
         return list(after_pip);
     }
-    if name == "uv" {
-        let mut i = 0;
-        while i < rest.len() {
-            let arg = rest[i].as_ref();
-            if matches!(
-                arg,
-                "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
-            ) {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if arg == "pip" {
-                return list(&rest[i + 1..]);
-            }
-            break;
-        }
+    if name == "uv"
+        && let Some(("pip", after)) = uv_subcommand(rest)
+    {
+        return list(after);
     }
     false
 }
@@ -1347,26 +1378,10 @@ fn is_pip_freeze(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
     if let Some(after_pip) = python_after_module(name, rest, "pip") {
         return freeze(after_pip);
     }
-    if name == "uv" {
-        let mut i = 0;
-        while i < rest.len() {
-            let arg = rest[i].as_ref();
-            if matches!(
-                arg,
-                "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
-            ) {
-                i += 2;
-                continue;
-            }
-            if arg.starts_with('-') {
-                i += 1;
-                continue;
-            }
-            if arg == "pip" {
-                return freeze(&rest[i + 1..]);
-            }
-            break;
-        }
+    if name == "uv"
+        && let Some(("pip", after)) = uv_subcommand(rest)
+    {
+        return freeze(after);
     }
     false
 }
@@ -1409,31 +1424,15 @@ fn is_uv_tree(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
     if name != "uv" {
         return false;
     }
-    let mut i = 0;
-    while i < rest.len() {
-        let arg = rest[i].as_ref();
-        if matches!(
-            arg,
-            "-C" | "--directory" | "--project" | "--config-file" | "--cache-dir"
-        ) {
-            i += 2;
-            continue;
-        }
-        if arg.starts_with('-') {
-            i += 1;
-            continue;
-        }
-        if arg == "tree" {
-            return uv_tree_is_default_view(&rest[i + 1..]);
-        }
-        if arg == "pip"
-            && let Some(("tree", _, after)) = split_pip_subcommand(&rest[i + 1..])
-        {
-            return uv_tree_is_default_view(after);
-        }
-        break;
+    match uv_subcommand(rest) {
+        Some(("tree", after)) => uv_tree_is_default_view(after),
+        Some(("pip", after)) => matches!(
+            split_pip_subcommand(after),
+            Some(("tree", before, after))
+                if uv_tree_is_default_view(before) && uv_tree_is_default_view(after)
+        ),
+        _ => false,
     }
-    false
 }
 
 /// The Git format for a Git command: `status`, `diff`, and `log` or `show`
@@ -4148,6 +4147,50 @@ mod tests {
             (&["uv", "tree", "--show-sizes"], Format::Raw),
             (&["uv", "tree", "-h"], Format::Raw),
             (&["uv", "pip", "tree", "--help"], Format::Raw),
+        ];
+        for &(command, expected) in cases {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn uv_subcommand_parsing_is_shared_and_guards_help_version_and_separator() {
+        let cases: &[(&[&str], Format)] = &[
+            (&["uv", "--directory=app/V", "pip", "tree"], Format::UvTree),
+            (&["uv", "-Capp/V", "pip", "tree"], Format::UvTree),
+            (&["uv", "-C", "-h", "tree"], Format::UvTree),
+            (&["uv", "-C", "app", "pip", "list"], Format::PipList),
+            (
+                &["uv", "--project", "proj", "pip", "freeze"],
+                Format::PipFreeze,
+            ),
+            (&["uv", "-h", "tree"], Format::Raw),
+            (&["uv", "--help", "tree"], Format::Raw),
+            (&["uv", "-V", "tree"], Format::Raw),
+            (&["uv", "--version", "tree"], Format::Raw),
+            (&["uv", "-qV", "tree"], Format::Raw),
+            (&["uv", "--", "tree"], Format::Raw),
+            (&["uv", "-h", "pip", "list"], Format::Raw),
+            (&["uv", "--help", "pip", "list"], Format::Raw),
+            (&["uv", "-V", "pip", "list"], Format::Raw),
+            (&["uv", "--version", "pip", "list"], Format::Raw),
+            (&["uv", "--", "pip", "list"], Format::Raw),
+            (&["uv", "-h", "pip", "freeze"], Format::Raw),
+            (&["uv", "--help", "pip", "freeze"], Format::Raw),
+            (&["uv", "-V", "pip", "freeze"], Format::Raw),
+            (&["uv", "--version", "pip", "freeze"], Format::Raw),
+            (&["uv", "--", "pip", "freeze"], Format::Raw),
+            (&["uv", "pip", "-d", "1", "tree"], Format::Raw),
+            (&["uv", "pip", "--depth", "1", "tree"], Format::Raw),
+            (&["uv", "pip", "--depth=1", "tree"], Format::Raw),
+            (&["uv", "pip", "-d1", "tree"], Format::Raw),
+            (&["uv", "pip", "--invert", "tree"], Format::Raw),
+            (&["uv", "pip", "--outdated", "tree"], Format::Raw),
+            (&["uv", "pip", "--show-sizes", "tree"], Format::Raw),
+            (&["uv", "pip", "-h", "tree"], Format::Raw),
+            (&["uv", "pip", "--help", "tree"], Format::Raw),
+            (&["uv", "pip", "-V", "tree"], Format::Raw),
+            (&["uv", "pip", "--version", "tree"], Format::Raw),
         ];
         for &(command, expected) in cases {
             assert_eq!(detect(&args(command)), expected, "{command:?}");

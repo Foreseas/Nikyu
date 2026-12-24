@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed `run` auto-detection of `uv tree`, `uv pip list`, and `uv pip freeze` so they share one `uv` subcommand parser that keeps `--`, `-h`/`--help`, and `-V`/`--version` raw, and `uv pip tree` now keeps `-d`/`--depth`, `--invert`, `--outdated`, `--show-sizes`, and help/version flags placed before `tree` raw.
+
 - Fixed `run` auto-detection of `pip list`, `pip freeze`, and `uv pip` so they share `python -m pip` option parsing with `pip install` (e.g. `python -X pip -m pip list`), stop at the `--` boundary, and keep `pip` global flags such as `-v`/`--verbose`, `-h`/`--help`, and `-V`/`--version` placed before `list` or `freeze` raw.
 - Fixed a UTF-8 boundary panic in `parse_pytest_rerun` (`crates/core/src/filters.rs`) when a pytest `RERUN` node ID starts or ends with a multi-byte UTF-8 character, by scanning for `::` on bytes instead of slicing `&str` at byte offsets `1..len - 1`; added a regression test and a deterministic cross-format robustness test suite (`crates/core/tests/mutation_robustness.rs`) exercising all `Format::ALL` variants against mutated fixtures and malformed edge cases.
 - Case-insensitive active-session protection: `Store::delete_session` (CLI `nikyu sessions rm` and MCP `nikyu_delete_session`) and `Store::prune_all_sessions` now match the active session name ASCII case-insensitively on all platforms to prevent deleting the active session on case-insensitive filesystems (Windows/macOS), while `Store::list_sessions` keeps distinct-case sessions listed separately on case-sensitive filesystems and falls back to ASCII case-insensitive `current` matching when no exact directory-name match exists.
