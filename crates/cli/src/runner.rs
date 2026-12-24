@@ -1147,17 +1147,74 @@ fn versioned(name: &str, prefix: &str) -> bool {
 
 /// `pip install`, `download` or `wheel` (also `pip3.12` and `python -m pip`).
 fn is_pip_install(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    let installs = |args: &[std::borrow::Cow<'_, str>]| {
+    let install_subcommand = |args: &[std::borrow::Cow<'_, str>]| {
         args.iter()
-            .any(|s| matches!(s.as_ref(), "install" | "download" | "wheel"))
+            .take_while(|s| s.as_ref() != "--")
+            .find(|s| !s.starts_with('-'))
+            .is_some_and(|s| matches!(s.as_ref(), "install" | "download" | "wheel"))
     };
     if versioned(name, "pip") {
-        return rest
-            .iter()
-            .find(|s| !s.starts_with('-'))
-            .is_some_and(|s| matches!(s.as_ref(), "install" | "download" | "wheel"));
+        return install_subcommand(rest);
     }
-    runs_python_module(name, rest, "pip") && installs(rest)
+    if !runs_python_module(name, rest, "pip") {
+        return false;
+    }
+    let launcher = name == "py";
+    let mut i = 0usize;
+    if launcher {
+        let Some(arg) = rest.get(i) else {
+            return false;
+        };
+        let arg = arg.as_ref();
+        if arg.strip_prefix("-V:").is_some_and(|tag| !tag.is_empty())
+            || arg.strip_prefix('-').is_some_and(|version| {
+                let version = version
+                    .strip_suffix("-64")
+                    .or_else(|| version.strip_suffix("-32"))
+                    .unwrap_or(version);
+                version.starts_with(|c: char| c.is_ascii_digit())
+                    && version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+            })
+        {
+            i += 1;
+        }
+    }
+    let after_pip = loop {
+        let Some(arg) = rest.get(i) else {
+            return false;
+        };
+        match arg.as_ref() {
+            "-m" => {
+                if rest.get(i + 1).is_some_and(|s| s.as_ref() == "pip") {
+                    break &rest[i + 2..];
+                }
+                if rest.get(i + 1).is_some() {
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            "-mpip" => break &rest[i + 1..],
+            "-X" | "-W" => {
+                if rest.get(i + 1).is_some() {
+                    i += 2;
+                    continue;
+                }
+                return false;
+            }
+            arg if arg.starts_with("-X") || arg.starts_with("-W") => {
+                i += 1;
+            }
+            arg if arg.strip_prefix('-').is_some_and(|flags| {
+                !flags.is_empty() && flags.chars().all(|c| "bBdEIOPqRsSuvx".contains(c))
+            }) =>
+            {
+                i += 1;
+            }
+            _ => return false,
+        }
+    };
+    install_subcommand(after_pip)
 }
 
 /// Whether `pip list` / `uv pip list` arguments keep the default human-readable
@@ -2924,9 +2981,37 @@ mod tests {
             (&["pip3.12", "-q", "install", "-r", "req.txt"], Format::Pip),
             (&["python", "-m", "pip", "install", "pytest"], Format::Pip),
             (
+                &["python", "-m", "pip", "-q", "install", "requests"],
+                Format::Pip,
+            ),
+            (&["python", "-mpip", "wheel", "."], Format::Pip),
+            (
                 &["py", "-3.12", "-m", "pip", "download", "rich"],
                 Format::Pip,
             ),
+            (
+                &["python", "-W", "pip", "-m", "pip", "install", "requests"],
+                Format::Pip,
+            ),
+            (&["pip", "show", "wheel"], Format::Raw),
+            (&["pip", "--", "install"], Format::Raw),
+            (&["python", "-m", "pip", "show", "wheel"], Format::Raw),
+            (&["python", "-m", "pip", "uninstall", "wheel"], Format::Raw),
+            (&["python", "-m", "pip", "show", "install"], Format::Raw),
+            (
+                &["python", "-m", "pip", "--no-cache-dir", "show", "wheel"],
+                Format::Raw,
+            ),
+            (&["python", "-m", "pip", "list", "wheel"], Format::PipList),
+            (
+                &["python", "-m", "pip", "freeze", "wheel"],
+                Format::PipFreeze,
+            ),
+            (
+                &["python", "-W", "pip", "-m", "pip", "show", "wheel"],
+                Format::Raw,
+            ),
+            (&["python", "-m", "pip", "--", "install"], Format::Raw),
             (&["pip", "list"], Format::PipList),
             (&["pipx", "install", "ruff"], Format::Raw),
             (&["python", "-m", "pip", "list"], Format::PipList),
