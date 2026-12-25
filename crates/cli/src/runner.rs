@@ -656,16 +656,7 @@ fn detect_command(args: &[OsString]) -> Format {
         "mypy" if mypy_prints_text(&rest) => Format::Mypy,
         "eslint" if eslint_prints_stylish(&rest) => Format::Eslint,
         "pnpm" => pnpm_format(&rest),
-        "yarn"
-            if first.is_none_or(|s| {
-                matches!(
-                    s,
-                    "install" | "add" | "upgrade" | "up" | "remove" | "dedupe" | "import"
-                )
-            }) =>
-        {
-            Format::Yarn
-        }
+        "yarn" => yarn_format(&rest),
         "bun" if first == Some("test") && bun_test_prints_text(&rest) => Format::Bun,
         "vitest" if rest.iter().any(|s| s == "run") && vitest_prints_text(&rest) => Format::Vitest,
         "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
@@ -784,12 +775,13 @@ fn has_help_or_version_before_double_dash(args: &Args<'_>) -> bool {
 
 /// The `npm` / `pnpm` subcommand, the global flag tokens before it (option
 /// values excluded), and the arguments after it. `--`, help/version flags, and
-/// a value-taking flag with no value return `None` so those stay raw.
+/// a value-taking flag with no value return `None` so those stay raw. Valid
+/// flags with no subcommand return `Some(None)`.
 fn package_manager_subcommand<'a>(
     rest: &'a Args<'a>,
     value_flags: &[&str],
     attached_short: &[&str],
-) -> Option<(&'a str, Vec<&'a str>, &'a Args<'a>)> {
+) -> Option<Option<(&'a str, Vec<&'a str>, &'a Args<'a>)>> {
     let mut flags = Vec::new();
     let mut i = 0;
     while i < rest.len() {
@@ -820,13 +812,13 @@ fn package_manager_subcommand<'a>(
             i += 1;
             continue;
         }
-        return Some((arg, flags, &rest[i + 1..]));
+        return Some(Some((arg, flags, &rest[i + 1..])));
     }
-    None
+    Some(None)
 }
 
 fn pnpm_format(rest: &Args<'_>) -> Format {
-    let Some((sub, flags, after)) = package_manager_subcommand(
+    let Some(Some((sub, flags, after))) = package_manager_subcommand(
         rest,
         &[
             "-C",
@@ -872,8 +864,42 @@ fn pnpm_ls_is_default_view(flags: &[&str], after: &Args<'_>) -> bool {
         })
 }
 
+fn yarn_format(rest: &Args<'_>) -> Format {
+    let Some(parsed) = package_manager_subcommand(
+        rest,
+        &[
+            "--cwd",
+            "--modules-folder",
+            "--cache-folder",
+            "--global-folder",
+            "--link-folder",
+            "--preferred-cache-folder",
+            "--use-yarnrc",
+            "--registry",
+            "--proxy",
+            "--https-proxy",
+            "--network-timeout",
+            "--network-concurrency",
+            "--mutex",
+        ],
+        &[],
+    ) else {
+        return Format::Raw;
+    };
+    let Some((sub, _, after)) = parsed else {
+        return Format::Yarn;
+    };
+    if has_help_or_version_before_double_dash(after) {
+        return Format::Raw;
+    }
+    match sub {
+        "install" | "add" | "upgrade" | "up" | "remove" | "dedupe" | "import" => Format::Yarn,
+        _ => Format::Raw,
+    }
+}
+
 fn npm_format(rest: &Args<'_>) -> Format {
-    let Some((sub, flags, after)) = package_manager_subcommand(
+    let Some(Some((sub, flags, after))) = package_manager_subcommand(
         rest,
         &["--prefix", "-C", "--loglevel", "--userconfig", "--cache"],
         &["-C"],
@@ -3168,6 +3194,45 @@ mod tests {
             (&["yarn", "install", "--frozen-lockfile"], Format::Yarn),
             (&["yarn.cmd", "add", "left-pad"], Format::Yarn),
             (&["yarn", "dev"], Format::Raw),
+            (&["yarn", "--frozen-lockfile"], Format::Yarn),
+            (&["yarn", "add", "left-pad", "--", "--help"], Format::Yarn),
+            (
+                &["yarn", "--cwd", "packages/app", "add", "left-pad"],
+                Format::Yarn,
+            ),
+            (
+                &["yarn", "--cwd=packages/app", "add", "left-pad"],
+                Format::Yarn,
+            ),
+            (&["yarn", "--cwd", "packages/app"], Format::Yarn),
+            (
+                &["yarn", "--cwd", "packages/app", "--frozen-lockfile"],
+                Format::Yarn,
+            ),
+            (
+                &["yarn", "--cwd", "install", "--frozen-lockfile"],
+                Format::Yarn,
+            ),
+            (
+                &["yarn", "--modules-folder", "custom", "install"],
+                Format::Yarn,
+            ),
+            (&["yarn", "--help"], Format::Raw),
+            (&["yarn", "-h"], Format::Raw),
+            (&["yarn", "--version"], Format::Raw),
+            (&["yarn", "-v"], Format::Raw),
+            (&["yarn", "add", "--help"], Format::Raw),
+            (&["yarn", "install", "-h"], Format::Raw),
+            (&["yarn", "upgrade", "--version"], Format::Raw),
+            (&["yarn", "--"], Format::Raw),
+            (&["yarn", "--", "add", "left-pad"], Format::Raw),
+            (&["yarn", "--cwd"], Format::Raw),
+            (&["yarn", "--cwd", "install", "test"], Format::Raw),
+            (&["yarn", "--cwd", "packages/app", "--help"], Format::Raw),
+            (
+                &["yarn", "--cwd", "packages/app", "add", "--help"],
+                Format::Raw,
+            ),
             (&["bun", "test"], Format::Bun),
             (&["bun.exe", "test", "--bail"], Format::Bun),
             (&["env", "CI=1", "bun", "test"], Format::Bun),

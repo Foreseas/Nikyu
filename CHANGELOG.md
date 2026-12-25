@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `yarn` so it shares the `npm`/`pnpm` subcommand parser: `--`, `-h`/`--help`, `-v`/`--version`, and a dangling value-taking flag such as `--cwd` stay raw, and global value flags like `--cwd <dir>` or `--modules-folder <dir>` are skipped before the subcommand.
+
 - Fixed `run` auto-detection of `npm` and `pnpm` so they share one subcommand parser that keeps `--`, `-h`/`--help`, and `-v`/`--version` raw (before or after the subcommand), handles attached `-C<dir>`/`-F<filter>` and `--flag=<value>` forms, and no longer mistakes flag-like option values or arguments after `--` for `ls` flags.
 
 - Fixed `run` auto-detection of `uv tree`, `uv pip list`, and `uv pip freeze` so they share one `uv` subcommand parser that keeps `--`, `-h`/`--help`, and `-V`/`--version` raw, and `uv pip tree` now keeps `-d`/`--depth`, `--invert`, `--outdated`, `--show-sizes`, and help/version flags placed before `tree` raw.
