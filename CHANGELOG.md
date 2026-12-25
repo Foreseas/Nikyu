@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `npm`, `pnpm`, and `yarn` so post-subcommand help/version guards skip value-taking flags and attached short options (`-C<dir>`, `-F<filter>`), keeping paths and filter names that contain `h` or `v` on the structured format.
+
 - Fixed `run` auto-detection of `yarn` so it shares the `npm`/`pnpm` subcommand parser: `--`, `-h`/`--help`, `-v`/`--version`, and a dangling value-taking flag such as `--cwd` stay raw, and global value flags like `--cwd <dir>` or `--modules-folder <dir>` are skipped before the subcommand.
 
 - Fixed `run` auto-detection of `npm` and `pnpm` so they share one subcommand parser that keeps `--`, `-h`/`--help`, and `-v`/`--version` raw (before or after the subcommand), handles attached `-C<dir>`/`-F<filter>` and `--flag=<value>` forms, and no longer mistakes flag-like option values or arguments after `--` for `ls` flags.

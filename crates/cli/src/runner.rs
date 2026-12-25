@@ -757,6 +757,37 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 
 type Args<'a> = [std::borrow::Cow<'a, str>];
 
+const PNPM_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "--dir",
+    "-F",
+    "--filter",
+    "--loglevel",
+    "--store-dir",
+    "--config",
+];
+const PNPM_ATTACHED_SHORT: &[&str] = &["-C", "-F"];
+
+const YARN_VALUE_FLAGS: &[&str] = &[
+    "--cwd",
+    "--modules-folder",
+    "--cache-folder",
+    "--global-folder",
+    "--link-folder",
+    "--preferred-cache-folder",
+    "--use-yarnrc",
+    "--registry",
+    "--proxy",
+    "--https-proxy",
+    "--network-timeout",
+    "--network-concurrency",
+    "--mutex",
+];
+const YARN_ATTACHED_SHORT: &[&str] = &[];
+
+const NPM_VALUE_FLAGS: &[&str] = &["--prefix", "-C", "--loglevel", "--userconfig", "--cache"];
+const NPM_ATTACHED_SHORT: &[&str] = &["-C"];
+
 fn is_help_or_version_flag(arg: &str) -> bool {
     matches!(arg, "-h" | "--help" | "-v" | "--version")
         || (arg.starts_with('-')
@@ -766,11 +797,37 @@ fn is_help_or_version_flag(arg: &str) -> bool {
 }
 
 /// Whether `args` request help or version output before any `--`.
-fn has_help_or_version_before_double_dash(args: &Args<'_>) -> bool {
-    args.iter()
-        .map(AsRef::as_ref)
-        .take_while(|arg| *arg != "--")
-        .any(is_help_or_version_flag)
+fn has_help_or_version_before_double_dash(
+    args: &Args<'_>,
+    value_flags: &[&str],
+    attached_short: &[&str],
+) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_ref();
+        if arg == "--" {
+            return false;
+        }
+        if value_flags.contains(&arg) {
+            i += 2;
+            continue;
+        }
+        if value_flags
+            .iter()
+            .any(|f| f.starts_with("--") && arg.starts_with(&format!("{f}=")))
+            || attached_short
+                .iter()
+                .any(|f| arg.starts_with(f) && arg.len() > f.len())
+        {
+            i += 1;
+            continue;
+        }
+        if is_help_or_version_flag(arg) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The `npm` / `pnpm` subcommand, the global flag tokens before it (option
@@ -818,22 +875,12 @@ fn package_manager_subcommand<'a>(
 }
 
 fn pnpm_format(rest: &Args<'_>) -> Format {
-    let Some(Some((sub, flags, after))) = package_manager_subcommand(
-        rest,
-        &[
-            "-C",
-            "--dir",
-            "-F",
-            "--filter",
-            "--loglevel",
-            "--store-dir",
-            "--config",
-        ],
-        &["-C", "-F"],
-    ) else {
+    let Some(Some((sub, flags, after))) =
+        package_manager_subcommand(rest, PNPM_VALUE_FLAGS, PNPM_ATTACHED_SHORT)
+    else {
         return Format::Raw;
     };
-    if has_help_or_version_before_double_dash(after) {
+    if has_help_or_version_before_double_dash(after, PNPM_VALUE_FLAGS, PNPM_ATTACHED_SHORT) {
         return Format::Raw;
     }
     match sub {
@@ -865,31 +912,14 @@ fn pnpm_ls_is_default_view(flags: &[&str], after: &Args<'_>) -> bool {
 }
 
 fn yarn_format(rest: &Args<'_>) -> Format {
-    let Some(parsed) = package_manager_subcommand(
-        rest,
-        &[
-            "--cwd",
-            "--modules-folder",
-            "--cache-folder",
-            "--global-folder",
-            "--link-folder",
-            "--preferred-cache-folder",
-            "--use-yarnrc",
-            "--registry",
-            "--proxy",
-            "--https-proxy",
-            "--network-timeout",
-            "--network-concurrency",
-            "--mutex",
-        ],
-        &[],
-    ) else {
+    let Some(parsed) = package_manager_subcommand(rest, YARN_VALUE_FLAGS, YARN_ATTACHED_SHORT)
+    else {
         return Format::Raw;
     };
     let Some((sub, _, after)) = parsed else {
         return Format::Yarn;
     };
-    if has_help_or_version_before_double_dash(after) {
+    if has_help_or_version_before_double_dash(after, YARN_VALUE_FLAGS, YARN_ATTACHED_SHORT) {
         return Format::Raw;
     }
     match sub {
@@ -899,14 +929,12 @@ fn yarn_format(rest: &Args<'_>) -> Format {
 }
 
 fn npm_format(rest: &Args<'_>) -> Format {
-    let Some(Some((sub, flags, after))) = package_manager_subcommand(
-        rest,
-        &["--prefix", "-C", "--loglevel", "--userconfig", "--cache"],
-        &["-C"],
-    ) else {
+    let Some(Some((sub, flags, after))) =
+        package_manager_subcommand(rest, NPM_VALUE_FLAGS, NPM_ATTACHED_SHORT)
+    else {
         return Format::Raw;
     };
-    if has_help_or_version_before_double_dash(after) {
+    if has_help_or_version_before_double_dash(after, NPM_VALUE_FLAGS, NPM_ATTACHED_SHORT) {
         return Format::Raw;
     }
     match sub {
@@ -4325,6 +4353,37 @@ mod tests {
             (&["pnpm", "--dir", "--depth", "ls"], Format::PnpmLs),
             (&["pnpm", "--filter", "--long", "ls"], Format::PnpmLs),
             (&["pnpm", "--filter", "@acme/long", "ls"], Format::PnpmLs),
+        ];
+        for &(command, expected) in cases {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn help_version_guard_skips_post_subcommand_option_values() {
+        let cases: &[(&[&str], Format)] = &[
+            (&["pnpm", "add", "x", "-F@acme/shared"], Format::Pnpm),
+            (&["pnpm", "ls", "-F@acme/view"], Format::PnpmLs),
+            (&["pnpm", "add", "x", "-F@acme/hätte"], Format::Pnpm),
+            (&["npm", "install", "-C/home/app"], Format::Npm),
+            (&["npm", "ls", "-C/var/app"], Format::NpmLs),
+            (&["pnpm", "add", "x", "--filter", "-v"], Format::Pnpm),
+            (&["pnpm", "add", "x", "--filter=-v"], Format::Pnpm),
+            (&["npm", "install", "--prefix", "-h"], Format::Npm),
+            (&["yarn", "add", "foo", "--cwd", "-v"], Format::Yarn),
+            (&["pnpm", "add", "x", "-F@acme/shared", "-h"], Format::Raw),
+            (&["pnpm", "ls", "-F@acme/view", "-v"], Format::Raw),
+            (&["npm", "install", "-C/home/app", "-v"], Format::Raw),
+            (&["npm", "ls", "-C/var/app", "--help"], Format::Raw),
+            (
+                &["yarn", "add", "foo", "--cwd", "/home/app", "-h"],
+                Format::Raw,
+            ),
+            (&["pnpm", "add", "-F", "@acme/web", "-h"], Format::Raw),
+            (
+                &["pnpm", "add", "x", "-F@acme/shared", "--", "-h"],
+                Format::Pnpm,
+            ),
         ];
         for &(command, expected) in cases {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
