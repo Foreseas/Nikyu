@@ -655,34 +655,7 @@ fn detect_command(args: &[OsString]) -> Format {
         "tsc" => Format::Tsc,
         "mypy" if mypy_prints_text(&rest) => Format::Mypy,
         "eslint" if eslint_prints_stylish(&rest) => Format::Eslint,
-        "pnpm"
-            if pnpm_subcommand(&rest).is_some_and(|s| {
-                matches!(
-                    s,
-                    "install"
-                        | "i"
-                        | "add"
-                        | "update"
-                        | "up"
-                        | "upgrade"
-                        | "remove"
-                        | "rm"
-                        | "uninstall"
-                        | "un"
-                        | "dedupe"
-                        | "fetch"
-                        | "rebuild"
-                )
-            }) =>
-        {
-            Format::Pnpm
-        }
-        "pnpm"
-            if pnpm_subcommand(&rest).is_some_and(|s| matches!(s, "ls" | "list"))
-                && pnpm_ls_is_default_view(&rest) =>
-        {
-            Format::PnpmLs
-        }
+        "pnpm" => pnpm_format(&rest),
         "yarn"
             if first.is_none_or(|s| {
                 matches!(
@@ -718,22 +691,7 @@ fn detect_command(args: &[OsString]) -> Format {
             Format::Dotnet
         }
         "git" => git_format(&rest),
-        "npm"
-            if npm_subcommand(&rest).is_some_and(|s| {
-                matches!(
-                    s,
-                    "install" | "i" | "add" | "ci" | "clean-install" | "update" | "up" | "upgrade"
-                )
-            }) =>
-        {
-            Format::Npm
-        }
-        "npm"
-            if npm_subcommand(&rest).is_some_and(|s| matches!(s, "ls" | "list"))
-                && npm_ls_is_default_view(&rest) =>
-        {
-            Format::NpmLs
-        }
+        "npm" => npm_format(&rest),
         "cargo"
             if cargo_subcommand(&rest).is_some_and(|s| {
                 matches!(s, "test" | "t" | "build" | "b" | "check" | "c" | "clippy")
@@ -806,95 +764,151 @@ fn cargo_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     }) && every_option_value(rest, "--format", |format| format == "pretty")
 }
 
-/// First subcommand word of `pnpm`, skipping leading global flags such as
-/// `-C DIR`, `--dir DIR`, `-F FILTER`, `--filter FILTER`, `-r`, or `--loglevel LEVEL`.
-fn pnpm_subcommand<'a>(rest: &'a [std::borrow::Cow<'a, str>]) -> Option<&'a str> {
-    let mut skip_next = false;
-    for arg in rest {
-        if skip_next {
-            skip_next = false;
+type Args<'a> = [std::borrow::Cow<'a, str>];
+
+fn is_help_or_version_flag(arg: &str) -> bool {
+    matches!(arg, "-h" | "--help" | "-v" | "--version")
+        || (arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 1
+            && arg[1..].bytes().any(|b| matches!(b, b'h' | b'v')))
+}
+
+/// Whether `args` request help or version output before any `--`.
+fn has_help_or_version_before_double_dash(args: &Args<'_>) -> bool {
+    args.iter()
+        .map(AsRef::as_ref)
+        .take_while(|arg| *arg != "--")
+        .any(is_help_or_version_flag)
+}
+
+/// The `npm` / `pnpm` subcommand, the global flag tokens before it (option
+/// values excluded), and the arguments after it. `--`, help/version flags, and
+/// a value-taking flag with no value return `None` so those stay raw.
+fn package_manager_subcommand<'a>(
+    rest: &'a Args<'a>,
+    value_flags: &[&str],
+    attached_short: &[&str],
+) -> Option<(&'a str, Vec<&'a str>, &'a Args<'a>)> {
+    let mut flags = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        let arg = rest[i].as_ref();
+        if arg == "--" {
+            return None;
+        }
+        if value_flags.contains(&arg) {
+            rest.get(i + 1)?;
+            i += 2;
             continue;
         }
-        let s = arg.as_ref();
-        if matches!(
-            s,
-            "-C" | "--dir" | "-F" | "--filter" | "--loglevel" | "--store-dir" | "--config"
-        ) {
-            skip_next = true;
+        if value_flags
+            .iter()
+            .any(|f| f.starts_with("--") && arg.starts_with(&format!("{f}=")))
+            || attached_short
+                .iter()
+                .any(|f| arg.starts_with(f) && arg.len() > f.len())
+        {
+            i += 1;
             continue;
         }
-        if s.starts_with('-') {
+        if is_help_or_version_flag(arg) {
+            return None;
+        }
+        if arg.starts_with('-') {
+            flags.push(arg);
+            i += 1;
             continue;
         }
-        return Some(s);
+        return Some((arg, flags, &rest[i + 1..]));
     }
     None
+}
+
+fn pnpm_format(rest: &Args<'_>) -> Format {
+    let Some((sub, flags, after)) = package_manager_subcommand(
+        rest,
+        &[
+            "-C",
+            "--dir",
+            "-F",
+            "--filter",
+            "--loglevel",
+            "--store-dir",
+            "--config",
+        ],
+        &["-C", "-F"],
+    ) else {
+        return Format::Raw;
+    };
+    if has_help_or_version_before_double_dash(after) {
+        return Format::Raw;
+    }
+    match sub {
+        "install" | "i" | "add" | "update" | "up" | "upgrade" | "remove" | "rm" | "uninstall"
+        | "un" | "dedupe" | "fetch" | "rebuild" => Format::Pnpm,
+        "ls" | "list" if pnpm_ls_is_default_view(&flags, after) => Format::PnpmLs,
+        _ => Format::Raw,
+    }
 }
 
 /// Whether `pnpm ls` / `pnpm list` prints its default tree view rather than
 /// machine-readable (`--json`, `-P`/`--parseable`), long (`--long`),
 /// explicit-depth (`--depth`), or project-only (`--only-projects`) output.
-fn pnpm_ls_is_default_view(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    for arg in rest {
-        let s = arg.as_ref();
-        if matches!(
-            s,
-            "--json" | "-P" | "--parseable" | "--long" | "--depth" | "--only-projects"
-        ) || s.starts_with("--json=")
-            || s.starts_with("--parseable=")
-            || s.starts_with("--long=")
-            || s.starts_with("--depth=")
-            || s.starts_with("--only-projects=")
-        {
-            return false;
-        }
-    }
-    true
+fn pnpm_ls_is_default_view(flags: &[&str], after: &Args<'_>) -> bool {
+    flags
+        .iter()
+        .copied()
+        .chain(after.iter().map(AsRef::as_ref).take_while(|a| *a != "--"))
+        .all(|s| {
+            !(matches!(
+                s,
+                "--json" | "-P" | "--parseable" | "--long" | "--depth" | "--only-projects"
+            ) || s.starts_with("--json=")
+                || s.starts_with("--parseable=")
+                || s.starts_with("--long=")
+                || s.starts_with("--depth=")
+                || s.starts_with("--only-projects="))
+        })
 }
 
-/// First subcommand word of `npm`, skipping leading value-taking global flags
-/// such as `--prefix DIR`, `-C DIR`, or `--loglevel LEVEL`.
-fn npm_subcommand<'a>(rest: &'a [std::borrow::Cow<'a, str>]) -> Option<&'a str> {
-    let mut skip_next = false;
-    for arg in rest {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let s = arg.as_ref();
-        if matches!(
-            s,
-            "--prefix" | "-C" | "--loglevel" | "--userconfig" | "--cache"
-        ) {
-            skip_next = true;
-            continue;
-        }
-        if s.starts_with('-') {
-            continue;
-        }
-        return Some(s);
+fn npm_format(rest: &Args<'_>) -> Format {
+    let Some((sub, flags, after)) = package_manager_subcommand(
+        rest,
+        &["--prefix", "-C", "--loglevel", "--userconfig", "--cache"],
+        &["-C"],
+    ) else {
+        return Format::Raw;
+    };
+    if has_help_or_version_before_double_dash(after) {
+        return Format::Raw;
     }
-    None
+    match sub {
+        "install" | "i" | "add" | "ci" | "clean-install" | "update" | "up" | "upgrade" => {
+            Format::Npm
+        }
+        "ls" | "list" if npm_ls_is_default_view(&flags, after) => Format::NpmLs,
+        _ => Format::Raw,
+    }
 }
 
 /// Whether `npm ls` / `npm list` prints its default tree view rather than
 /// machine-readable (`--json`, `-p`/`--parseable`), long (`-l`/`--long`),
 /// or explicit-depth (`--depth`) output.
-fn npm_ls_is_default_view(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    for arg in rest {
-        let s = arg.as_ref();
-        if matches!(
-            s,
-            "--json" | "-p" | "--parseable" | "-l" | "--long" | "--depth"
-        ) || s.starts_with("--json=")
-            || s.starts_with("--parseable=")
-            || s.starts_with("--long=")
-            || s.starts_with("--depth=")
-        {
-            return false;
-        }
-    }
-    true
+fn npm_ls_is_default_view(flags: &[&str], after: &Args<'_>) -> bool {
+    flags
+        .iter()
+        .copied()
+        .chain(after.iter().map(AsRef::as_ref).take_while(|a| *a != "--"))
+        .all(|s| {
+            !(matches!(
+                s,
+                "--json" | "-p" | "--parseable" | "-l" | "--long" | "--depth"
+            ) || s.starts_with("--json=")
+                || s.starts_with("--parseable=")
+                || s.starts_with("--long=")
+                || s.starts_with("--depth="))
+        })
 }
 
 /// Whether `cargo tree` uses its default indented tree view rather than a
@@ -4191,6 +4205,61 @@ mod tests {
             (&["uv", "pip", "--help", "tree"], Format::Raw),
             (&["uv", "pip", "-V", "tree"], Format::Raw),
             (&["uv", "pip", "--version", "tree"], Format::Raw),
+        ];
+        for &(command, expected) in cases {
+            assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn npm_and_pnpm_subcommand_parsing_is_shared_and_guards_help_version_and_separator() {
+        let cases: &[(&[&str], Format)] = &[
+            (&["npm", "--", "ls"], Format::Raw),
+            (&["npm", "-h", "ls"], Format::Raw),
+            (&["npm", "--help", "install"], Format::Raw),
+            (&["npm", "-v", "install"], Format::Raw),
+            (&["npm", "--version", "ls"], Format::Raw),
+            (&["npm", "-sh", "install"], Format::Raw),
+            (&["npm", "-rv", "ls"], Format::Raw),
+            (&["npm", "--prefix"], Format::Raw),
+            (&["npm", "install", "--help"], Format::Raw),
+            (&["npm", "install", "-v"], Format::Raw),
+            (&["npm", "ls", "-h"], Format::Raw),
+            (&["npm", "ls", "--help"], Format::Raw),
+            (&["npm", "list", "--version"], Format::Raw),
+            (&["npm", "install", "--", "--help"], Format::Npm),
+            (&["npm", "install", "--verbose"], Format::Npm),
+            (&["npm", "ls", "--", "--help"], Format::NpmLs),
+            (&["npm", "ls", "--", "--json"], Format::NpmLs),
+            (&["npm", "-C/tmp/app", "ls"], Format::NpmLs),
+            (&["npm", "--prefix=/tmp/app", "install"], Format::Npm),
+            (&["npm", "--json", "ls"], Format::Raw),
+            (&["npm", "-l", "ls"], Format::Raw),
+            (&["npm", "--depth=1", "ls"], Format::Raw),
+            (&["npm", "--prefix", "--json", "ls"], Format::NpmLs),
+            (&["pnpm", "--", "install"], Format::Raw),
+            (&["pnpm", "-h", "ls"], Format::Raw),
+            (&["pnpm", "--help", "install"], Format::Raw),
+            (&["pnpm", "-v", "install"], Format::Raw),
+            (&["pnpm", "--version", "ls"], Format::Raw),
+            (&["pnpm", "-sh", "add"], Format::Raw),
+            (&["pnpm", "-rv", "ls"], Format::Raw),
+            (&["pnpm", "--filter"], Format::Raw),
+            (&["pnpm", "add", "--help"], Format::Raw),
+            (&["pnpm", "install", "-v"], Format::Raw),
+            (&["pnpm", "ls", "-h"], Format::Raw),
+            (&["pnpm", "list", "--version"], Format::Raw),
+            (&["pnpm", "add", "--", "--help"], Format::Pnpm),
+            (&["pnpm", "ls", "--", "--long"], Format::PnpmLs),
+            (&["pnpm", "-C/tmp/app", "ls"], Format::PnpmLs),
+            (&["pnpm", "-F@acme/web", "ls"], Format::PnpmLs),
+            (&["pnpm", "--dir=/tmp/app", "install"], Format::Pnpm),
+            (&["pnpm", "--long", "ls"], Format::Raw),
+            (&["pnpm", "--only-projects", "ls"], Format::Raw),
+            (&["pnpm", "--depth=1", "ls"], Format::Raw),
+            (&["pnpm", "--dir", "--depth", "ls"], Format::PnpmLs),
+            (&["pnpm", "--filter", "--long", "ls"], Format::PnpmLs),
+            (&["pnpm", "--filter", "@acme/long", "ls"], Format::PnpmLs),
         ];
         for &(command, expected) in cases {
             assert_eq!(detect(&args(command)), expected, "{command:?}");

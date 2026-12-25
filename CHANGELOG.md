@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `npm` and `pnpm` so they share one subcommand parser that keeps `--`, `-h`/`--help`, and `-v`/`--version` raw (before or after the subcommand), handles attached `-C<dir>`/`-F<filter>` and `--flag=<value>` forms, and no longer mistakes flag-like option values or arguments after `--` for `ls` flags.
+
 - Fixed `run` auto-detection of `uv tree`, `uv pip list`, and `uv pip freeze` so they share one `uv` subcommand parser that keeps `--`, `-h`/`--help`, and `-V`/`--version` raw, and `uv pip tree` now keeps `-d`/`--depth`, `--invert`, `--outdated`, `--show-sizes`, and help/version flags placed before `tree` raw.
 
 - Fixed `run` auto-detection of `pip list`, `pip freeze`, and `uv pip` so they share `python -m pip` option parsing with `pip install` (e.g. `python -X pip -m pip list`), stop at the `--` boundary, and keep `pip` global flags such as `-v`/`--verbose`, `-h`/`--help`, and `-V`/`--version` placed before `list` or `freeze` raw.
