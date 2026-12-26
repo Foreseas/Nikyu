@@ -679,18 +679,20 @@ fn detect_command(args: &[OsString]) -> Format {
         }
         "git" => git_format(&rest),
         "npm" => npm_format(&rest),
-        "cargo"
-            if cargo_subcommand(&rest).is_some_and(|s| {
-                matches!(s, "test" | "t" | "build" | "b" | "check" | "c" | "clippy")
-            }) && !rest.iter().any(|s| {
-                matches!(s.as_ref(), "--nocapture" | "--no-capture" | "--show-output")
-            }) && cargo_prints_text(&rest) =>
-        {
-            Format::Cargo
-        }
-        "cargo" if cargo_subcommand(&rest) == Some("tree") && cargo_tree_is_default_view(&rest) => {
-            Format::CargoTree
-        }
+        "cargo" => match cargo_subcommand_and_after(&rest) {
+            Some((sub, after))
+                if matches!(sub, "test" | "t" | "build" | "b" | "check" | "c" | "clippy")
+                    && !cargo_has_help_flag(sub, after)
+                    && !after.iter().any(|s| {
+                        matches!(s.as_ref(), "--nocapture" | "--no-capture" | "--show-output")
+                    })
+                    && cargo_prints_text(after) =>
+            {
+                Format::Cargo
+            }
+            Some(("tree", after)) if cargo_tree_is_default_view(after) => Format::CargoTree,
+            _ => Format::Raw,
+        },
         _ => Format::Raw,
     }
 }
@@ -963,23 +965,61 @@ fn npm_ls_is_default_view(flags: &[&str], after: &Args<'_>) -> bool {
 
 /// Whether `cargo tree` uses its default indented tree view rather than a
 /// specialized query (`-i`/`--invert`, `-d`/`--duplicates`, `--depth`,
-/// `-f`/`--format`, or a non-`indent` `--prefix`).
-fn cargo_tree_is_default_view(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    for arg in rest {
-        let a = arg.as_ref();
-        if matches!(
-            a,
-            "-i" | "--invert" | "-d" | "--duplicates" | "--depth" | "-f" | "--format"
-        ) || a.starts_with("--invert=")
-            || a.starts_with("--depth=")
-            || a.starts_with("--format=")
-            || a.starts_with("-i")
-            || a.starts_with("-f")
-        {
-            return false;
+/// `-f`/`--format`, a non-`indent` `--prefix`) or help/version output.
+/// `after` is the argument list following the subcommand.
+fn cargo_tree_is_default_view(after: &Args<'_>) -> bool {
+    let mut i = 0;
+    while i < after.len() {
+        let a = after[i].as_ref();
+        i += 1;
+        if a == "--" {
+            break;
+        }
+        match a {
+            "-h" | "--help" | "-V" | "--version" | "-i" | "--invert" | "-d" | "--duplicates"
+            | "--depth" | "-f" | "--format" => return false,
+            "--prefix" => {
+                if after.get(i).is_none_or(|v| v != "indent") {
+                    return false;
+                }
+                i += 1;
+            }
+            "-e" | "--edges" | "--prune" | "--charset" | "--color" | "--config" | "-Z" | "-F"
+            | "--features" | "--exclude" | "-m" | "--manifest-path" => {
+                if after.get(i).is_none() {
+                    return false;
+                }
+                i += 1;
+            }
+            "-p" | "--package" | "--target" => {
+                if after.get(i).is_some_and(|v| !v.starts_with('-')) {
+                    i += 1;
+                }
+            }
+            _ if a.starts_with("--invert=")
+                || a.starts_with("--depth=")
+                || a.starts_with("--format=") =>
+            {
+                return false;
+            }
+            _ if a.starts_with("--prefix=") => {
+                if &a["--prefix=".len()..] != "indent" {
+                    return false;
+                }
+            }
+            _ if a.starts_with('-') && !a.starts_with("--") => {
+                for c in a[1..].chars() {
+                    match c {
+                        'h' | 'V' | 'd' | 'i' | 'f' => return false,
+                        'e' | 'p' | 'F' | 'm' | 'Z' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
         }
     }
-    every_option_value(rest, "--prefix", |prefix| prefix == "indent")
+    true
 }
 
 /// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
@@ -2250,25 +2290,109 @@ fn uv_run_words(rest: &[String]) -> Option<Vec<String>> {
 /// Global options that take a separate value skip it; an unknown option with
 /// a separate value makes the value look like the subcommand, so detection
 /// falls back to raw passthrough.
-fn cargo_subcommand<'a>(rest: &'a [std::borrow::Cow<'a, str>]) -> Option<&'a str> {
-    let mut args = rest.iter().map(AsRef::as_ref);
+fn cargo_subcommand<'a>(rest: &'a Args<'a>) -> Option<&'a str> {
+    cargo_subcommand_and_after(rest).map(|(sub, _)| sub)
+}
+
+/// The Cargo subcommand and the arguments after it. `None` when Cargo prints
+/// top-level help, version or an explanation, or a global option lacks its value.
+fn cargo_subcommand_and_after<'a>(rest: &'a Args<'a>) -> Option<(&'a str, &'a Args<'a>)> {
+    let mut i = 0;
     let mut toolchain_allowed = true;
-    while let Some(arg) = args.next() {
+    while i < rest.len() {
+        let arg = rest[i].as_ref();
+        i += 1;
         if toolchain_allowed && arg.starts_with('+') {
             toolchain_allowed = false;
             continue;
         }
         toolchain_allowed = false;
-        if arg == "--" {
-            return None;
-        }
-        if matches!(arg, "--color" | "--config" | "-Z" | "-C") {
-            args.next();
-        } else if !arg.starts_with('-') {
-            return Some(arg);
+        match arg {
+            "--" | "-h" | "--help" | "-V" | "--version" | "--explain" => return None,
+            "--color" | "--config" | "-Z" | "-C" => {
+                rest.get(i)?;
+                i += 1;
+            }
+            _ if arg.starts_with("--") => {}
+            _ if arg.starts_with('-') => {
+                for c in arg[1..].chars() {
+                    match c {
+                        'h' | 'V' => return None,
+                        'C' | 'Z' => break,
+                        _ => {}
+                    }
+                }
+            }
+            _ => return Some((arg, &rest[i..])),
         }
     }
     None
+}
+
+/// Whether `after` asks a build-like Cargo subcommand for help: `-h`/`--help`
+/// (or a short cluster containing `h`) before `--`, and for `test` also
+/// libtest help after it. Values of value-taking options are skipped.
+fn cargo_has_help_flag(sub: &str, after: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-F",
+        "--features",
+        "--exclude",
+        "--config",
+        "--color",
+        "-Z",
+        "--manifest-path",
+        "--message-format",
+        "--format",
+        "--profile",
+        "--bin",
+        "--example",
+        "--test",
+        "--bench",
+        "--target-dir",
+    ];
+    const OPTIONAL_VALUE_FLAGS: &[&str] = &["-p", "--package", "--target", "-j", "--jobs"];
+    let mut i = 0;
+    while i < after.len() {
+        let a = after[i].as_ref();
+        i += 1;
+        if a == "--" {
+            return matches!(sub, "test" | "t")
+                && after[i..]
+                    .iter()
+                    .any(|s| matches!(s.as_ref(), "-h" | "--help"));
+        }
+        if a == "--help" {
+            return true;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            i += 1;
+        } else if OPTIONAL_VALUE_FLAGS.contains(&a) {
+            if after.get(i).is_some_and(|v| !v.starts_with('-')) {
+                i += 1;
+            }
+        } else if a.starts_with('-') && !a.starts_with("--") {
+            for (n, c) in a[1..].char_indices() {
+                match c {
+                    'h' => return true,
+                    'F' | 'Z' => {
+                        if n + 1 == a.len() - 1 {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    'p' | 'j' => {
+                        if n + 1 == a.len() - 1 && after.get(i).is_some_and(|v| !v.starts_with('-'))
+                        {
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
 }
 
 enum Capture {
@@ -2602,6 +2726,97 @@ mod tests {
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
     }
+    fn assert_formats(cases: &[(&[&str], Format)]) {
+        for (command, format) in cases {
+            assert_eq!(detect(&args(command)), *format, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_global_help_version_and_dangling_values_are_raw() {
+        let raw = Format::Raw;
+        assert_formats(&[
+            (&["cargo", "-h", "test"], raw),
+            (&["cargo", "--help", "build"], raw),
+            (&["cargo", "-V", "tree"], raw),
+            (&["cargo", "--version", "test"], raw),
+            (&["cargo", "-qh", "test"], raw),
+            (&["cargo", "-qV", "tree"], raw),
+            (&["cargo", "-C", "dir", "-h", "test"], raw),
+            (&["cargo", "-C"], raw),
+            (&["cargo", "--explain", "E0382"], raw),
+        ]);
+        for command in [
+            &["cargo", "-h", "run"][..],
+            &["cargo", "-V", "run"],
+            &["cargo", "-C"],
+        ] {
+            assert!(!may_trace_command(&args(command)), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn cargo_global_option_values_do_not_pollute_subcommand_checks() {
+        assert_formats(&[
+            (&["cargo", "-C", "-i", "tree"], Format::CargoTree),
+            (&["cargo", "-Chere", "tree"], Format::CargoTree),
+            (&["cargo", "-C", "--nocapture", "test"], Format::Cargo),
+            (
+                &["cargo", "--config", "--message-format=json", "build"],
+                Format::Cargo,
+            ),
+            (&["cargo", "-Zhelp", "build"], Format::Cargo),
+        ]);
+    }
+
+    #[test]
+    fn cargo_tree_guards_help_version_and_option_values() {
+        let raw = Format::Raw;
+        let tree = Format::CargoTree;
+        assert_formats(&[
+            (&["cargo", "tree", "-h"], raw),
+            (&["cargo", "tree", "--help"], raw),
+            (&["cargo", "tree", "-V"], raw),
+            (&["cargo", "tree", "--version"], raw),
+            (&["cargo", "tree", "-qV"], raw),
+            (&["cargo", "tree", "-qh"], raw),
+            (&["cargo", "tree", "-qd"], raw),
+            (&["cargo", "tree", "-v"], tree),
+            (&["cargo", "tree", "-q"], tree),
+            (&["cargo", "tree", "-e", "normal"], tree),
+            (&["cargo", "tree", "-F", "h"], tree),
+            (&["cargo", "tree", "--prune", "-i"], tree),
+            (
+                &["cargo", "tree", "-p", "my-crate", "--prefix", "indent"],
+                tree,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn cargo_build_like_help_is_guarded() {
+        let raw = Format::Raw;
+        let cargo = Format::Cargo;
+        assert_formats(&[
+            (&["cargo", "test", "-h"], raw),
+            (&["cargo", "test", "--help"], raw),
+            (&["cargo", "test", "-qh"], raw),
+            (&["cargo", "test", "--", "--help"], raw),
+            (&["cargo", "test", "--", "-h"], raw),
+            (&["cargo", "build", "--help"], raw),
+            (&["cargo", "check", "-h"], raw),
+            (&["cargo", "clippy", "--help"], raw),
+            (&["cargo", "test", "--", "--nocapture"], raw),
+            (&["cargo", "test", "-F", "h"], cargo),
+            (&["cargo", "test", "-p", "my-crate"], cargo),
+            (&["cargo", "test", "--", "--test-threads=1"], cargo),
+            (
+                &["cargo", "clippy", "--all-targets", "--", "-D", "warnings"],
+                cargo,
+            ),
+        ]);
+    }
+
     #[test]
     fn unknown_and_interactive_commands_are_not_intercepted() {
         assert_eq!(detect(&args(&["git", "blame", "README.md"])), Format::Raw);

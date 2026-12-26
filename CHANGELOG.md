@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `cargo` so test, build, check, clippy, and tree flag checks only inspect arguments after the subcommand (global option values such as `-C -i` are no longer read as flags), and `-h`/`--help`/`-V`/`--version`/`--explain`, a dangling `--color`/`--config`/`-Z`/`-C`, and help flags on `test`, `build`, `check`, `clippy`, and `tree` (including libtest help after `--`) stay raw.
+
 - Fixed `run` auto-detection of `python -m ruff check` and `python -m mypy` so interpreter option values before `-m` (such as `-X ruff` or `-X --output=json`) are no longer mistaken for the module name or tool flags; `python -m` parsing is now shared in one helper.
 
 - Fixed `run` auto-detection of `npm`, `pnpm`, and `yarn` so post-subcommand help/version guards skip value-taking flags and attached short options (`-C<dir>`, `-F<filter>`), keeping paths and filter names that contain `h` or `v` on the structured format.
