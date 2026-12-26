@@ -629,19 +629,15 @@ fn detect_command(args: &[OsString]) -> Format {
     if is_uv_tree(&name, &rest) {
         return Format::UvTree;
     }
-    if runs_python_module(&name, &rest, "mypy") {
-        return if mypy_prints_text(&rest) {
+    if let Some(after) = python_after_module(&name, &rest, "mypy") {
+        return if mypy_prints_text(after) {
             Format::Mypy
         } else {
             Format::Raw
         };
     }
-    if runs_python_module(&name, &rest, "ruff") {
-        let after_ruff = rest
-            .iter()
-            .skip_while(|s| s.as_ref() != "ruff" && s.as_ref() != "-mruff")
-            .nth(1);
-        return if after_ruff.is_some_and(|s| s.as_ref() == "check") && ruff_prints_text(&rest) {
+    if let Some(after) = python_after_module(&name, &rest, "ruff") {
+        return if after.first().is_some_and(|s| s.as_ref() == "check") && ruff_prints_text(after) {
             Format::Ruff
         } else {
             Format::Raw
@@ -1251,46 +1247,8 @@ fn python_after_module<'a>(
     if !launcher && !versioned(name, "python") {
         return None;
     }
-    let mut i = 0usize;
-    if launcher {
-        let arg = rest.first()?.as_ref();
-        if arg.strip_prefix("-V:").is_some_and(|tag| !tag.is_empty())
-            || arg.strip_prefix('-').is_some_and(|version| {
-                let version = version
-                    .strip_suffix("-64")
-                    .or_else(|| version.strip_suffix("-32"))
-                    .unwrap_or(version);
-                version.starts_with(|c: char| c.is_ascii_digit())
-                    && version.bytes().all(|c| c.is_ascii_digit() || c == b'.')
-            })
-        {
-            i += 1;
-        }
-    }
-    loop {
-        let arg = rest.get(i)?.as_ref();
-        match arg {
-            "-m" => {
-                let value = rest.get(i + 1)?;
-                return (value.as_ref() == module).then(|| &rest[i + 2..]);
-            }
-            "-X" | "-W" => {
-                rest.get(i + 1)?;
-                i += 2;
-            }
-            _ if arg.starts_with("-m") => {
-                return (&arg[2..] == module).then(|| &rest[i + 1..]);
-            }
-            _ if arg.starts_with("-X") || arg.starts_with("-W") => i += 1,
-            _ if arg.strip_prefix('-').is_some_and(|flags| {
-                !flags.is_empty() && flags.chars().all(|c| "bBdEIOPqRsSuvx".contains(c))
-            }) =>
-            {
-                i += 1;
-            }
-            _ => return None,
-        }
-    }
+    python_module_and_after(rest, launcher)
+        .and_then(|(found, after)| (found == module).then_some(after))
 }
 
 /// Whether `pip list` / `uv pip list` arguments keep the default human-readable
@@ -2072,9 +2030,18 @@ fn has_git_ls_files_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
 /// for the `py` launcher, a leading version selector such as `-3.12` or
 /// `-V:3.12`. A script, `-c`, `-i`, or an unknown option means no module.
 fn python_module<'a>(rest: &'a [std::borrow::Cow<'a, str>], launcher: bool) -> Option<&'a str> {
-    let mut args = rest.iter().map(AsRef::as_ref).peekable();
+    python_module_and_after(rest, launcher).map(|(module, _)| module)
+}
+
+/// Like [`python_module`], also returning the arguments after the module.
+fn python_module_and_after<'a>(
+    rest: &'a [std::borrow::Cow<'a, str>],
+    launcher: bool,
+) -> Option<(&'a str, &'a [std::borrow::Cow<'a, str>])> {
+    let mut i = 0usize;
     if launcher
-        && args.peek().is_some_and(|arg| {
+        && rest.first().is_some_and(|arg| {
+            let arg = arg.as_ref();
             arg.strip_prefix("-V:").is_some_and(|tag| !tag.is_empty())
                 || arg.strip_prefix('-').is_some_and(|version| {
                     let version = version
@@ -2086,22 +2053,26 @@ fn python_module<'a>(rest: &'a [std::borrow::Cow<'a, str>], launcher: bool) -> O
                 })
         })
     {
-        args.next();
+        i += 1;
     }
-    while let Some(arg) = args.next() {
+    while let Some(arg) = rest.get(i).map(AsRef::as_ref) {
         if arg == "-m" {
-            return args.next();
+            let module = rest.get(i + 1)?;
+            return Some((module.as_ref(), &rest[i + 2..]));
         }
         if let Some(module) = arg.strip_prefix("-m") {
-            return Some(module);
+            return Some((module, &rest[i + 1..]));
         }
         if matches!(arg, "-X" | "-W") {
-            args.next();
-        } else if !(arg.starts_with("-X") || arg.starts_with("-W"))
-            && !arg.strip_prefix('-').is_some_and(|flags| {
+            i += 2;
+        } else if arg.starts_with("-X")
+            || arg.starts_with("-W")
+            || arg.strip_prefix('-').is_some_and(|flags| {
                 !flags.is_empty() && flags.chars().all(|c| "bBdEIOPqRsSuvx".contains(c))
             })
         {
+            i += 1;
+        } else {
             return None;
         }
     }
@@ -2640,6 +2611,110 @@ mod tests {
             detect(&args(&["python", "-m", "pytest", "-v"])),
             Format::Pytest
         );
+    }
+
+    #[test]
+    fn python_interpreter_option_values_do_not_hide_ruff_and_mypy() {
+        for (command, format) in [
+            (
+                &["python", "-X", "ruff", "-m", "ruff", "check", "."][..],
+                Format::Ruff,
+            ),
+            (
+                &["python", "-W", "ruff", "-m", "ruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &["python", "-X", "-mruff", "-m", "ruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &["python3.12", "-X", "ruff", "-m", "ruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &["py", "-3.12", "-X", "ruff", "-m", "ruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &["python", "-X", "ruff=äöü", "-m", "ruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &[
+                    "python",
+                    "-X",
+                    "--output-format=json",
+                    "-m",
+                    "ruff",
+                    "check",
+                    ".",
+                ],
+                Format::Ruff,
+            ),
+            (
+                &["python", "-X", "--output=json", "-m", "mypy", "src"],
+                Format::Mypy,
+            ),
+            (
+                &["python", "-X", "ruff", "-mruff", "check", "."],
+                Format::Ruff,
+            ),
+            (
+                &[
+                    "python", "-X", "ruff", "-m", "ruff", "format", "--check", ".",
+                ],
+                Format::Raw,
+            ),
+            (
+                &[
+                    "python",
+                    "-X",
+                    "ruff",
+                    "-m",
+                    "ruff",
+                    "check",
+                    "--output-format",
+                    "json",
+                    ".",
+                ],
+                Format::Raw,
+            ),
+            (
+                &[
+                    "python",
+                    "-X",
+                    "ruff",
+                    "-m",
+                    "ruff",
+                    "check",
+                    "--output-format=json",
+                    ".",
+                ],
+                Format::Raw,
+            ),
+            (&["python", "-X", "ruff", "-m", "ruff"], Format::Raw),
+            (
+                &["python", "-X", "ruff", "-m", "other", "check"],
+                Format::Raw,
+            ),
+            (
+                &[
+                    "python",
+                    "-X",
+                    "--output=json",
+                    "-m",
+                    "mypy",
+                    "--output=json",
+                    "src",
+                ],
+                Format::Raw,
+            ),
+            (&["python", "-X"], Format::Raw),
+            (&["python", "-m"], Format::Raw),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
+        }
     }
 
     #[test]
