@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `go test` and `go list -m all` so help flags stay raw, value-taking flags (including `--flag` forms) skip their argument and dangling flags stay raw, without misreading regexp or option values after `-run`/`--skip` as `-json` or help.
+
 - Fixed `run` auto-detection of `cargo` so test, build, check, clippy, and tree flag checks only inspect arguments after the subcommand (global option values such as `-C -i` are no longer read as flags), and `-h`/`--help`/`-V`/`--version`/`--explain`, a dangling `--color`/`--config`/`-Z`/`-C`, and help flags on `test`, `build`, `check`, `clippy`, and `tree` (including libtest help after `--`) stay raw.
 
 - Fixed `run` auto-detection of `python -m ruff check` and `python -m mypy` so interpreter option values before `-m` (such as `-X ruff` or `-X --output=json`) are no longer mistaken for the module name or tool flags; `python -m` parsing is now shared in one helper.

@@ -1044,6 +1044,61 @@ fn go_subcommand_args<'a>(
     }
 }
 
+/// Whether `arg` is exactly `-name` or `--name` for one of `names` (without leading dashes).
+fn go_is_exact_flag(arg: &str, names: &[&str]) -> bool {
+    names
+        .iter()
+        .any(|name| arg == format!("-{name}") || arg == format!("--{name}"))
+}
+
+const GO_TEST_VALUE_FLAGS: &[&str] = &[
+    "bench",
+    "benchtime",
+    "count",
+    "covermode",
+    "coverpkg",
+    "cpu",
+    "fuzz",
+    "fuzztime",
+    "fuzzminimizetime",
+    "list",
+    "outputdir",
+    "parallel",
+    "run",
+    "shuffle",
+    "skip",
+    "timeout",
+    "vet",
+    "blockprofile",
+    "blockprofilerate",
+    "coverprofile",
+    "cpuprofile",
+    "memprofile",
+    "memprofilerate",
+    "mutexprofile",
+    "mutexprofilerate",
+    "trace",
+    "mod",
+    "modfile",
+    "overlay",
+    "tags",
+    "buildvcs",
+    "o",
+    "exec",
+    "ldflags",
+    "gcflags",
+    "asmflags",
+    "p",
+    "pkgdir",
+    "installsuffix",
+    "toolexec",
+    "compiler",
+    "gccgoflags",
+    "buildmode",
+];
+
+const GO_LIST_VALUE_FLAGS: &[&str] = &["mod", "modfile", "overlay", "tags", "buildvcs"];
+
 /// Whether `go list` is a plain `go list -m all` invocation without structured-output
 /// or extra-metadata flags (`-json`, `-f`/`--format`, `-e`, `-versions`, `-u`, help).
 fn go_list_is_plain_modules_all(rest: &[std::borrow::Cow<'_, str>]) -> bool {
@@ -1108,7 +1163,10 @@ fn go_list_is_plain_modules_all(rest: &[std::borrow::Cow<'_, str>]) -> bool {
             i += 1;
             continue;
         }
-        if matches!(a, "-mod" | "-modfile" | "-overlay" | "-tags" | "-buildvcs") {
+        if go_is_exact_flag(a, GO_LIST_VALUE_FLAGS) {
+            if i + 1 >= rest.len() {
+                return false;
+            }
             i += 2;
             continue;
         }
@@ -1125,14 +1183,35 @@ fn go_list_is_plain_modules_all(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 
 /// Whether `go test` prints human text rather than JSON events (`-json`).
 fn go_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    rest.iter()
-        .take_while(|s| !matches!(s.as_ref(), "-args" | "--"))
-        .all(|s| {
-            !matches!(s.as_ref(), "-json" | "--json")
-                && s.strip_prefix("-json=")
-                    .or_else(|| s.strip_prefix("--json="))
-                    .is_none_or(|v| matches!(v, "false" | "0"))
-        })
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if go_is_exact_flag(a, GO_TEST_VALUE_FLAGS) {
+            if i + 1 >= rest.len() {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        if matches!(a, "-args" | "--") {
+            break;
+        }
+        if matches!(a, "-h" | "-help" | "--help") {
+            return false;
+        }
+        if matches!(a, "-json" | "--json") {
+            return false;
+        }
+        if let Some(v) = a
+            .strip_prefix("-json=")
+            .or_else(|| a.strip_prefix("--json="))
+            && !matches!(v, "false" | "0")
+        {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Whether `node --test` prints its default spec report: no `--test-reporter`,
@@ -4001,6 +4080,32 @@ mod tests {
             (&["go", "test", "-json", "./..."], Format::Raw),
             (&["go", "test", "--json", "./..."], Format::Raw),
             (&["go", "test", "-json=true", "./..."], Format::Raw),
+            (&["go", "test", "-h"], Format::Raw),
+            (&["go", "test", "-help"], Format::Raw),
+            (&["go", "test", "--help"], Format::Raw),
+            (&["go", "-C", "api", "test", "-h"], Format::Raw),
+            (&["go", "-C", "api", "test", "--help"], Format::Raw),
+            (&["go", "test", "-json", "-h"], Format::Raw),
+            (&["go", "test", "-run"], Format::Raw),
+            (&["go", "test", "-mod"], Format::Raw),
+            (&["go", "test", "--tags"], Format::Raw),
+            (&["go", "test", "-run", "-json", "./..."], Format::GoTest),
+            (&["go", "test", "-run", "-h", "./..."], Format::GoTest),
+            (&["go", "test", "--skip", "-json", "./..."], Format::GoTest),
+            (&["go", "test", "-run=-json", "./..."], Format::GoTest),
+            (&["go", "test", "--run=-h", "./..."], Format::GoTest),
+            (
+                &["go", "test", "-mod", "readonly", "-v", "./..."],
+                Format::GoTest,
+            ),
+            (
+                &["go", "test", "-run", "^Testäöü$", "./..."],
+                Format::GoTest,
+            ),
+            (&["go", "test", "-args", "-h"], Format::GoTest),
+            (&["go", "test", "-args", "--help"], Format::GoTest),
+            (&["go", "test", "--", "-h"], Format::GoTest),
+            (&["go", "test", "--", "-json"], Format::GoTest),
             (&["sh", "-c", "go test -json ./..."], Format::Raw),
             (&["go", "build", "./..."], Format::Raw),
             (&["go", "run", "."], Format::Raw),
@@ -4489,6 +4594,22 @@ mod tests {
                 &["go", "list", "-m", "-mod", "readonly", "all"],
                 Format::GoList,
             ),
+            (
+                &["go", "list", "-m", "--mod", "readonly", "all"],
+                Format::GoList,
+            ),
+            (
+                &["go", "list", "-m", "--tags", "äöü", "all"],
+                Format::GoList,
+            ),
+            (&["go", "list", "-m", "-mod", "-h", "all"], Format::GoList),
+            (
+                &["go", "list", "-m", "-mod", "-json", "all"],
+                Format::GoList,
+            ),
+            (&["go", "list", "-m", "all", "-mod"], Format::Raw),
+            (&["go", "list", "-m", "all", "--mod"], Format::Raw),
+            (&["go", "list", "-m", "-tags"], Format::Raw),
             (&["go", "-C", "sub", "list", "-m", "all"], Format::GoList),
             (&["go", "-C=sub", "list", "-m", "all"], Format::GoList),
             (&["go", "list", "-m", "-json=false", "all"], Format::GoList),
