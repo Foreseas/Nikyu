@@ -648,9 +648,9 @@ fn detect_command(args: &[OsString]) -> Format {
         .find(|s| !s.starts_with('-'))
         .map(|s| s.as_ref());
     match name.as_str() {
-        "tsc" => Format::Tsc,
+        "tsc" if tsc_prints_report(&rest) => Format::Tsc,
         "mypy" if mypy_prints_text(&rest) => Format::Mypy,
-        "eslint" if eslint_prints_stylish(&rest) => Format::Eslint,
+        "eslint" if eslint_prints_stylish(&rest) && eslint_prints_report(&rest) => Format::Eslint,
         "pnpm" => pnpm_format(&rest),
         "yarn" => yarn_format(&rest),
         "bun" if first == Some("test") && bun_test_prints_text(&rest) => Format::Bun,
@@ -705,6 +705,120 @@ fn bun_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
                     .is_none_or(|r| r == "default")
         }
     })
+}
+
+/// Whether `tsc` prints a compiler report rather than help, version, or other info output.
+fn tsc_prints_report(rest: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-p",
+        "--project",
+        "--outDir",
+        "--outFile",
+        "--rootDir",
+        "--target",
+        "-t",
+        "--module",
+        "-m",
+        "--lib",
+        "--jsx",
+    ];
+    const VALUE_EQ_PREFIXES: &[&str] = &[
+        "--project=",
+        "--outDir=",
+        "--outFile=",
+        "--rootDir=",
+        "--target=",
+        "--module=",
+        "--lib=",
+        "--jsx=",
+    ];
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if matches!(a, "-h" | "--help" | "-?" | "-v" | "--version")
+            || a.eq_ignore_ascii_case("--all")
+            || a.eq_ignore_ascii_case("--init")
+            || a.eq_ignore_ascii_case("--showconfig")
+            || a.eq_ignore_ascii_case("--listfilesonly")
+        {
+            return false;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            i += 1;
+            if i < rest.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if VALUE_EQ_PREFIXES.iter().any(|prefix| a.starts_with(prefix)) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `eslint` prints a lint report rather than help, version, or other info output.
+/// Scanning stops at `--`; file names after it are not inspected.
+fn eslint_prints_report(rest: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-c",
+        "--config",
+        "-f",
+        "--format",
+        "-o",
+        "--output-file",
+        "--ext",
+        "--rule",
+        "--plugin",
+        "--parser",
+        "--ignore-pattern",
+        "--resolve-plugins-relative-to",
+        "--max-warnings",
+        "--cache-location",
+    ];
+    const VALUE_EQ_PREFIXES: &[&str] = &[
+        "--config=",
+        "--format=",
+        "--output-file=",
+        "--ext=",
+        "--rule=",
+        "--plugin=",
+        "--parser=",
+        "--ignore-pattern=",
+        "--resolve-plugins-relative-to=",
+        "--max-warnings=",
+        "--cache-location=",
+    ];
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if a == "--" {
+            break;
+        }
+        if matches!(
+            a,
+            "-h" | "--help" | "-v" | "--version" | "--init" | "--env-info"
+        ) || a == "--print-config"
+            || a.starts_with("--print-config=")
+        {
+            return false;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            i += 1;
+            if i < rest.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if VALUE_EQ_PREFIXES.iter().any(|prefix| a.starts_with(prefix)) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Whether `eslint` prints its default stylish report: no `--format` or `-f`, or one that
@@ -3669,10 +3783,33 @@ mod tests {
             (&["bun", "run", "dev"], Format::Raw),
             (&["tsc"], Format::Tsc),
             (&["tsc.cmd", "-p", "."], Format::Tsc),
+            (&["tsc", "--noEmit"], Format::Tsc),
+            (&["tsc", "-p", "tsconfig.json"], Format::Tsc),
+            (&["tsc", "-p", "-h"], Format::Tsc),
+            (&["tsc", "--help"], Format::Raw),
+            (&["tsc", "-v"], Format::Raw),
+            (&["tsc", "--version"], Format::Raw),
+            (&["tsc", "--init"], Format::Raw),
+            (&["tsc", "--showConfig"], Format::Raw),
+            (&["tsc", "--SHOWCONFIG"], Format::Raw),
+            (&["tsc", "--listFilesOnly"], Format::Raw),
+            (&["tsc", "--all"], Format::Raw),
             (&["tsc", "--noEmit", "--watch"], Format::Raw),
             (&["eslint", "."], Format::Eslint),
+            (&["eslint", "src/häuser.js"], Format::Eslint),
             (&["eslint", "-f", "stylish", "src"], Format::Eslint),
+            (&["eslint", "-c", ".eslintrc.json", "src"], Format::Eslint),
+            (&["eslint", "-c", "-h.json", "src"], Format::Eslint),
+            (&["eslint", "--rule", "no-v", "src"], Format::Eslint),
+            (&["eslint", "src", "--", "--help"], Format::Eslint),
             (&["eslint", "--format=stylish", "src"], Format::Eslint),
+            (&["eslint", "--help"], Format::Raw),
+            (&["eslint", "-v"], Format::Raw),
+            (&["eslint", "--version"], Format::Raw),
+            (&["eslint", "--init"], Format::Raw),
+            (&["eslint", "--env-info"], Format::Raw),
+            (&["eslint", "--print-config", "file.js"], Format::Raw),
+            (&["eslint", "--print-config=file.js"], Format::Raw),
             (&["eslint", "-f", "json", "src"], Format::Raw),
             (&["eslint", "--format", "unix"], Format::Raw),
             (&["eslint", "-f"], Format::Raw),
