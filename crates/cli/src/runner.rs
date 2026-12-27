@@ -669,12 +669,7 @@ fn detect_command(args: &[OsString]) -> Format {
         {
             Format::NodeTest
         }
-        "dotnet"
-            if rest
-                .iter()
-                .find(|s| !s.starts_with('-'))
-                .is_some_and(|s| matches!(s.as_ref(), "build" | "test" | "publish" | "pack")) =>
-        {
+        "dotnet" if dotnet_verb_and_after(&rest).is_some() && !dotnet_has_help_flag(&rest) => {
             Format::Dotnet
         }
         "git" => git_format(&rest),
@@ -1179,6 +1174,26 @@ fn go_list_is_plain_modules_all(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     }
 
     has_m && positionals.as_slice() == ["all"]
+}
+
+/// Whether `rest` asks the .NET CLI for help before arguments forwarded after `--`.
+/// `build`/`test`/`publish`/`pack` do not take option values that plausibly equal these tokens.
+fn dotnet_has_help_flag(rest: &Args<'_>) -> bool {
+    rest.iter()
+        .take_while(|s| s.as_ref() != "--")
+        .any(|s| matches!(s.as_ref(), "-h" | "--help" | "-?" | "/?" | "/h"))
+}
+
+/// The `build`/`test`/`publish`/`pack` verb and following arguments, if `rest` names one.
+fn dotnet_verb_and_after<'a>(rest: &'a Args<'a>) -> Option<(&'a str, &'a Args<'a>)> {
+    let (i, verb) = rest.iter().enumerate().find_map(|(i, s)| {
+        if s.starts_with('-') {
+            None
+        } else {
+            Some((i, s.as_ref()))
+        }
+    })?;
+    matches!(verb, "build" | "test" | "publish" | "pack").then_some((verb, &rest[i + 1..]))
 }
 
 /// Whether `go test` prints human text rather than JSON events (`-json`).
@@ -3446,6 +3461,13 @@ mod tests {
                 Format::Dotnet,
             ),
             (&["dotnet", "pack"], Format::Dotnet),
+            (&["dotnet", "test", "--", "-h"], Format::Dotnet),
+            (&["dotnet", "build", "--help"], Format::Raw),
+            (&["dotnet", "test", "-h"], Format::Raw),
+            (&["dotnet", "publish", "-?"], Format::Raw),
+            (&["dotnet", "pack", "/?"], Format::Raw),
+            (&["dotnet", "build", "/h"], Format::Raw),
+            (&["dotnet", "-h", "build"], Format::Raw),
             (&["dotnet", "run"], Format::Raw),
             (&["dotnet", "new", "xunit"], Format::Raw),
             (&["dotnet", "watch", "test"], Format::Raw),
