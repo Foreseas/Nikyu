@@ -3128,10 +3128,12 @@ mod tests {
             assert_eq!(store.list_sessions().expect("list_sessions").len(), 2);
         };
 
-        let rel = Path::new("nikyu-store-rel-root");
-        let _ = fs::remove_dir_all(rel);
+        let rel_dir = tempfile::Builder::new()
+            .prefix("nikyu-store-rel-root-")
+            .tempdir_in(".")
+            .unwrap();
+        let rel = Path::new(rel_dir.path().file_name().expect("tempdir name"));
         try_root(rel, rel);
-        let _ = fs::remove_dir_all(rel);
 
         let tmp = tempfile::tempdir().unwrap();
         try_root(tmp.path(), tmp.path());
