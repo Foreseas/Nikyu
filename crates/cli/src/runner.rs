@@ -612,7 +612,11 @@ fn detect_command(args: &[OsString]) -> Format {
         return Format::Raw;
     }
     if is_pytest(&name, &rest) {
-        return Format::Pytest;
+        return if pytest_prints_report(&name, &rest) {
+            Format::Pytest
+        } else {
+            Format::Raw
+        };
     }
     if runs_python_module(&name, &rest, "unittest") {
         return Format::Unittest;
@@ -653,8 +657,16 @@ fn detect_command(args: &[OsString]) -> Format {
         "eslint" if eslint_prints_stylish(&rest) && eslint_prints_report(&rest) => Format::Eslint,
         "pnpm" => pnpm_format(&rest),
         "yarn" => yarn_format(&rest),
-        "bun" if first == Some("test") && bun_test_prints_text(&rest) => Format::Bun,
-        "vitest" if rest.iter().any(|s| s == "run") && vitest_prints_text(&rest) => Format::Vitest,
+        "bun" if first == Some("test") && bun_test_prints_text(&rest) && bun_test_runs(&rest) => {
+            Format::Bun
+        }
+        "vitest"
+            if rest.iter().any(|s| s == "run")
+                && vitest_prints_text(&rest)
+                && vitest_run_prints_report(&rest) =>
+        {
+            Format::Vitest
+        }
         "ruff" if rest.first().is_some_and(|s| s == "check") && ruff_prints_text(&rest) => {
             Format::Ruff
         }
@@ -705,6 +717,153 @@ fn bun_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
                     .is_none_or(|r| r == "default")
         }
     })
+}
+
+/// Whether no argument before `--` is one of `info_flags`, skipping the argument after
+/// each of `value_flags` so that an option value is never read as a flag.
+fn has_no_info_flag(rest: &Args<'_>, info_flags: &[&str], value_flags: &[&str]) -> bool {
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if a == "--" {
+            break;
+        }
+        if info_flags.contains(&a) {
+            return false;
+        }
+        i += if value_flags.contains(&a) { 2 } else { 1 };
+    }
+    true
+}
+
+/// Whether pytest runs tests rather than printing help, its version, or the list of
+/// fixtures or markers. `rest` holds the arguments of `name`, which may be a Python
+/// interpreter running `-m pytest`.
+fn pytest_prints_report(name: &str, rest: &Args<'_>) -> bool {
+    const INFO_FLAGS: &[&str] = &[
+        "-h",
+        "--help",
+        "-V",
+        "--version",
+        "--fixtures",
+        "--funcargs",
+        "--fixtures-per-test",
+        "--markers",
+    ];
+    const VALUE_FLAGS: &[&str] = &[
+        "-k",
+        "-m",
+        "-p",
+        "-c",
+        "-o",
+        "-W",
+        "-r",
+        "-n",
+        "--config-file",
+        "--override-ini",
+        "--rootdir",
+        "--basetemp",
+        "--deselect",
+        "--ignore",
+        "--ignore-glob",
+        "--confcutdir",
+        "--import-mode",
+        "--maxfail",
+        "--capture",
+        "--durations",
+        "--durations-min",
+        "--verbosity",
+        "--tb",
+        "--show-capture",
+        "--color",
+        "--code-highlight",
+        "--pastebin",
+        "--junit-xml",
+        "--junitxml",
+        "--junit-prefix",
+        "--max-warnings",
+        "--pythonwarnings",
+        "--report-chars",
+        "--assert",
+        "--pdbcls",
+        "--doctest-report",
+        "--doctest-glob",
+        "--lfnf",
+        "--last-failed-no-failures",
+        "--log-level",
+        "--log-format",
+        "--log-date-format",
+        "--log-cli-level",
+        "--log-cli-format",
+        "--log-cli-date-format",
+        "--log-file",
+        "--log-file-mode",
+        "--log-file-level",
+        "--log-file-format",
+        "--log-file-date-format",
+        "--log-auto-indent",
+        "--log-disable",
+    ];
+    let args = if matches!(name, "pytest" | "py.test") {
+        rest
+    } else {
+        python_after_module(name, rest, "pytest").unwrap_or(rest)
+    };
+    has_no_info_flag(args, INFO_FLAGS, VALUE_FLAGS)
+}
+
+/// Whether `vitest run` runs tests rather than printing help or its version.
+fn vitest_run_prints_report(rest: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-r",
+        "--root",
+        "-c",
+        "--config",
+        "-t",
+        "--testNamePattern",
+        "--reporter",
+        "--dir",
+        "--project",
+        "--outputFile",
+        "--environment",
+        "--pool",
+        "--shard",
+        "--exclude",
+        "--mode",
+        "--testTimeout",
+        "--hookTimeout",
+        "--retry",
+    ];
+    has_no_info_flag(rest, &["-h", "--help", "-v", "--version"], VALUE_FLAGS)
+}
+
+/// Whether `bun test` runs tests rather than printing help.
+fn bun_test_runs(rest: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &[
+        "-t",
+        "--test-name-pattern",
+        "--timeout",
+        "--preload",
+        "-r",
+        "--reporter",
+        "--reporter-outfile",
+        "--rerun-each",
+        "--coverage-reporter",
+        "--coverage-dir",
+        "--max-concurrency",
+        "--seed",
+        "--cwd",
+        "-c",
+        "--config",
+        "--env-file",
+        "--tsconfig-override",
+        "-d",
+        "--define",
+        "-l",
+        "--loader",
+        "--conditions",
+    ];
+    has_no_info_flag(rest, &["-h", "--help"], VALUE_FLAGS)
 }
 
 /// Whether `tsc` prints a compiler report rather than help, version, or other info output.
@@ -3765,6 +3924,87 @@ mod tests {
             &["yarn", "exec", "eslint", ".", "-f", "json"],
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn test_runner_help_and_info_invocations_stay_raw() {
+        for (command, format) in [
+            (&["pytest"][..], Format::Pytest),
+            (&["pytest", "--help"], Format::Raw),
+            (&["pytest", "-h"], Format::Raw),
+            (&["pytest", "--version"], Format::Raw),
+            (&["pytest", "-V"], Format::Raw),
+            (&["pytest", "--fixtures"], Format::Raw),
+            (&["pytest", "--fixtures-per-test"], Format::Raw),
+            (&["pytest", "--funcargs"], Format::Raw),
+            (&["pytest", "--markers"], Format::Raw),
+            (&["pytest", "-q", "tests/", "--markers"], Format::Raw),
+            (&["py.test", "--help"], Format::Raw),
+            (&["python", "-m", "pytest", "--fixtures"], Format::Raw),
+            (&["python", "-m", "pytest", "--version"], Format::Raw),
+            (&["python3.12", "-mpytest", "-h"], Format::Raw),
+            (&["py", "-3", "-m", "pytest", "-V"], Format::Raw),
+            (&["uv", "run", "pytest", "--help"], Format::Raw),
+            (
+                &["uv", "run", "python", "-m", "pytest", "--markers"],
+                Format::Raw,
+            ),
+            (&["uvx", "pytest", "--version"], Format::Raw),
+            (&["pytest", "-k", "-h"], Format::Pytest),
+            (&["pytest", "-m", "-V"], Format::Pytest),
+            (&["pytest", "-p", "--help"], Format::Pytest),
+            (&["pytest", "-c", "--version"], Format::Pytest),
+            (&["pytest", "-o", "-h"], Format::Pytest),
+            (&["pytest", "--rootdir", "--help"], Format::Pytest),
+            (&["pytest", "--basetemp", "-h"], Format::Pytest),
+            (&["pytest", "--deselect", "--fixtures"], Format::Pytest),
+            (&["pytest", "--ignore", "-h"], Format::Pytest),
+            (&["pytest", "-k=-h"], Format::Pytest),
+            (&["pytest", "--rootdir=-h"], Format::Pytest),
+            (&["python", "-m", "pytest", "-k", "-h"], Format::Pytest),
+            (&["uv", "run", "pytest", "-m", "--markers"], Format::Pytest),
+            (&["pytest", "tests/ünï.py"], Format::Pytest),
+            (&["pytest", "--", "--help"], Format::Pytest),
+            (&["pytest", "-q", "--", "-V", "--markers"], Format::Pytest),
+            (&["pytest", "--collect-only"], Format::Pytest),
+            (&["pytest", "--co", "-q"], Format::Pytest),
+            (&["vitest", "run"], Format::Vitest),
+            (&["vitest", "run", "--help"], Format::Raw),
+            (&["vitest", "run", "-h"], Format::Raw),
+            (&["vitest", "run", "--version"], Format::Raw),
+            (&["vitest", "run", "-v"], Format::Raw),
+            (&["npx", "vitest", "run", "--help"], Format::Raw),
+            (&["vitest", "run", "-t", "-h"], Format::Vitest),
+            (
+                &["vitest", "run", "--testNamePattern", "--help"],
+                Format::Vitest,
+            ),
+            (&["vitest", "run", "-c", "--help"], Format::Vitest),
+            (&["vitest", "run", "--config", "-v"], Format::Vitest),
+            (&["vitest", "run", "--root", "-h"], Format::Vitest),
+            (&["vitest", "run", "--reporter", "--help"], Format::Raw),
+            (
+                &["vitest", "run", "--reporter", "verbose", "-v"],
+                Format::Raw,
+            ),
+            (&["vitest", "run", "src/ünï.test.ts"], Format::Vitest),
+            (&["vitest", "run", "--", "--help"], Format::Vitest),
+            (&["vitest", "run", "--", "-v"], Format::Vitest),
+            (&["bun", "test"], Format::Bun),
+            (&["bun", "test", "--help"], Format::Raw),
+            (&["bun", "test", "-h"], Format::Raw),
+            (&["bun", "test", "-t", "--help"], Format::Bun),
+            (&["bun", "test", "-t", "-h"], Format::Bun),
+            (&["bun", "test", "--test-name-pattern", "-h"], Format::Bun),
+            (&["bun", "test", "--timeout", "-h"], Format::Bun),
+            (&["bun", "test", "--preload", "--help"], Format::Bun),
+            (&["bun", "test", "-t=-h"], Format::Bun),
+            (&["bun", "test", "src/ünï.test.ts"], Format::Bun),
+            (&["bun", "test", "--", "--help"], Format::Bun),
+            (&["bun", "test", "--", "-h"], Format::Bun),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
         }
     }
 
