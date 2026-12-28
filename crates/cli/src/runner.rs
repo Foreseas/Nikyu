@@ -846,12 +846,43 @@ fn every_option_value(
     })
 }
 
-/// Whether `ruff check` prints a human text report: no `--output-format`, or one
-/// that names `full`, `concise` or `grouped`.
+/// Whether `ruff check` prints a lint report rather than help, settings, or file lists.
+/// Scanning stops at `--`; paths after it are not inspected.
+fn ruff_check_prints_report(rest: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &["--config", "--select", "--extend-select"];
+    const VALUE_EQ_PREFIXES: &[&str] = &["--config=", "--select=", "--extend-select="];
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-h" | "--help" | "--show-settings" | "--show-files") {
+            return false;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            i += 1;
+            if i < rest.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if VALUE_EQ_PREFIXES.iter().any(|prefix| a.starts_with(prefix)) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `ruff check` prints a human text report: not help or info output, and no
+/// `--output-format`, or one that names `full`, `concise` or `grouped`.
 fn ruff_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    every_option_value(rest, "--output-format", |format| {
-        matches!(format, "full" | "concise" | "grouped")
-    })
+    ruff_check_prints_report(rest)
+        && every_option_value(rest, "--output-format", |format| {
+            matches!(format, "full" | "concise" | "grouped")
+        })
 }
 
 /// Whether Cargo prints human diagnostics: no `--message-format`, or one whose
@@ -1131,9 +1162,40 @@ fn cargo_tree_is_default_view(after: &Args<'_>) -> bool {
     true
 }
 
-/// Whether `mypy` prints its default text report: no `--output`, or `--output default`.
+/// Whether `mypy` prints a type-check report rather than help or version output.
+/// Scanning stops at `--`; paths after it are not inspected.
+fn mypy_prints_report(rest: &Args<'_>) -> bool {
+    const VALUE_FLAGS: &[&str] = &["--config-file", "-p", "--package", "--output"];
+    const VALUE_EQ_PREFIXES: &[&str] = &["--config-file=", "--package=", "--output="];
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if a == "--" {
+            break;
+        }
+        if matches!(a, "-h" | "--help" | "-V" | "--version") {
+            return false;
+        }
+        if VALUE_FLAGS.contains(&a) {
+            i += 1;
+            if i < rest.len() {
+                i += 1;
+            }
+            continue;
+        }
+        if VALUE_EQ_PREFIXES.iter().any(|prefix| a.starts_with(prefix)) {
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Whether `mypy` prints its default text report: not help or version output, and no
+/// `--output`, or `--output default`.
 fn mypy_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
-    every_option_value(rest, "--output", |format| format == "default")
+    mypy_prints_report(rest) && every_option_value(rest, "--output", |format| format == "default")
 }
 
 /// The arguments after `subcommand` when `rest` is `go <subcommand>` or
@@ -3300,7 +3362,9 @@ mod tests {
             (&["uv", "run", "--with", "pytest", "pytest"], Format::Pytest),
             (&["uv", "run", "-m", "pytest"], Format::Pytest),
             (&["uv", "run", "ruff", "check"], Format::Ruff),
+            (&["uv", "run", "ruff", "check", "--help"], Format::Raw),
             (&["uv", "run", "mypy", "src"], Format::Mypy),
+            (&["uv", "run", "mypy", "--version"], Format::Raw),
             (&["uv", "run", "-m", "mypy", "src"], Format::Mypy),
             (&["uv", "run", "cargo", "test"], Format::Cargo),
             (&["uv", "run", "git", "diff"], Format::GitDiff),
@@ -3323,8 +3387,10 @@ mod tests {
     fn uvx_and_uv_tool_run_unwrap_wrapped_commands_for_format_detection() {
         for (command, format) in [
             (&["uvx", "ruff", "check"][..], Format::Ruff),
+            (&["uvx", "ruff", "check", "--show-settings"], Format::Raw),
             (&["uvx", "pytest", "-v"], Format::Pytest),
             (&["uvx", "mypy", "src"], Format::Mypy),
+            (&["uvx", "mypy", "-h"], Format::Raw),
             (&["uvx", "--from", "ruff", "ruff", "check"], Format::Ruff),
             (&["uvx", "--from=pytest", "pytest", "-v"], Format::Pytest),
             (&["uvx", "-w", "pytest-cov", "pytest", "-v"], Format::Pytest),
@@ -3816,6 +3882,23 @@ mod tests {
             (&["mypy", "pkg"], Format::Mypy),
             (&["python", "-m", "mypy", "pkg"], Format::Mypy),
             (&["py", "-m", "mypy"], Format::Mypy),
+            (&["mypy", "--help"], Format::Raw),
+            (&["mypy", "-h"], Format::Raw),
+            (&["mypy", "-V"], Format::Raw),
+            (&["mypy", "--version"], Format::Raw),
+            (&["python", "-m", "mypy", "--help"], Format::Raw),
+            (&["mypy", "-v", "src"], Format::Mypy),
+            (&["mypy", "--config-file", "-h", "src"], Format::Mypy),
+            (&["mypy", "-p", "-V"], Format::Mypy),
+            (&["mypy", "src", "--", "--help"], Format::Mypy),
+            (&["ruff", "check", "--help"], Format::Raw),
+            (&["ruff", "check", "-h"], Format::Raw),
+            (&["ruff", "check", "--show-settings"], Format::Raw),
+            (&["ruff", "check", "--show-files"], Format::Raw),
+            (&["python", "-m", "ruff", "check", "-h"], Format::Raw),
+            (&["ruff", "check", "--config", "-h.toml", "."], Format::Ruff),
+            (&["ruff", "check", "--select", "F401", "."], Format::Ruff),
+            (&["ruff", "check", ".", "--", "--help"], Format::Ruff),
             (&["npx", "tsc", "-p", "."], Format::Tsc),
             (&["bunx", "eslint", "."], Format::Eslint),
             (&["pnpm", "exec", "tsc"], Format::Tsc),

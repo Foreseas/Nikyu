@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `mypy` and `ruff check` so help, version, and settings or file-list invocations stay raw (including via `python -m`, `uv run`, and `uvx`), with value-taking options skipping the next argument and scanning stopping at `--`.
+
 - Fixed `run` auto-detection of `tsc` and `eslint` so help, version, and other informational invocations (including mixed-case `tsc` flags) stay raw while normal compiler and stylish lint runs keep their structured format, with value-taking options skipping the next argument and `eslint` scanning stopping at `--`.
 
 - Fixed `run` auto-detection of `dotnet build`/`test`/`publish`/`pack` so `-h`/`--help`/`-?`/`/?`/`/h` before `--` (including leading help before the verb) stay raw.
