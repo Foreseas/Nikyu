@@ -1933,8 +1933,9 @@ fn is_uv_tree(name: &str, rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// The Git format for a Git command: `status`, `diff`, and `log` or `show`
 /// after global options such as `-C path` or `--no-pager`. Word diffs have no
 /// line markers and keep raw passthrough. Option guards (`-z`, word diffs,
-/// `status --porcelain`, `show REV:path`) only inspect subcommand arguments
-/// before `--`.
+/// `status --porcelain`, `show REV:path`, help flags) only inspect subcommand
+/// arguments before `--`. Help is the exact tokens `-h` and `--help`; values of
+/// options that take a separate argument are skipped.
 fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
     let mut args = rest.iter().map(AsRef::as_ref);
     let mut subcommand = None;
@@ -1973,9 +1974,13 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         return Format::Raw;
     }
     match subcommand {
-        Some("status") => Format::GitStatus,
-        Some("diff") => Format::GitDiff,
-        Some("log" | "show") => Format::GitLog,
+        Some("status") if !has_git_status_diff_log_show_help_flag(args.clone()) => {
+            Format::GitStatus
+        }
+        Some("diff") if !has_git_status_diff_log_show_help_flag(args.clone()) => Format::GitDiff,
+        Some("log" | "show") if !has_git_status_diff_log_show_help_flag(args.clone()) => {
+            Format::GitLog
+        }
         Some("ls-files") if !has_git_ls_files_raw_flag(&mut args) => Format::GitLsFiles,
         Some("branch") if !has_git_branch_raw_flag(&mut args) => Format::GitBranch,
         Some("tag") if !has_git_tag_raw_flag(&mut args) => Format::GitTag,
@@ -1993,6 +1998,39 @@ fn git_format(rest: &[std::borrow::Cow<'_, str>]) -> Format {
         Some("for-each-ref") if !has_git_for_each_ref_raw_flag(&mut args) => Format::GitForEachRef,
         _ => Format::Raw,
     }
+}
+
+/// Whether `git status`, `diff`, `log`, or `show` asks for help. Only the exact
+/// tokens `-h` and `--help` count; short clusters that contain `h` do not.
+/// Scanning stops at `--`. Options that take a separate value skip that value
+/// so `git log --grep -h` and `git log -S --help` stay structured.
+fn has_git_status_diff_log_show_help_flag<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            break;
+        }
+        if matches!(arg, "-h" | "--help") {
+            return true;
+        }
+        if matches!(
+            arg,
+            "--grep"
+                | "--author"
+                | "--committer"
+                | "-S"
+                | "-G"
+                | "-n"
+                | "--max-count"
+                | "--skip"
+                | "--since"
+                | "--until"
+                | "--after"
+                | "--before"
+        ) {
+            args.next();
+        }
+    }
+    false
 }
 
 fn has_git_for_each_ref_raw_flag<'a>(args: impl Iterator<Item = &'a str>) -> bool {
@@ -5976,6 +6014,53 @@ mod tests {
         ] {
             assert_eq!(detect(&args(command)), Format::Raw, "{command:?}");
         }
+    }
+
+    #[test]
+    fn git_status_diff_log_show_help_invocations_stay_raw() {
+        let raw = Format::Raw;
+        let status = Format::GitStatus;
+        let diff = Format::GitDiff;
+        let log = Format::GitLog;
+        assert_formats(&[
+            (&["git", "status", "-h"], raw),
+            (&["git", "status", "--help"], raw),
+            (&["git", "diff", "-h"], raw),
+            (&["git", "diff", "--help"], raw),
+            (&["git", "log", "-h"], raw),
+            (&["git", "log", "--help"], raw),
+            (&["git", "show", "-h"], raw),
+            (&["git", "show", "--help"], raw),
+            (&["git", "-C", "repo", "diff", "-h"], raw),
+            (&["git", "--no-pager", "log", "--oneline", "-h"], raw),
+            (&["git", "status", "-sb", "-h"], raw),
+            (&["git", "log", "--oneline", "--help"], raw),
+            (&["git", "diff", "-S", "needle", "-h"], raw),
+            (&["git", "status", "-v"], status),
+            (&["git", "status", "-sb"], status),
+            (&["git", "status", "--", "-h"], status),
+            (&["git", "diff", "--", "-h"], diff),
+            (&["git", "diff", "-S", "-h"], diff),
+            (&["git", "diff", "-G", "--help"], diff),
+            (&["git", "log", "--", "--help"], log),
+            (&["git", "log", "--grep", "-h"], log),
+            (&["git", "log", "--author", "-h"], log),
+            (&["git", "log", "--committer", "--help"], log),
+            (&["git", "log", "-S", "--help"], log),
+            (&["git", "log", "-G", "-h"], log),
+            (&["git", "log", "-n", "5"], log),
+            (&["git", "log", "-n", "-h"], log),
+            (&["git", "log", "--max-count", "-h"], log),
+            (&["git", "log", "--skip", "--help"], log),
+            (&["git", "log", "--since", "-h"], log),
+            (&["git", "log", "--until", "--help"], log),
+            (&["git", "log", "--after", "-h"], log),
+            (&["git", "log", "--before", "--help"], log),
+            (&["git", "show", "HEAD"], log),
+            (&["git", "show", "--", "-h"], log),
+            (&["git", "log", "--grep=-h"], log),
+            (&["git", "log", "-S-h"], log),
+        ]);
     }
 
     #[test]

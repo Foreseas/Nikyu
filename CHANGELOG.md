@@ -6,6 +6,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- Fixed `run` auto-detection of `git status`, `git diff`, `git log`, and `git show` so `-h`/`--help` before `--` stay raw, with value-taking options such as `--grep` and `-S` skipping the next argument.
+
 - Fixed `run` auto-detection of `pytest` (including `py.test`, `python -m pytest`, and `uv run pytest`), `vitest run`, and `bun test` so help, version, and fixture or marker listing invocations stay raw, with value-taking options skipping the next argument and scanning stopping at `--`.
 
 - Fixed `run` auto-detection of `mypy` and `ruff check` so help, version, and settings or file-list invocations stay raw (including via `python -m`, `uv run`, and `uvx`), with value-taking options skipping the next argument and scanning stopping at `--`.
