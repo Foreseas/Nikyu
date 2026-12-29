@@ -619,7 +619,11 @@ fn detect_command(args: &[OsString]) -> Format {
         };
     }
     if runs_python_module(&name, &rest, "unittest") {
-        return Format::Unittest;
+        return if unittest_prints_report(&name, &rest) {
+            Format::Unittest
+        } else {
+            Format::Raw
+        };
     }
     if is_pip_install(&name, &rest) {
         return Format::Pip;
@@ -677,7 +681,9 @@ fn detect_command(args: &[OsString]) -> Format {
             Format::GoList
         }
         "node" | "nodejs"
-            if rest.iter().any(|s| s.as_ref() == "--test") && node_test_prints_spec(&rest) =>
+            if rest.iter().any(|s| s.as_ref() == "--test")
+                && node_test_prints_spec(&rest)
+                && node_test_runs(&rest) =>
         {
             Format::NodeTest
         }
@@ -809,6 +815,27 @@ fn pytest_prints_report(name: &str, rest: &Args<'_>) -> bool {
     } else {
         python_after_module(name, rest, "pytest").unwrap_or(rest)
     };
+    has_no_info_flag(args, INFO_FLAGS, VALUE_FLAGS)
+}
+
+/// Whether `python -m unittest` runs tests rather than printing help. `rest` holds
+/// the arguments of `name`, which is a Python interpreter running `-m unittest`.
+/// Scanning starts after the module name so interpreter option values are ignored.
+fn unittest_prints_report(name: &str, rest: &Args<'_>) -> bool {
+    const INFO_FLAGS: &[&str] = &["-h", "--help"];
+    // Value-taking options from `python3 -m unittest --help` and
+    // `python3 -m unittest discover --help`.
+    const VALUE_FLAGS: &[&str] = &[
+        "-k",
+        "--durations",
+        "-s",
+        "--start-directory",
+        "-p",
+        "--pattern",
+        "-t",
+        "--top-level-directory",
+    ];
+    let args = python_after_module(name, rest, "unittest").unwrap_or(rest);
     has_no_info_flag(args, INFO_FLAGS, VALUE_FLAGS)
 }
 
@@ -1745,6 +1772,103 @@ fn go_test_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// or `--test-reporter spec`.
 fn node_test_prints_spec(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     every_option_value(rest, "--test-reporter", |reporter| reporter == "spec")
+}
+
+/// Whether `node --test` runs tests rather than printing help, its version, or
+/// V8 options. Node.js stops parsing its own options at `--` and at the first
+/// non-option argument (the script path; a lone `-` is stdin), so later tokens
+/// are not scanned.
+fn node_test_runs(rest: &Args<'_>) -> bool {
+    const INFO_FLAGS: &[&str] = &["-h", "--help", "-v", "--version", "--v8-options"];
+    // Required-value options confirmed with `node --help` and `node --test <flag>`
+    // (`requires an argument` when the value is omitted). Optional-value flags
+    // such as `--inspect` and `--print` are omitted.
+    const VALUE_FLAGS: &[&str] = &[
+        "-C",
+        "--conditions",
+        "--allow-fs-read",
+        "--allow-fs-write",
+        "--build-snapshot-config",
+        "--cpu-prof-dir",
+        "--cpu-prof-interval",
+        "--cpu-prof-name",
+        "--diagnostic-dir",
+        "--disable-proto",
+        "--disable-warning",
+        "--dns-result-order",
+        "--env-file",
+        "--env-file-if-exists",
+        "-e",
+        "--eval",
+        "--experimental-config-file",
+        "--experimental-default-type",
+        "--loader",
+        "--experimental-loader",
+        "--experimental-sea-config",
+        "--experimental-test-isolation",
+        "--heap-prof-dir",
+        "--heap-prof-interval",
+        "--heap-prof-name",
+        "--heapsnapshot-near-heap-limit",
+        "--heapsnapshot-signal",
+        "--icu-data-dir",
+        "--import",
+        "--input-type",
+        "--inspect-port",
+        "--debug-port",
+        "--inspect-publish-uid",
+        "--localstorage-file",
+        "--max-http-header-size",
+        "--max-old-space-size-percentage",
+        "--network-family-autoselection-attempt-timeout",
+        "--openssl-config",
+        "--redirect-warnings",
+        "--report-directory",
+        "--report-dir",
+        "--report-filename",
+        "--report-signal",
+        "-r",
+        "--require",
+        "--run",
+        "--secure-heap",
+        "--secure-heap-min",
+        "--snapshot-blob",
+        "--test-concurrency",
+        "--test-coverage-branches",
+        "--test-coverage-exclude",
+        "--test-coverage-functions",
+        "--test-coverage-include",
+        "--test-coverage-lines",
+        "--test-name-pattern",
+        "--test-reporter",
+        "--test-reporter-destination",
+        "--test-shard",
+        "--test-skip-pattern",
+        "--test-timeout",
+        "--title",
+        "--tls-cipher-list",
+        "--tls-keylog",
+        "--trace-event-categories",
+        "--trace-event-file-pattern",
+        "--trace-require-module",
+        "--unhandled-rejections",
+        "--use-largepages",
+        "--v8-pool-size",
+        "--watch-kill-signal",
+        "--watch-path",
+    ];
+    let mut i = 0;
+    while i < rest.len() {
+        let a = rest[i].as_ref();
+        if a == "--" || a == "-" || !a.starts_with('-') {
+            break;
+        }
+        if INFO_FLAGS.contains(&a) {
+            return false;
+        }
+        i += if VALUE_FLAGS.contains(&a) { 2 } else { 1 };
+    }
+    true
 }
 
 /// Whether `vitest run` prints a standard text report: no `--reporter`, or one
@@ -5130,6 +5254,143 @@ mod tests {
             (&["python3", "test_app.py"], Format::Raw),
         ] {
             assert_eq!(detect(&args(command)), expected, "{command:?}");
+        }
+    }
+
+    #[test]
+    fn unittest_and_node_test_help_and_version_invocations_stay_raw() {
+        for (command, format) in [
+            (&["python", "-m", "unittest"][..], Format::Unittest),
+            (
+                &["python", "-m", "unittest", "-v", "tests.test_x"],
+                Format::Unittest,
+            ),
+            (
+                &["python", "-m", "unittest", "discover", "-s", "tests"],
+                Format::Unittest,
+            ),
+            (&["python", "-m", "unittest", "-h"], Format::Raw),
+            (&["python", "-m", "unittest", "--help"], Format::Raw),
+            (
+                &["python3", "-m", "unittest", "discover", "-h"],
+                Format::Raw,
+            ),
+            (
+                &["python3", "-m", "unittest", "discover", "--help"],
+                Format::Raw,
+            ),
+            (&["python3.12", "-m", "unittest", "--help"], Format::Raw),
+            (&["py", "-m", "unittest", "-h"], Format::Raw),
+            (&["python", "-munittest", "--help"], Format::Raw),
+            (
+                &["python", "-X", "utf8", "-m", "unittest", "-h"],
+                Format::Raw,
+            ),
+            (
+                &["python", "-X", "utf8", "-m", "unittest", "-v"],
+                Format::Unittest,
+            ),
+            (&["python", "-m", "unittest", "-k", "-h"], Format::Unittest),
+            (
+                &["python", "-m", "unittest", "--durations", "--help"],
+                Format::Unittest,
+            ),
+            (
+                &["python", "-m", "unittest", "discover", "-s", "-h"],
+                Format::Unittest,
+            ),
+            (
+                &[
+                    "python",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "--start-directory",
+                    "--help",
+                ],
+                Format::Unittest,
+            ),
+            (
+                &["python", "-m", "unittest", "discover", "-p", "--help"],
+                Format::Unittest,
+            ),
+            (
+                &["python", "-m", "unittest", "discover", "--pattern", "-h"],
+                Format::Unittest,
+            ),
+            (
+                &["python", "-m", "unittest", "discover", "-t", "-h"],
+                Format::Unittest,
+            ),
+            (
+                &[
+                    "python",
+                    "-m",
+                    "unittest",
+                    "discover",
+                    "--top-level-directory",
+                    "--help",
+                ],
+                Format::Unittest,
+            ),
+            (&["python", "-m", "unittest", "--", "-h"], Format::Unittest),
+            (
+                &["python", "-m", "unittest", "--", "--help"],
+                Format::Unittest,
+            ),
+            (&["node", "--test"][..], Format::NodeTest),
+            (&["node", "--test", "test/a.test.js"], Format::NodeTest),
+            (
+                &["node", "--test", "--test-reporter", "spec"],
+                Format::NodeTest,
+            ),
+            (&["node", "--test", "--help"], Format::Raw),
+            (&["node", "--test", "-h"], Format::Raw),
+            (&["node", "--test", "--version"], Format::Raw),
+            (&["node", "--test", "-v"], Format::Raw),
+            (&["node", "--test", "--v8-options"], Format::Raw),
+            (&["nodejs", "--test", "--help"], Format::Raw),
+            (
+                &["node", "--test", "--test-reporter", "spec", "--help"],
+                Format::Raw,
+            ),
+            (
+                &["node", "--test", "--test-name-pattern", "--help"],
+                Format::NodeTest,
+            ),
+            (
+                &["node", "--test", "--test-skip-pattern", "-h"],
+                Format::NodeTest,
+            ),
+            (
+                &["node", "--test", "--test-reporter-destination", "--help"],
+                Format::NodeTest,
+            ),
+            (&["node", "--test", "-r", "--help"], Format::NodeTest),
+            (&["node", "--test", "--require", "-h"], Format::NodeTest),
+            (&["node", "--test", "--import", "--help"], Format::NodeTest),
+            (
+                &["node", "--test", "--test-concurrency", "-v"],
+                Format::NodeTest,
+            ),
+            (
+                &["node", "--test", "--test-timeout", "--version"],
+                Format::NodeTest,
+            ),
+            (&["node", "--test", "--title", "--help"], Format::NodeTest),
+            (&["node", "--test", "--", "--help"], Format::NodeTest),
+            (&["node", "--test", "--", "-v"], Format::NodeTest),
+            (
+                &["node", "--test", "test/a.test.js", "--help"],
+                Format::NodeTest,
+            ),
+            (&["node", "--test", "tests/ünï_test.js"], Format::NodeTest),
+            (
+                &["python", "-m", "unittest", "tests/ünï_test.py"],
+                Format::Unittest,
+            ),
+        ] {
+            assert_eq!(detect(&args(command)), format, "{command:?}");
         }
     }
 
