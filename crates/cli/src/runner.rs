@@ -1574,7 +1574,7 @@ fn node_test_prints_spec(rest: &[std::borrow::Cow<'_, str>]) -> bool {
 /// that names `default`, `verbose` or `basic`.
 fn vitest_prints_text(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     let ok = |reporter: &str| matches!(reporter, "default" | "verbose" | "basic");
-    every_option_value(rest, "--reporter", ok) && every_option_value(rest, "-r", ok)
+    every_option_value(rest, "--reporter", ok)
 }
 
 /// Whether the command runs a program of the user's own whose uncaught error ends
@@ -4786,9 +4786,32 @@ mod tests {
             ),
             (&["cargo", "test", "--", "--format=terse"], Format::Raw),
             (&["cargo", "test", "--", "--format=pretty"], Format::Cargo),
-            (&["vitest", "run", "-r", "json"], Format::Raw),
-            (&["vitest", "run", "-r=junit"], Format::Raw),
+            (&["vitest", "run", "-r", "json"], Format::Vitest),
+            (&["vitest", "run", "-r=junit"], Format::Vitest),
             (&["vitest", "run", "-r", "verbose"], Format::Vitest),
+            (&["vitest", "run", "-r", "packages/web"], Format::Vitest),
+            (
+                &["npx", "vitest", "run", "-r", "packages/web"],
+                Format::Vitest,
+            ),
+            (
+                &["vitest", "run", "-r", "packages/web", "--reporter", "json"],
+                Format::Raw,
+            ),
+            (&["vitest", "run", "--reporter=junit"], Format::Raw),
+            (
+                &[
+                    "vitest",
+                    "run",
+                    "-r",
+                    "packages/web",
+                    "--reporter",
+                    "verbose",
+                ],
+                Format::Vitest,
+            ),
+            (&["vitest", "run", "-r", "-h"], Format::Vitest),
+            (&["vitest", "run", "-r", "web", "--help"], Format::Raw),
             (&["python", "-m", "ruff", "check", "."], Format::Ruff),
             (
                 &[
