@@ -8,6 +8,7 @@ use std::{
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -25,7 +26,25 @@ macro_rules! warn {
 
 #[doc(hidden)]
 pub fn warn_args(args: std::fmt::Arguments<'_>) {
+    if capturing_warnings() {
+        eprintln!("nikyu: {args}");
+        return;
+    }
     let _ = writeln!(io::stderr().lock(), "nikyu: {args}");
+}
+
+static CAPTURE_WARNINGS: AtomicBool = AtomicBool::new(false);
+
+/// Test hook: route warnings through `eprintln!` so libtest captures them.
+/// Integration tests opt in; binaries never call it and keep the
+/// non-panicking `io::stderr()` path.
+#[doc(hidden)]
+pub fn capture_warnings_in_tests() {
+    CAPTURE_WARNINGS.store(true, Ordering::Relaxed);
+}
+
+fn capturing_warnings() -> bool {
+    cfg!(test) || CAPTURE_WARNINGS.load(Ordering::Relaxed)
 }
 
 /// Longest wait for another process holding the session lock.
@@ -3085,6 +3104,11 @@ mod tests {
             }
         });
         (attempts, left)
+    }
+
+    #[test]
+    fn warning_capture_opt_in_is_off_by_default() {
+        assert!(!CAPTURE_WARNINGS.load(Ordering::Relaxed));
     }
 
     #[test]

@@ -42,6 +42,7 @@ fn now() -> u64 {
 
 #[test]
 fn corrupt_metadata_is_quarantined_with_its_original_and_the_session_keeps_working() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s")
         .unwrap()
@@ -80,6 +81,7 @@ fn corrupt_metadata_is_quarantined_with_its_original_and_the_session_keeps_worki
 
 #[test]
 fn quarantine_never_overwrites_an_existing_quarantined_file() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s").unwrap();
     let dir = session(root.path());
@@ -124,6 +126,7 @@ fn quarantine_never_overwrites_an_existing_quarantined_file() {
 
 #[test]
 fn readable_but_unusable_records_and_foreign_entries_are_left_alone() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s").unwrap();
     let good = record(&store);
@@ -161,6 +164,7 @@ fn readable_but_unusable_records_and_foreign_entries_are_left_alone() {
 
 #[test]
 fn records_are_written_with_a_schema_older_readers_skip_and_schema_1_stays_readable() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s").unwrap();
     let good = record(&store);
@@ -186,6 +190,7 @@ fn records_are_written_with_a_schema_older_readers_skip_and_schema_1_stays_reada
 
 #[test]
 fn a_record_naming_an_unknown_format_is_skipped_not_quarantined() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s").unwrap();
     let good = record(&store);
@@ -218,6 +223,7 @@ fn a_record_naming_an_unknown_format_is_skipped_not_quarantined() {
 
 #[test]
 fn quarantined_files_count_toward_quota_and_expire_by_age() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let dir = session(root.path());
     let store = Store::open(root.path(), "s").unwrap();
@@ -257,6 +263,7 @@ fn quarantined_files_count_toward_quota_and_expire_by_age() {
 #[cfg(unix)]
 #[test]
 fn symlinked_records_are_never_followed_or_renamed() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
     fs::write(outside.path(), "{corrupt outside").unwrap();
@@ -281,6 +288,7 @@ fn symlinked_records_are_never_followed_or_renamed() {
 
 #[test]
 fn failed_quarantine_rename_only_warns_and_keeps_the_pair_in_place() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s").unwrap();
     record(&store);
@@ -332,6 +340,7 @@ fn failed_quarantine_rename_only_warns_and_keeps_the_pair_in_place() {
 #[cfg(unix)]
 #[test]
 fn read_does_not_claim_quarantine_when_the_rename_fails() {
+    nikyu_store::capture_warnings_in_tests();
     use std::os::unix::fs::PermissionsExt;
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "s").unwrap();
@@ -356,6 +365,7 @@ fn read_does_not_claim_quarantine_when_the_rename_fails() {
 
 #[test]
 fn a_long_untouched_corrupt_record_is_not_deleted_by_the_prune_that_quarantines_it() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let dir = session(root.path());
     let store = Store::open(root.path(), "s")
@@ -392,6 +402,7 @@ fn a_long_untouched_corrupt_record_is_not_deleted_by_the_prune_that_quarantines_
 
 #[test]
 fn a_quarantine_time_in_the_future_falls_back_to_the_modification_time() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let dir = session(root.path());
     let store = Store::open(root.path(), "s")

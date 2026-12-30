@@ -18,6 +18,7 @@ fn sample_log(tag: &str) -> String {
 
 #[test]
 fn concurrent_record_read_info_list_and_prune_leave_store_consistent() {
+    nikyu_store::capture_warnings_in_tests();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_path_buf();
     let threads = 8usize;
@@ -92,6 +93,7 @@ fn concurrent_record_read_info_list_and_prune_leave_store_consistent() {
 
 #[test]
 fn invalid_and_traversal_handles_are_rejected_across_all_store_operations() {
+    nikyu_store::capture_warnings_in_tests();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), "handles").unwrap();
     let valid_input = sample_log("x");
@@ -128,6 +130,7 @@ fn invalid_and_traversal_handles_are_rejected_across_all_store_operations() {
 
 #[test]
 fn corrupt_payload_missing_payload_corrupt_meta_and_expired_lifecycle() {
+    nikyu_store::capture_warnings_in_tests();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), "integrity").unwrap();
     let session_dir = dir.path().join("sessions").join("integrity");

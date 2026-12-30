@@ -4,6 +4,7 @@ use std::fs;
 
 #[test]
 fn rejects_path_traversal_and_malformed_handles_and_sessions() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     for bad_session in [
         "",
@@ -39,6 +40,7 @@ fn rejects_path_traversal_and_malformed_handles_and_sessions() {
 
 #[test]
 fn empty_store_returns_zero_stats_and_zero_pruned() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "empty").unwrap();
     let stats = store.stats().unwrap();
@@ -52,6 +54,7 @@ fn empty_store_returns_zero_stats_and_zero_pruned() {
 
 #[test]
 fn missing_blob_and_corrupt_metadata_are_handled_without_panic() {
+    nikyu_store::capture_warnings_in_tests();
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path(), "audit").unwrap();
     let id = handle();
@@ -89,6 +92,7 @@ fn missing_blob_and_corrupt_metadata_are_handled_without_panic() {
 
 #[test]
 fn lines_handles_extreme_and_invalid_ranges_without_overflow_or_panic() {
+    nikyu_store::capture_warnings_in_tests();
     let text = "one
 two
 three
@@ -114,6 +118,7 @@ three
 
 #[test]
 fn stats_by_format_sorts_deterministically_and_matches_totals() {
+    nikyu_store::capture_warnings_in_tests();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(dir.path(), "fmt-stats").unwrap();
 
