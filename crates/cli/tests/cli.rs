@@ -700,6 +700,30 @@ fn a_failed_command_never_gets_an_all_passed_summary() {
 }
 
 #[test]
+fn invalid_utf8_without_nul_passes_through_and_warns_once() {
+    let root = tempfile::tempdir().unwrap();
+    let notice = "nikyu: stdout is not valid UTF-8; passed through unchanged (on Windows, try PYTHONUTF8=1 or a UTF-8 console code page)\n";
+    let output = nikyu(root.path())
+        .args(["run", "--format", "logs", "--", fixture(), "legacy-text"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"caf\xe9\n");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(stderr.matches(notice).count(), 1);
+    assert!(stderr.ends_with(notice));
+
+    let output = nikyu(root.path())
+        .args(["run", "--format", "logs", "--", fixture(), "utf8-text"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, "ünï\n".as_bytes());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("is not valid UTF-8"));
+}
+
+#[test]
 fn utf8_output_with_nul_bytes_passes_through_unchanged() {
     let root = tempfile::tempdir().unwrap();
     let output = nikyu(root.path())

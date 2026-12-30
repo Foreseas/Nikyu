@@ -3232,6 +3232,12 @@ fn status_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
+/// Non-empty captured bytes that are not valid UTF-8 and contain no NUL.
+/// NUL marks binary data, which stays silent; this is legacy text instead.
+fn is_non_utf8_text(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && !bytes.contains(&0) && std::str::from_utf8(bytes).is_err()
+}
+
 /// Compact all buffered UTF-8 streams first, store them under one lock, then
 /// write stdout before stderr. If storing fails, every stream is emitted raw.
 /// `no_summary` is set when the command did not exit cleanly. `only_traces` leaves a
@@ -3288,7 +3294,18 @@ fn emit_all(
     }
     // Unlocked handles lock per write: a stream that is not written is never locked,
     // so an abandoned reader still blocked on that stream cannot stall the other one.
-    write_streams(&parts, &mut io::stdout(), &mut io::stderr())
+    let written = write_streams(&parts, &mut io::stdout(), &mut io::stderr());
+    // After the original streams, so their bytes and order stay unchanged. The
+    // notice is the last thing written to stderr.
+    for (bytes, is_stderr) in &buffered {
+        if is_non_utf8_text(bytes) {
+            let stream = if *is_stderr { "stderr" } else { "stdout" };
+            nikyu_store::warn!(
+                "{stream} is not valid UTF-8; passed through unchanged (on Windows, try PYTHONUTF8=1 or a UTF-8 console code page)"
+            );
+        }
+    }
+    written
 }
 
 /// Write every part to its stream. A failing stream must not suppress the
@@ -3498,6 +3515,16 @@ mod tests {
         for (command, format) in cases {
             assert_eq!(detect(&args(command)), *format, "{command:?}");
         }
+    }
+
+    #[test]
+    fn non_utf8_text_notice_only_for_invalid_utf8_without_nul() {
+        assert!(!is_non_utf8_text("ünï".as_bytes()));
+        assert!(!is_non_utf8_text(b"plain ascii\n"));
+        assert!(is_non_utf8_text(b"caf\xe9\n"));
+        assert!(!is_non_utf8_text(b"caf\xe9\0\n"));
+        assert!(!is_non_utf8_text(b"abc\0\n"));
+        assert!(!is_non_utf8_text(b""));
     }
 
     #[test]

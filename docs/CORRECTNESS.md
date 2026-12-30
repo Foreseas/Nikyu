@@ -7,7 +7,7 @@
 - A model can consume the output without special training. Its application still needs an integration point. These counts exclude provider message framing, tool schemas, caching, and output tokens.
 - `--max-tokens` requires an exact supported encoding. If protected output will not fit, return an error instead of silently truncating it.
 - `run` executes argv directly, without implicit shell interpretation. stdout and stderr remain separate, but buffering changes timing and does not preserve their cross-stream interleaving. Shell syntax requires explicitly launching a shell.
-- Each captured stream is bounded to 16 MiB. Larger streams replay their buffered prefix and continue as raw passthrough. Binary streams pass through unchanged. A storage or compression failure emits the already captured original, without rerunning the command.
+- Each captured stream is bounded to 16 MiB. Larger streams replay their buffered prefix and continue as raw passthrough. Binary streams pass through unchanged. A buffered stream that is invalid UTF-8 without NUL bytes is also passed through unchanged, and `run` then prints a notice on stderr. A storage or compression failure emits the already captured original, without rerunning the command.
 - `--timeout-seconds` returns 124; interruption returns 130. Process groups on Unix and job objects on Windows allow terminating descendants. This wrapper is intended for finite commands, not detached services.
 
 ## Recovery and privacy

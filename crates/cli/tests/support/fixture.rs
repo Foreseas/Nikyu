@@ -145,6 +145,13 @@ fn main() {
             std::io::stderr().write_all(&[0xfe, 0x00]).unwrap();
             std::process::exit(9);
         }
+        "legacy-text" => {
+            // Invalid UTF-8 without NUL: legacy console bytes, not binary data.
+            std::io::stdout().write_all(b"caf\xe9\n").unwrap();
+        }
+        "utf8-text" => {
+            std::io::stdout().write_all("ünï\n".as_bytes()).unwrap();
+        }
         "flood" => {
             let block = vec![b'x'; 1024 * 1024];
             let mut output = std::io::stdout().lock();
