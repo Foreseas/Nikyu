@@ -3092,7 +3092,6 @@ fn json_whitespace(input: &str, policy: &Policy) -> (String, usize) {
     let len = bytes.len();
     let mut out = String::new();
     let mut chunk_start = 0usize;
-    let mut removed = 0usize;
     let mut i = 0usize;
 
     while i < len {
@@ -3124,9 +3123,6 @@ fn json_whitespace(input: &str, policy: &Policy) -> (String, usize) {
                 out.push_str(&input[chunk_start..i]);
             }
             while i < len && bytes[i] <= b' ' {
-                if bytes[i] == b'\n' {
-                    removed += 1;
-                }
                 i += 1;
             }
             chunk_start = i;
@@ -3140,7 +3136,8 @@ fn json_whitespace(input: &str, policy: &Policy) -> (String, usize) {
     if chunk_start < len {
         out.push_str(&input[chunk_start..len]);
     }
-    (out, removed)
+    // Whitespace compaction keeps every JSON value, so no lines are omitted.
+    (out, 0)
 }
 
 #[cfg(test)]
@@ -3158,7 +3155,7 @@ mod tests {
             out,
             "{\"a\":\"x\\\"y\",\"b\":\"trail\\\\\",\"c\":\"mix\\\\\\\" z\",\"d\":\"  spaces  \"}"
         );
-        assert_eq!(removed, 6);
+        assert_eq!(removed, 0);
     }
 
     #[test]

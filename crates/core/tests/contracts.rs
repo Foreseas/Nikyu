@@ -86,6 +86,38 @@ fn json_can_reduce_spaces_without_removing_a_line() {
     );
 }
 
+#[test]
+fn json_pretty_print_compaction_reports_zero_omitted_lines() {
+    let rows: Vec<String> = (0..40)
+        .map(|i| format!("    {{\"id\": {i}, \"name\": \"item-{i}\"}}"))
+        .collect();
+    let input = format!(
+        "{{\n  \"service\": \"api\",\n  \"items\": [\n{}\n  ]\n}}\n",
+        rows.join(",\n")
+    );
+    let expected_body = format!(
+        "{{\"service\":\"api\",\"items\":[{}]}}",
+        (0..40)
+            .map(|i| format!("{{\"id\":{i},\"name\":\"item-{i}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    for tokenizer in [Tokenizer::Cl100kBase, Tokenizer::O200kBase] {
+        let result = compact(&input, Format::Json, tokenizer, HANDLE, &Policy::default());
+        assert!(result.report.changed);
+        assert_eq!(result.report.omitted_lines, 0);
+        assert_eq!(result.report.reason, "compacted");
+        assert_eq!(
+            result.content,
+            format!(
+                "[nikyu: JSON whitespace compacted; original={HANDLE}; use nikyu read]\n{expected_body}"
+            )
+        );
+        assert_eq!(result.source.as_deref(), Some(HANDLE));
+        assert!(result.report.emitted_bytes < result.report.original_bytes);
+    }
+}
+
 fn passes() -> String {
     (0..100)
         .map(|i| format!("tests/test_orders.py::test_order_{i} PASSED [ 50%]\n"))

@@ -1576,6 +1576,65 @@ fn compact_json_stats_and_prune_contracts() {
 }
 
 #[test]
+fn json_compact_reports_zero_omitted_lines_in_report_and_info() {
+    let root = tempfile::tempdir().unwrap();
+    let json_path = root.path().join("pretty.json");
+    let rows: Vec<String> = (0..40)
+        .map(|i| format!("    {{\"id\": {i}, \"name\": \"item-{i}\"}}"))
+        .collect();
+    let input = format!(
+        "{{\n  \"service\": \"api\",\n  \"items\": [\n{}\n  ]\n}}\n",
+        rows.join(",\n")
+    );
+    let expected_body = format!(
+        "{{\"service\":\"api\",\"items\":[{}]}}",
+        (0..40)
+            .map(|i| format!("{{\"id\":{i},\"name\":\"item-{i}\"}}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    std::fs::write(&json_path, &input).unwrap();
+
+    let compacted = nikyu(root.path())
+        .args([
+            "compact",
+            "--format",
+            "json",
+            "--json",
+            json_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(compacted.status.success());
+    let parsed: serde_json::Value = serde_json::from_slice(&compacted.stdout).unwrap();
+    assert_eq!(parsed["report"]["changed"], true);
+    assert_eq!(parsed["report"]["format"], "json");
+    assert_eq!(parsed["report"]["omitted_lines"], 0);
+    let content = parsed["content"].as_str().unwrap();
+    assert!(
+        content.starts_with("[nikyu: JSON whitespace compacted;"),
+        "{content}"
+    );
+    assert!(content.ends_with(&expected_body), "{content}");
+    let handle = parsed["source"].as_str().unwrap();
+
+    let info_txt = nikyu(root.path()).args(["info", handle]).output().unwrap();
+    assert!(info_txt.status.success());
+    let info_str = String::from_utf8(info_txt.stdout).unwrap();
+    assert!(info_str.contains("Omitted lines: 0"), "{info_str}");
+
+    let info_json = nikyu(root.path())
+        .args(["info", handle, "--json"])
+        .output()
+        .unwrap();
+    assert!(info_json.status.success());
+    let info_val: serde_json::Value = serde_json::from_slice(&info_json.stdout).unwrap();
+    assert_eq!(info_val["omitted_lines"], 0);
+    assert_eq!(info_val["changed"], true);
+    assert_eq!(info_val["format"], "json");
+}
+
+#[test]
 fn run_compacts_go_test_directly_through_env_and_leaves_json_raw() {
     let root = tempfile::tempdir().unwrap();
     let go = renamed_fixture(root.path(), "go");

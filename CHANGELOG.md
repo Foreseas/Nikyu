@@ -6,6 +6,7 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Fixed
 
+- JSON whitespace compaction now reports `omitted_lines` as 0, because every JSON value is kept and only insignificant whitespace is removed.
 - Fixed `run` auto-detection of `python -m unittest` (including `discover`) and `node --test` so help and version invocations stay raw, with value-taking options skipping the next argument and scanning stopping at `--` (`node --test` also stops at the first script path).
 - Fixed `run` auto-detection of `vitest run` and `bun test` so required-value options, including Vitest kebab-case aliases, skip the next argument; `bun test -c`/`--config` take an optional value and no longer skip the next argument.
 - Fixed `run` auto-detection of `vitest run` so `-r` is read as `--root <path>` rather than a reporter; only `--reporter` decides the report format.
