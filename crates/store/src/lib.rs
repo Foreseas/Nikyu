@@ -595,6 +595,14 @@ impl std::fmt::Display for QuarantinedRecord {
 impl std::error::Error for QuarantinedRecord {}
 
 impl Store {
+    /// Open (creating it if needed) the store for `session` under `root`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `session` is not 1-64 ASCII letters, digits, `-` or `_`;
+    /// - a store directory cannot be created or is not a regular directory (for example a symlink).
     pub fn open(root: &Path, session: &str) -> Result<Self> {
         ensure!(
             !session.is_empty()
@@ -801,6 +809,11 @@ impl Store {
         }
     }
 
+    /// Persist one result under `id`; equivalent to a single-entry [`Store::record_batch`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::record_batch`].
     pub fn record(&self, id: &str, original: &str, result: &Compacted) -> Result<()> {
         self.record_batch(&[(id, original, result)])
     }
@@ -808,6 +821,16 @@ impl Store {
     /// Persist several results under one session lock with one prune and one
     /// quota check. All or nothing: on any failure the written files are removed
     /// again (see `rollback`); a file that cannot be removed is reported.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - a handle is invalid or duplicated within the batch, or already exists in the session;
+    /// - an original exceeds 16 MiB, a record exceeds the storage limit, or a result's source handle does not match its id;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the session would exceed its storage quota even after pruning expired records;
+    /// - a write-triggered prune, a size scan or writing a file fails; files already written by the call are then removed again.
     pub fn record_batch(&self, entries: &[(&str, &str, &Compacted)]) -> Result<()> {
         let mut prepared = Vec::with_capacity(entries.len());
         let mut records = Vec::with_capacity(entries.len());
@@ -1058,6 +1081,15 @@ impl Store {
     ///
     /// Returns both active and still-unpruned expired records (distinguished by
     /// [`HandleInfo::status`] being `"active"` or `"expired"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the record is missing or unavailable, or is corrupt (it is then quarantined and [`QuarantinedRecord`] is returned);
+    /// - reading the store fails with an I/O error.
     pub fn info(&self, id: &str) -> Result<HandleInfo> {
         ensure!(valid_handle(id), "invalid source handle");
         let _lock = self.lock()?;
@@ -1070,6 +1102,14 @@ impl Store {
     ///
     /// Checks the active session first, then all remaining valid local sessions in
     /// deterministic lexicographical order.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the sessions directory cannot be read;
+    /// - the handle is not found in any local session.
     pub fn info_all_sessions(&self, id: &str) -> Result<SessionHandleInfo> {
         ensure!(valid_handle(id), "invalid source handle");
         let current = now();
@@ -1119,6 +1159,19 @@ impl Store {
         bail!("handle not found in any local session")
     }
 
+    /// Read the whole archived original for `id` into memory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check;
+    /// - the original is not valid UTF-8;
+    /// - reading the store fails with an I/O error.
     pub fn read(&self, id: &str) -> Result<String> {
         ensure!(valid_handle(id), "invalid source handle");
         let _lock = self.lock()?;
@@ -1143,6 +1196,17 @@ impl Store {
     /// Returns the exact number of bytes written. Callers writing to a final destination
     /// should write to a temporary file and rename only after this returns `Ok`, because
     /// SHA-256 verification completes only after the final chunk is read.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check (checked after the last chunk was written);
+    /// - reading the original or writing to `writer` fails.
     pub fn export_to_writer<W: Write>(&self, id: &str, writer: &mut W) -> Result<u64> {
         ensure!(valid_handle(id), "invalid source handle");
         let _lock = self.lock()?;
@@ -1166,6 +1230,18 @@ impl Store {
     /// Stream up to `max_bytes` UTF-8 bytes of an archived original without loading
     /// the whole file into memory, while still verifying the full-file SHA-256 digest
     /// and size bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check;
+    /// - the original is not valid UTF-8;
+    /// - reading the store fails with an I/O error.
     pub fn read_bounded(&self, id: &str, max_bytes: usize) -> Result<BoundedSlice> {
         ensure!(valid_handle(id), "invalid source handle");
         let _lock = self.lock()?;
@@ -1182,6 +1258,19 @@ impl Store {
     /// Stream the first `count` lines of an archived original without loading the
     /// whole file into memory, while still verifying the full-file SHA-256 digest
     /// and size bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `count` is zero;
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check;
+    /// - the original is not valid UTF-8;
+    /// - reading the store fails with an I/O error.
     pub fn read_head(&self, id: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
         ensure!(count > 0, "head line count must be positive");
         ensure!(valid_handle(id), "invalid source handle");
@@ -1196,6 +1285,19 @@ impl Store {
     /// Stream the last `count` lines of an archived original using a bounded ring
     /// buffer (at most `max_bytes` buffered), while verifying the full-file SHA-256
     /// digest and size bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `count` is zero;
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check;
+    /// - the original is not valid UTF-8;
+    /// - reading the store fails with an I/O error.
     pub fn read_tail(&self, id: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
         ensure!(count > 0, "tail line count must be positive");
         ensure!(valid_handle(id), "invalid source handle");
@@ -1210,6 +1312,20 @@ impl Store {
     /// Stream one-based inclusive lines `start..=end` of an archived original
     /// without loading the whole file into memory, while still verifying the
     /// full-file SHA-256 digest and size bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `start` is zero or greater than `end`;
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check;
+    /// - `start` is beyond the last line of the original;
+    /// - the original is not valid UTF-8;
+    /// - reading the store fails with an I/O error.
     pub fn read_range(
         &self,
         id: &str,
@@ -1236,6 +1352,18 @@ impl Store {
     /// Stream an archived original line by line through [`nikyu_core::grep_reader`]
     /// without loading the whole file into memory, while still verifying the full-file
     /// SHA-256 digest and size bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle has no readable record, its record was quarantined as corrupt ([`QuarantinedRecord`]) or skipped, or it has expired;
+    /// - the record has no archived original (the output was unchanged), or the archived original is not a regular file or cannot be opened;
+    /// - the pattern or options are rejected by [`nikyu_core::grep_reader`], or the original is not valid UTF-8;
+    /// - the archived original exceeds the size limit or fails the SHA-256 integrity check;
+    /// - reading the store fails with an I/O error.
     pub fn grep(
         &self,
         id: &str,
@@ -1258,6 +1386,10 @@ impl Store {
     ///
     /// Corrupt metadata is quarantined and skipped; foreign files and records
     /// from an unknown schema are ignored without failing the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::list_with`].
     pub fn list(&self) -> Result<Vec<StoredEntry>> {
         self.list_with(&ListOptions::default())
     }
@@ -1266,6 +1398,13 @@ impl Store {
     ///
     /// Corrupt metadata is quarantined and skipped; foreign files and records
     /// from an unknown schema are ignored without failing the call.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the session directory or a record file cannot be read.
     pub fn list_with(&self, opts: &ListOptions) -> Result<Vec<StoredEntry>> {
         let _lock = self.lock()?;
         let current = now();
@@ -1309,6 +1448,12 @@ impl Store {
 
     /// List records across all local sessions matching `opts`, newest first,
     /// without acquiring locks, quarantining files, or modifying any store data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the sessions directory cannot be read.
     pub fn list_all_sessions(&self, opts: &AllSessionsListOptions) -> Result<AllSessionsList> {
         let current = now();
 
@@ -1408,6 +1553,12 @@ impl Store {
     ///
     /// Sorted deterministically by `last_updated_unix` descending (newest
     /// updated session first), then by `session_id` ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the sessions directory cannot be read.
     pub fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
         let current_session = file_name(&self.dir);
         let current_time = now();
@@ -1494,6 +1645,11 @@ impl Store {
         Ok(summaries)
     }
 
+    /// Return overall recorded output totals for this session.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::stats_detailed`].
     pub fn stats(&self) -> Result<Stats> {
         Ok(self.stats_detailed()?.stats)
     }
@@ -1501,6 +1657,10 @@ impl Store {
     /// Return local recorded output totals grouped by format, sorted deterministically
     /// by saved tokens descending, then saved bytes descending, then original bytes
     /// descending, then format name ascending.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::stats_detailed`].
     pub fn stats_by_format(&self) -> Result<Vec<FormatStats>> {
         Ok(self.stats_detailed()?.by_format)
     }
@@ -1581,6 +1741,13 @@ impl Store {
     }
 
     /// Return overall session stats together with per-format totals in a single locked pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the session directory or a record file cannot be read.
     pub fn stats_detailed(&self) -> Result<StatsWithFormats> {
         let _lock = self.lock()?;
         let current = now();
@@ -1602,6 +1769,10 @@ impl Store {
 
     /// Aggregate active recorded output stats across all local sessions without
     /// acquiring locks, quarantining files, or modifying any store data.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Store::stats_all_sessions_detailed`].
     pub fn stats_all_sessions(&self) -> Result<AllSessionsStats> {
         let detailed = self.stats_all_sessions_detailed()?;
         Ok(AllSessionsStats {
@@ -1613,6 +1784,12 @@ impl Store {
     /// Aggregate active recorded output stats and per-format totals across all
     /// local sessions without acquiring locks, quarantining files, or modifying
     /// any store data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the sessions directory cannot be read.
     pub fn stats_all_sessions_detailed(&self) -> Result<AllSessionsDetailedStats> {
         let current_time = now();
 
@@ -1667,6 +1844,16 @@ impl Store {
 
     /// Delete a single handle (its metadata and archived original, if present)
     /// from the session. Returns an error if the handle is invalid or does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `id` is not a valid handle;
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the handle does not exist in this session;
+    /// - the metadata or archived original is not a regular file;
+    /// - inspecting or removing a file fails.
     pub fn delete(&self, id: &str) -> Result<DeleteReport> {
         ensure!(valid_handle(id), "invalid source handle");
         let _lock = self.lock()?;
@@ -1721,6 +1908,16 @@ impl Store {
     /// ASCII case-insensitively on all platforms to protect case-insensitive
     /// filesystems), symlinks, subdirectories, and unknown non-store files
     /// inside the session directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - `session_id` is not a valid session name;
+    /// - `session_id` is the active session (compared ASCII case-insensitively) or does not exist;
+    /// - the session path is a symlink or not a directory, or the session contains a symlink, a subdirectory or an unknown file;
+    /// - the target session's lock cannot be acquired within the lock timeout ([`StoreBusy`]);
+    /// - listing or removing files or the directory fails.
     pub fn delete_session(&self, session_id: &str) -> Result<DeleteSessionReport> {
         ensure!(
             valid_session_name(session_id),
@@ -1825,6 +2022,14 @@ impl Store {
         })
     }
 
+    /// Delete expired records and expired orphans in this session, returning how many files were removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - expired files cannot be read or removed (all candidates are still attempted and the failures are reported together), or the session directory cannot be read.
     pub fn prune(&self) -> Result<usize> {
         let _lock = self.lock()?;
         self.prune_locked(PruneMode::Explicit)
@@ -1832,6 +2037,13 @@ impl Store {
 
     /// Stream-verify every stored record and archived original in O(1) memory
     /// without modifying, quarantining, or deleting any file in the store.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - the session directory cannot be read or a file cannot be inspected.
     pub fn verify(&self) -> Result<VerifyReport> {
         let _lock = self.lock()?;
         self.verify_dir(&self.dir, now())
@@ -1840,6 +2052,12 @@ impl Store {
     /// Stream-verify every stored record and archived original across all local
     /// sessions in O(1) memory without acquiring locks, quarantining files, or
     /// modifying any store data.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the sessions directory or a session directory cannot be read, or a file cannot be inspected.
     pub fn verify_all_sessions(&self) -> Result<VerifyAllReport> {
         let current_time = now();
 
@@ -2077,6 +2295,13 @@ impl Store {
     /// Preview expired records, expired orphans, bytes, and empty inactive
     /// session directories that [`Store::prune_all_sessions`] would remove
     /// across all local sessions, strictly read-only (0 disk mutations).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the sessions directory cannot be read;
+    /// - a session's records cannot be read or its directory cannot be listed.
     pub fn prune_all_sessions_dry_run(&self) -> Result<PruneAllReport> {
         self.prune_all_sessions_inner(true)
     }
@@ -2084,6 +2309,13 @@ impl Store {
     /// Delete expired records and expired orphans across all local sessions and
     /// remove empty inactive session directories (never removing the active
     /// session directory or any active records).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the sessions directory cannot be read;
+    /// - a session's lock cannot be acquired within the lock timeout ([`StoreBusy`]), or pruning or removing files or empty session directories fails.
     pub fn prune_all_sessions(&self) -> Result<PruneAllReport> {
         self.prune_all_sessions_inner(false)
     }
@@ -2217,6 +2449,13 @@ impl Store {
 
     /// Preview expired records, expired orphans, and bytes that [`Store::prune`]
     /// would remove, without modifying, quarantining, or deleting any file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - a record cannot be read or the session directory cannot be listed.
     pub fn prune_dry_run(&self) -> Result<PruneReport> {
         let _lock = self.lock()?;
         self.prune_report_locked(true)
@@ -2224,6 +2463,13 @@ impl Store {
 
     /// Delete expired records and expired orphans in the session, returning a
     /// structured breakdown of removed files and reclaimed bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if:
+    ///
+    /// - the session lock cannot be acquired within the lock timeout ([`StoreBusy`]) or locking fails, or a store directory is not a regular directory;
+    /// - expired files cannot be read or removed (all candidates are still attempted and the failures are reported together), or the session directory cannot be read.
     pub fn prune_report(&self) -> Result<PruneReport> {
         let _lock = self.lock()?;
         self.prune_report_locked(false)
@@ -2533,6 +2779,13 @@ fn rollback(written: &[Written], mut remove: impl FnMut(&Path) -> io::Result<()>
 }
 
 /// Select one-based inclusive source lines without changing their bytes/newlines.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// - `start` is zero or greater than `end`;
+/// - `start` is beyond the last line of `text`.
 pub fn lines(text: &str, start: usize, end: usize) -> Result<String> {
     ensure!(
         start > 0 && end >= start,
@@ -2656,6 +2909,14 @@ impl<R: Read> Read for HashingReader<R> {
 
 /// Stream the first `count` lines from `reader`, preserving exact bytes/newlines
 /// and bounding buffered output to `max_bytes` on a valid UTF-8 boundary.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// - `count` is zero;
+/// - reading from `reader` fails;
+/// - the input is not valid UTF-8.
 pub fn head_reader<R: Read>(reader: R, count: usize, max_bytes: usize) -> Result<LineSlice> {
     ensure!(count > 0, "head line count must be positive");
     let mut br = BufReader::new(reader);
@@ -2746,6 +3007,14 @@ fn trim_utf8_suffix(bytes: &mut Vec<u8>, max_bytes: usize) {
 /// Stream the last `count` lines from `reader` using a bounded ring buffer
 /// capped at `max_bytes`, preserving exact bytes/newlines and computing the
 /// original one-based `start_line`.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// - `count` is zero;
+/// - reading from `reader` fails;
+/// - the input is not valid UTF-8.
 pub fn tail_reader<R: Read>(reader: R, count: usize, max_bytes: usize) -> Result<LineSlice> {
     ensure!(count > 0, "tail line count must be positive");
     let mut br = BufReader::new(reader);
@@ -2867,11 +3136,19 @@ pub fn tail_reader<R: Read>(reader: R, count: usize, max_bytes: usize) -> Result
 }
 
 /// Select the first `count` lines of `text`, bounded to `max_bytes`.
+///
+/// # Errors
+///
+/// Returns the same errors as [`head_reader`].
 pub fn head_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
     head_reader(text.as_bytes(), count, max_bytes)
 }
 
 /// Select the last `count` lines of `text`, bounded to `max_bytes`.
+///
+/// # Errors
+///
+/// Returns the same errors as [`tail_reader`].
 pub fn tail_lines(text: &str, count: usize, max_bytes: usize) -> Result<LineSlice> {
     tail_reader(text.as_bytes(), count, max_bytes)
 }
@@ -2892,6 +3169,13 @@ pub struct BoundedSlice {
 /// Stream up to `max_bytes` UTF-8 bytes from `reader` in O(1) extra memory beyond
 /// `max_bytes`, draining any remaining bytes so wrapping readers (such as SHA-256
 /// verifiers) see the entire stream and `total_bytes` reflects the full length.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// - reading from `reader` fails;
+/// - the input is not valid UTF-8.
 pub fn bounded_reader<R: BufRead>(mut reader: R, max_bytes: usize) -> Result<BoundedSlice> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
@@ -2961,6 +3245,15 @@ pub struct RangeSlice {
 ///
 /// Matches [`lines`] on invalid ranges (`start == 0` or `start > end`), empty
 /// inputs, `start > total_lines`, and `end == usize::MAX`.
+///
+/// # Errors
+///
+/// Returns an error if:
+///
+/// - `start` is zero or greater than `end`;
+/// - reading from `reader` fails;
+/// - `start` is beyond the last line of the input;
+/// - the input is not valid UTF-8.
 pub fn range_reader<R: BufRead>(
     mut reader: R,
     start: usize,
@@ -3071,6 +3364,10 @@ pub fn range_reader<R: BufRead>(
 }
 
 /// Select one-based inclusive lines `start..=end` of `text`, bounded to `max_bytes`.
+///
+/// # Errors
+///
+/// Returns the same errors as [`range_reader`].
 pub fn range_lines(text: &str, start: usize, end: usize, max_bytes: usize) -> Result<RangeSlice> {
     range_reader(text.as_bytes(), start, end, max_bytes)
 }
