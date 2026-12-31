@@ -662,9 +662,9 @@ impl Store {
         let start = Instant::now();
         let mut delay = LOCK_BACKOFF_START;
         loop {
-            match fs2::FileExt::try_lock_exclusive(&file) {
+            match file.try_lock() {
                 Ok(()) => return Ok(file),
-                Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                Err(std::fs::TryLockError::WouldBlock) => {
                     let waited = start.elapsed();
                     if waited >= self.lock_timeout {
                         return Err(StoreBusy { waited }.into());
@@ -672,7 +672,9 @@ impl Store {
                     std::thread::sleep(delay.min(self.lock_timeout - waited));
                     delay = (delay * 2).min(LOCK_BACKOFF_MAX);
                 }
-                Err(e) => return Err(anyhow::Error::new(e).context("cannot lock store session")),
+                Err(std::fs::TryLockError::Error(e)) => {
+                    return Err(anyhow::Error::new(e).context("cannot lock store session"));
+                }
             }
         }
     }

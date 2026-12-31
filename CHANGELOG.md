@@ -4,6 +4,10 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Changed
+
+- The store now uses standard library file locks for its session lock, and the unmaintained `fs2` dependency is removed.
+
 ### Fixed
 
 - JSON whitespace compaction now reports `omitted_lines` as 0, because every JSON value is kept and only insignificant whitespace is removed.
