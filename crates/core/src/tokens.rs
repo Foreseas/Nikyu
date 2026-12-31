@@ -11,6 +11,7 @@ pub enum Tokenizer {
 }
 
 impl Tokenizer {
+    #[must_use]
     pub fn count(self, text: &str) -> usize {
         match self {
             Self::Cl100kBase => tiktoken_rs::cl100k_base_singleton()
@@ -22,6 +23,7 @@ impl Tokenizer {
             Self::Estimate => text.len().div_ceil(4),
         }
     }
+    #[must_use]
     pub fn count_kind(self) -> &'static str {
         match self {
             Self::Estimate => "estimated-bytes-div-4",

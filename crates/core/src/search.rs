@@ -307,6 +307,18 @@ fn build_matcher<'a>(
 /// Matches are formatted as `<line_no>:<line>`, context lines as `<line_no>-<line>`,
 /// and non-contiguous hunks are separated by `--` when any context is requested.
 /// Line endings (`\n` and `\r\n`) are stripped before matching so `$` anchors cleanly.
+///
+/// # Errors
+///
+/// Returns [`GrepError`] if:
+///
+/// - `pattern` is empty;
+/// - `options.max_matches` is `Some(0)`;
+/// - `options.before_context`, `options.after_context`, or `options.context` exceeds
+///   [`MAX_GREP_CONTEXT`];
+/// - the pattern is not a plain literal and the regular expression fails to compile or exceeds
+///   size limits;
+/// - formatted output would exceed `options.max_bytes`.
 pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutput, GrepError> {
     let (before_ctx, after_ctx) = validate_and_resolve_context(pattern, &options)?;
     let has_context = before_ctx > 0 || after_ctx > 0;
@@ -394,6 +406,19 @@ pub fn grep(text: &str, pattern: &str, options: GrepOptions) -> Result<GrepOutpu
 /// lines in a ring buffer).
 ///
 /// Output formatting and semantics are identical to [`grep`].
+///
+/// # Errors
+///
+/// Returns [`GrepError`] if:
+///
+/// - `pattern` is empty;
+/// - `options.max_matches` is `Some(0)`;
+/// - `options.before_context`, `options.after_context`, or `options.context` exceeds
+///   [`MAX_GREP_CONTEXT`];
+/// - the pattern is not a plain literal and the regular expression fails to compile or exceeds
+///   size limits;
+/// - reading a line from `reader` fails;
+/// - formatted output would exceed `options.max_bytes`.
 pub fn grep_reader<R: BufRead>(
     mut reader: R,
     pattern: &str,

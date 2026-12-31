@@ -55,7 +55,7 @@ fn main() {
     let mut startup = Vec::new();
     for tokenizer in [Tokenizer::Cl100kBase, Tokenizer::O200kBase] {
         let begin = Instant::now();
-        tokenizer.count("warm up tokenizer");
+        let _ = tokenizer.count("warm up tokenizer");
         startup.push(serde_json::json!({"tokenizer":tokenizer,"initialization_ms":begin.elapsed().as_secs_f64()*1000.0}));
         for case in &cases {
             let mut timings = Vec::new();

@@ -9,6 +9,7 @@ pub use tokens::Tokenizer;
 
 /// Whether the output of a program contains a stack trace of Python, Node.js, the JVM,
 /// .NET or Rust, so that `Format::Trace` has something to work on.
+#[must_use]
 pub fn looks_like_trace(text: &str) -> bool {
     filters::looks_like_trace(text)
 }
@@ -113,6 +114,7 @@ impl Format {
     ];
 
     /// Canonical kebab-case name accepted by `--format`, `FromStr` and MCP.
+    #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Raw => "raw",
@@ -162,6 +164,7 @@ impl Format {
     }
 
     /// Every canonical format name in `Self::ALL` order.
+    #[must_use]
     pub fn all_names() -> Vec<&'static str> {
         Self::ALL.iter().map(|f| f.as_str()).collect()
     }
@@ -225,6 +228,7 @@ pub struct Report {
 }
 
 impl Report {
+    #[must_use]
     pub fn saved_tokens(&self) -> usize {
         self.original_tokens.saturating_sub(self.emitted_tokens)
     }

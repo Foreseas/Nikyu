@@ -76,6 +76,7 @@ impl std::fmt::Display for StoreBusy {
 impl std::error::Error for StoreBusy {}
 
 /// True when `error` (or any cause) is a [`StoreBusy`] timeout.
+#[must_use]
 pub fn is_busy(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| cause.is::<StoreBusy>())
 }
@@ -266,6 +267,7 @@ pub enum VerifyIssueKind {
 }
 
 impl VerifyIssueKind {
+    #[must_use]
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CorruptMetadata => "corrupt_metadata",
@@ -307,6 +309,7 @@ pub struct VerifyReport {
 impl VerifyReport {
     /// True when no corrupt/damaged records, missing/mismatched sources,
     /// orphan/staging files, or quarantined files were found.
+    #[must_use]
     pub fn is_clean(&self) -> bool {
         self.issues.is_empty()
     }
@@ -342,6 +345,7 @@ pub struct VerifyAllReport {
 impl VerifyAllReport {
     /// True when no corrupt/damaged records, missing/mismatched sources,
     /// orphan/staging files, or quarantined files were found in any session.
+    #[must_use]
     pub fn is_clean(&self) -> bool {
         self.issues.is_empty()
     }
@@ -437,9 +441,11 @@ fn now() -> u64 {
         .unwrap_or_default()
         .as_secs()
 }
+#[must_use]
 pub fn handle() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
+#[must_use]
 pub fn hash(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -629,6 +635,7 @@ impl Store {
     }
 
     /// Bound the wait for a session lock held by another process.
+    #[must_use]
     pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
         self.lock_timeout = timeout;
         self
@@ -636,11 +643,13 @@ impl Store {
 
     /// Minimum time between prunes triggered by writes. `prune` always runs,
     /// and a write that would exceed the quota prunes first regardless.
+    #[must_use]
     pub fn with_prune_interval(mut self, interval: Duration) -> Self {
         self.prune_interval = interval;
         self
     }
 
+    #[must_use]
     pub fn with_limits(mut self, ttl_seconds: u64, quota_bytes: u64) -> Self {
         self.ttl = ttl_seconds;
         self.quota = quota_bytes;
