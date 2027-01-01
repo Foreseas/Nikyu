@@ -100,6 +100,66 @@ fn refuses_symlink_store() {
     assert!(Store::open(&link, "s").is_err());
 }
 
+#[cfg(windows)]
+fn make_junction(link: &std::path::Path, target: &std::path::Path) {
+    let output = std::process::Command::new("cmd")
+        .arg("/C")
+        .arg("mklink")
+        .arg("/J")
+        .arg(link)
+        .arg(target)
+        .output()
+        .expect("failed to run cmd /C mklink /J");
+    assert!(
+        output.status.success(),
+        "creating directory junction failed: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(windows)]
+fn try_open_and_record(root: &std::path::Path) -> bool {
+    let id = handle();
+    let source = "WARNING customer=123\n".repeat(200);
+    let result = compact(
+        &source,
+        Format::Logs,
+        Tokenizer::Cl100kBase,
+        &id,
+        &Policy::default(),
+    );
+    match Store::open(root, "s") {
+        Err(_) => false,
+        Ok(store) => store.record(&id, &source, &result).is_ok(),
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_junction_store_root() {
+    let root = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    let link = root.path().join("link");
+    make_junction(&link, target.path());
+    assert!(!try_open_and_record(&link), "junction store root accepted");
+    assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
+#[cfg(windows)]
+#[test]
+fn refuses_junction_session_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+    std::fs::create_dir(root.path().join("sessions")).unwrap();
+    make_junction(&root.path().join("sessions").join("s"), target.path());
+    assert!(
+        !try_open_and_record(root.path()),
+        "junction session directory accepted"
+    );
+    assert_eq!(std::fs::read_dir(target.path()).unwrap().count(), 0);
+}
+
 #[test]
 fn metadata_stays_small_and_mixed_encodings_remain_separate() {
     let root = tempfile::tempdir().unwrap();
