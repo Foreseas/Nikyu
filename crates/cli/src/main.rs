@@ -562,184 +562,164 @@ struct ReadArgs {
     force: bool,
 }
 
+fn read_grep_error(err: anyhow::Error) -> anyhow::Error {
+    if matches!(
+        err.downcast_ref::<nikyu_core::GrepError>(),
+        Some(nikyu_core::GrepError::OutputTooLarge { .. })
+    ) {
+        anyhow::anyhow!(
+            "grep output exceeds max-bytes; narrow --grep, reduce --context, add --lines START:END, --max-matches N, or increase --max-bytes"
+        )
+    } else {
+        explain_busy(err, "original not read; retry")
+    }
+}
+
+fn read_grep_options(args: &ReadArgs, start_line: usize) -> nikyu_core::GrepOptions {
+    nikyu_core::GrepOptions {
+        ignore_case: args.ignore_case,
+        fixed_strings: args.fixed_strings,
+        invert_match: args.invert_match,
+        context: args.context.unwrap_or(0),
+        before_context: args.before_context.unwrap_or(0),
+        after_context: args.after_context.unwrap_or(0),
+        max_matches: args.max_matches,
+        count_only: args.count,
+        start_line,
+        max_bytes: args.max_bytes,
+    }
+}
+
+fn grep_output_text(res: nikyu_core::GrepOutput, count: bool) -> String {
+    if count {
+        format!("{}\n", res.matches)
+    } else {
+        if res.matches == 0 {
+            nikyu_store::warn!("no lines matched --grep pattern");
+        }
+        res.text
+    }
+}
+
+fn read_slice(
+    ctx: &Context,
+    args: &ReadArgs,
+    range: Option<(usize, usize)>,
+) -> Result<(String, usize)> {
+    let handle = &args.handle;
+    let max_bytes = args.max_bytes;
+    if let Some(count) = args.head {
+        let slice = ctx
+            .open_store()?
+            .read_head(handle, count, max_bytes)
+            .map_err(|e| explain_busy(e, "original not read; retry"))?;
+        if slice.truncated {
+            nikyu_store::warn!(
+                "--head {count} output truncated to {max_bytes} bytes; increase --max-bytes for more"
+            );
+        }
+        Ok((slice.text, slice.start_line))
+    } else if let Some(count) = args.tail {
+        let slice = ctx
+            .open_store()?
+            .read_tail(handle, count, max_bytes)
+            .map_err(|e| explain_busy(e, "original not read; retry"))?;
+        if slice.truncated {
+            nikyu_store::warn!(
+                "--tail {count} output truncated to {max_bytes} bytes; increase --max-bytes for more"
+            );
+        }
+        Ok((slice.text, slice.start_line))
+    } else if let Some((start, end)) = range {
+        let slice = ctx
+            .open_store()?
+            .read_range(handle, start, end, max_bytes)
+            .map_err(|e| {
+                let e = explain_busy(e, "original not read; retry");
+                if e.to_string()
+                    .starts_with("start line exceeds source length")
+                {
+                    e.context(format!("--lines {start}:{end} is out of range"))
+                } else {
+                    e
+                }
+            })?;
+        if slice.truncated {
+            nikyu_store::warn!(
+                "--lines {start}:{end} output truncated to {max_bytes} bytes; increase --max-bytes for more"
+            );
+        } else if end > slice.end_line {
+            nikyu_store::warn!(
+                "--lines {start}:{end} ends after the last line; returned lines {start}:{}",
+                slice.end_line
+            );
+        }
+        Ok((slice.text, slice.start_line))
+    } else {
+        let slice = ctx
+            .open_store()?
+            .read_bounded(handle, max_bytes)
+            .map_err(|e| explain_busy(e, "original not read; retry"))?;
+        ensure!(
+            !slice.truncated,
+            "source exceeds max-bytes; request --lines START:END, --head N, --tail N, or increase --max-bytes"
+        );
+        Ok((slice.text, 1))
+    }
+}
+
+fn read_output(ctx: &Context, args: &ReadArgs, range: Option<(usize, usize)>) -> Result<String> {
+    let only_grep = args.head.is_none() && args.tail.is_none() && range.is_none();
+    if let Some(pattern) = args.grep.as_deref()
+        && only_grep
+    {
+        let res = ctx
+            .open_store()?
+            .grep(&args.handle, pattern, read_grep_options(args, 1))
+            .map_err(read_grep_error)?;
+        return Ok(grep_output_text(res, args.count));
+    }
+    let (content, start_line) = read_slice(ctx, args, range)?;
+    if let Some(pattern) = args.grep.as_deref() {
+        let res = nikyu_core::grep(&content, pattern, read_grep_options(args, start_line))
+            .map_err(|e| read_grep_error(anyhow::Error::new(e)))?;
+        Ok(grep_output_text(res, args.count))
+    } else {
+        ensure!(
+            content.len() <= args.max_bytes,
+            "source exceeds max-bytes; request --lines START:END, --head N, --tail N, or increase --max-bytes"
+        );
+        Ok(content)
+    }
+}
+
 fn cmd_read(ctx: &Context, args: ReadArgs) -> Result<i32> {
-    let ReadArgs {
-        handle,
-        lines,
-        head,
-        tail,
-        grep,
-        context,
-        before_context,
-        after_context,
-        ignore_case,
-        fixed_strings,
-        invert_match,
-        count,
-        max_matches,
-        max_bytes,
-        output: output_path,
-        force,
-    } = args;
-    ensure!(head != Some(0), "--head must be at least 1");
-    ensure!(tail != Some(0), "--tail must be at least 1");
-    ensure!(max_matches != Some(0), "--max-matches must be at least 1");
-    let range = lines.as_deref().map(parse_lines).transpose()?;
-    if let Some(dest) = output_path.as_deref()
+    ensure!(args.head != Some(0), "--head must be at least 1");
+    ensure!(args.tail != Some(0), "--tail must be at least 1");
+    ensure!(
+        args.max_matches != Some(0),
+        "--max-matches must be at least 1"
+    );
+    let range = args.lines.as_deref().map(parse_lines).transpose()?;
+    if let Some(dest) = args.output.as_deref()
         && range.is_none()
-        && head.is_none()
-        && tail.is_none()
-        && grep.is_none()
+        && args.head.is_none()
+        && args.tail.is_none()
+        && args.grep.is_none()
     {
         let store = ctx.open_store()?;
-        let written = write_output_atomically(dest, force, |file| {
+        let written = write_output_atomically(dest, args.force, |file| {
             store
-                .export_to_writer(&handle, file)
+                .export_to_writer(&args.handle, file)
                 .map_err(|e| explain_busy(e, "original not read; retry"))
         })?;
         nikyu_store::warn!("wrote {written} bytes to {}", dest.display());
         return Ok(0);
     }
-    let map_grep_err = |err: anyhow::Error| {
-        if matches!(
-            err.downcast_ref::<nikyu_core::GrepError>(),
-            Some(nikyu_core::GrepError::OutputTooLarge { .. })
-        ) {
-            anyhow::anyhow!(
-                "grep output exceeds max-bytes; narrow --grep, reduce --context, add --lines START:END, --max-matches N, or increase --max-bytes"
-            )
-        } else {
-            explain_busy(err, "original not read; retry")
-        }
-    };
-    let output = if let Some(pattern) = grep.as_deref()
-        && head.is_none()
-        && tail.is_none()
-        && range.is_none()
-    {
-        let res = ctx
-            .open_store()?
-            .grep(
-                &handle,
-                pattern,
-                nikyu_core::GrepOptions {
-                    ignore_case,
-                    fixed_strings,
-                    invert_match,
-                    context: context.unwrap_or(0),
-                    before_context: before_context.unwrap_or(0),
-                    after_context: after_context.unwrap_or(0),
-                    max_matches,
-                    count_only: count,
-                    start_line: 1,
-                    max_bytes,
-                },
-            )
-            .map_err(map_grep_err)?;
-        if count {
-            format!("{}\n", res.matches)
-        } else {
-            if res.matches == 0 {
-                nikyu_store::warn!("no lines matched --grep pattern");
-            }
-            res.text
-        }
-    } else {
-        let (content, start_line) = if let Some(count) = head {
-            let slice = ctx
-                .open_store()?
-                .read_head(&handle, count, max_bytes)
-                .map_err(|e| explain_busy(e, "original not read; retry"))?;
-            if slice.truncated {
-                nikyu_store::warn!(
-                    "--head {count} output truncated to {max_bytes} bytes; increase --max-bytes for more"
-                );
-            }
-            (slice.text, slice.start_line)
-        } else if let Some(count) = tail {
-            let slice = ctx
-                .open_store()?
-                .read_tail(&handle, count, max_bytes)
-                .map_err(|e| explain_busy(e, "original not read; retry"))?;
-            if slice.truncated {
-                nikyu_store::warn!(
-                    "--tail {count} output truncated to {max_bytes} bytes; increase --max-bytes for more"
-                );
-            }
-            (slice.text, slice.start_line)
-        } else if let Some((start, end)) = range {
-            let slice = ctx
-                .open_store()?
-                .read_range(&handle, start, end, max_bytes)
-                .map_err(|e| {
-                    let e = explain_busy(e, "original not read; retry");
-                    if e.to_string()
-                        .starts_with("start line exceeds source length")
-                    {
-                        e.context(format!("--lines {start}:{end} is out of range"))
-                    } else {
-                        e
-                    }
-                })?;
-            if slice.truncated {
-                nikyu_store::warn!(
-                    "--lines {start}:{end} output truncated to {max_bytes} bytes; increase --max-bytes for more"
-                );
-            } else if end > slice.end_line {
-                nikyu_store::warn!(
-                    "--lines {start}:{end} ends after the last line; returned lines {start}:{}",
-                    slice.end_line
-                );
-            }
-            (slice.text, slice.start_line)
-        } else {
-            let slice = ctx
-                .open_store()?
-                .read_bounded(&handle, max_bytes)
-                .map_err(|e| explain_busy(e, "original not read; retry"))?;
-            ensure!(
-                !slice.truncated,
-                "source exceeds max-bytes; request --lines START:END, --head N, --tail N, or increase --max-bytes"
-            );
-            (slice.text, 1)
-        };
-        if let Some(pattern) = grep.as_deref() {
-            let res = nikyu_core::grep(
-                &content,
-                pattern,
-                nikyu_core::GrepOptions {
-                    ignore_case,
-                    fixed_strings,
-                    invert_match,
-                    context: context.unwrap_or(0),
-                    before_context: before_context.unwrap_or(0),
-                    after_context: after_context.unwrap_or(0),
-                    max_matches,
-                    count_only: count,
-                    start_line,
-                    max_bytes,
-                },
-            )
-            .map_err(|e| map_grep_err(anyhow::Error::new(e)))?;
-            if count {
-                format!("{}\n", res.matches)
-            } else {
-                if res.matches == 0 {
-                    nikyu_store::warn!("no lines matched --grep pattern");
-                }
-                res.text
-            }
-        } else {
-            ensure!(
-                content.len() <= max_bytes,
-                "source exceeds max-bytes; request --lines START:END, --head N, --tail N, or increase --max-bytes"
-            );
-            content
-        }
-    };
-    if let Some(dest) = output_path.as_deref() {
+    let output = read_output(ctx, &args, range)?;
+    if let Some(dest) = args.output.as_deref() {
         let bytes = output.as_bytes();
-        let written = write_output_atomically(dest, force, |file| {
+        let written = write_output_atomically(dest, args.force, |file| {
             file.write_all(bytes)?;
             Ok(bytes.len() as u64)
         })?;
@@ -791,6 +771,172 @@ fn cmd_info(ctx: &Context, handle: String, all_sessions: bool, json: bool) -> Re
     Ok(0)
 }
 
+fn unix_now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn list_kind(format: Option<Format>, expired: bool) -> &'static str {
+    if format.is_none() && !expired {
+        "active"
+    } else {
+        "matching"
+    }
+}
+
+fn print_all_sessions_table(
+    list: &nikyu_store::AllSessionsList,
+    expired: bool,
+    now: u64,
+) -> Result<()> {
+    if expired {
+        out!(
+            "{:<14}  {:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  AGE",
+            "SESSION",
+            "HANDLE",
+            "FORMAT",
+            "STATUS",
+            "ORIG_B",
+            "EMIT_B",
+            "ARCHIVED"
+        )?;
+        for item in &list.entries {
+            let entry = &item.entry;
+            let age = format_age(now.saturating_sub(entry.created_at));
+            out!(
+                "{:<14}  {:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  {age}",
+                item.session_id,
+                entry.handle,
+                entry.format.as_str(),
+                if entry.expired { "expired" } else { "active" },
+                entry.original_bytes,
+                entry.emitted_bytes,
+                if entry.archived { "yes" } else { "no" },
+            )?;
+        }
+    } else {
+        out!(
+            "{:<14}  {:<32}  {:<10}  {:>10}  {:>10}  {:<8}  AGE",
+            "SESSION",
+            "HANDLE",
+            "FORMAT",
+            "ORIG_B",
+            "EMIT_B",
+            "ARCHIVED"
+        )?;
+        for item in &list.entries {
+            let entry = &item.entry;
+            let age = format_age(now.saturating_sub(entry.created_at));
+            out!(
+                "{:<14}  {:<32}  {:<10}  {:>10}  {:>10}  {:<8}  {age}",
+                item.session_id,
+                entry.handle,
+                entry.format.as_str(),
+                entry.original_bytes,
+                entry.emitted_bytes,
+                if entry.archived { "yes" } else { "no" },
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn list_all_sessions_cmd(
+    ctx: &Context,
+    format: Option<Format>,
+    expired: bool,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
+    let list = ctx
+        .open_store()?
+        .list_all_sessions(&nikyu_store::AllSessionsListOptions {
+            format,
+            include_expired: expired,
+            limit: Some(limit),
+        })?;
+    if json {
+        out!("{}", serde_json::to_string(&list)?)?;
+    } else if list.entries.is_empty() {
+        if format.is_none() && !expired {
+            out!(
+                "No active records across {} session(s).",
+                list.sessions_scanned
+            )?;
+        } else {
+            out!(
+                "No matching records across {} session(s).",
+                list.sessions_scanned
+            )?;
+        }
+    } else {
+        print_all_sessions_table(&list, expired, unix_now_secs())?;
+        if list.total_matching > list.entries.len() {
+            let kind = list_kind(format, expired);
+            out!(
+                "Showing {} of {} {kind} records across {} session(s); use --limit 0 for all.",
+                list.entries.len(),
+                list.total_matching,
+                list.sessions_scanned
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn print_entries_table(
+    entries: &[nikyu_store::StoredEntry],
+    expired: bool,
+    now: u64,
+) -> Result<()> {
+    if expired {
+        out!(
+            "{:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  AGE",
+            "HANDLE",
+            "FORMAT",
+            "STATUS",
+            "ORIG_B",
+            "EMIT_B",
+            "ARCHIVED"
+        )?;
+        for entry in entries {
+            let age = format_age(now.saturating_sub(entry.created_at));
+            out!(
+                "{:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  {age}",
+                entry.handle,
+                entry.format.as_str(),
+                if entry.expired { "expired" } else { "active" },
+                entry.original_bytes,
+                entry.emitted_bytes,
+                if entry.archived { "yes" } else { "no" },
+            )?;
+        }
+    } else {
+        out!(
+            "{:<32}  {:<10}  {:>10}  {:>10}  {:<8}  AGE",
+            "HANDLE",
+            "FORMAT",
+            "ORIG_B",
+            "EMIT_B",
+            "ARCHIVED"
+        )?;
+        for entry in entries {
+            let age = format_age(now.saturating_sub(entry.created_at));
+            out!(
+                "{:<32}  {:<10}  {:>10}  {:>10}  {:<8}  {age}",
+                entry.handle,
+                entry.format.as_str(),
+                entry.original_bytes,
+                entry.emitted_bytes,
+                if entry.archived { "yes" } else { "no" },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn cmd_list(
     ctx: &Context,
     format: Option<Format>,
@@ -800,95 +946,7 @@ fn cmd_list(
     json: bool,
 ) -> Result<i32> {
     if all_sessions {
-        let list = ctx
-            .open_store()?
-            .list_all_sessions(&nikyu_store::AllSessionsListOptions {
-                format,
-                include_expired: expired,
-                limit: Some(limit),
-            })?;
-        if json {
-            out!("{}", serde_json::to_string(&list)?)?;
-        } else if list.entries.is_empty() {
-            if format.is_none() && !expired {
-                out!(
-                    "No active records across {} session(s).",
-                    list.sessions_scanned
-                )?;
-            } else {
-                out!(
-                    "No matching records across {} session(s).",
-                    list.sessions_scanned
-                )?;
-            }
-        } else {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if expired {
-                out!(
-                    "{:<14}  {:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  AGE",
-                    "SESSION",
-                    "HANDLE",
-                    "FORMAT",
-                    "STATUS",
-                    "ORIG_B",
-                    "EMIT_B",
-                    "ARCHIVED"
-                )?;
-                for item in &list.entries {
-                    let entry = &item.entry;
-                    let age = format_age(now.saturating_sub(entry.created_at));
-                    out!(
-                        "{:<14}  {:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  {age}",
-                        item.session_id,
-                        entry.handle,
-                        entry.format.as_str(),
-                        if entry.expired { "expired" } else { "active" },
-                        entry.original_bytes,
-                        entry.emitted_bytes,
-                        if entry.archived { "yes" } else { "no" },
-                    )?;
-                }
-            } else {
-                out!(
-                    "{:<14}  {:<32}  {:<10}  {:>10}  {:>10}  {:<8}  AGE",
-                    "SESSION",
-                    "HANDLE",
-                    "FORMAT",
-                    "ORIG_B",
-                    "EMIT_B",
-                    "ARCHIVED"
-                )?;
-                for item in &list.entries {
-                    let entry = &item.entry;
-                    let age = format_age(now.saturating_sub(entry.created_at));
-                    out!(
-                        "{:<14}  {:<32}  {:<10}  {:>10}  {:>10}  {:<8}  {age}",
-                        item.session_id,
-                        entry.handle,
-                        entry.format.as_str(),
-                        entry.original_bytes,
-                        entry.emitted_bytes,
-                        if entry.archived { "yes" } else { "no" },
-                    )?;
-                }
-            }
-            if list.total_matching > list.entries.len() {
-                let kind = if format.is_none() && !expired {
-                    "active"
-                } else {
-                    "matching"
-                };
-                out!(
-                    "Showing {} of {} {kind} records across {} session(s); use --limit 0 for all.",
-                    list.entries.len(),
-                    list.total_matching,
-                    list.sessions_scanned
-                )?;
-            }
-        }
+        list_all_sessions_cmd(ctx, format, expired, limit, json)?;
         return Ok(0);
     }
     let mut entries = ctx
@@ -911,59 +969,9 @@ fn cmd_list(
             out!("No matching records in this session.")?;
         }
     } else {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        if expired {
-            out!(
-                "{:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  AGE",
-                "HANDLE",
-                "FORMAT",
-                "STATUS",
-                "ORIG_B",
-                "EMIT_B",
-                "ARCHIVED"
-            )?;
-            for entry in &entries {
-                let age = format_age(now.saturating_sub(entry.created_at));
-                out!(
-                    "{:<32}  {:<10}  {:<7}  {:>10}  {:>10}  {:<8}  {age}",
-                    entry.handle,
-                    entry.format.as_str(),
-                    if entry.expired { "expired" } else { "active" },
-                    entry.original_bytes,
-                    entry.emitted_bytes,
-                    if entry.archived { "yes" } else { "no" },
-                )?;
-            }
-        } else {
-            out!(
-                "{:<32}  {:<10}  {:>10}  {:>10}  {:<8}  AGE",
-                "HANDLE",
-                "FORMAT",
-                "ORIG_B",
-                "EMIT_B",
-                "ARCHIVED"
-            )?;
-            for entry in &entries {
-                let age = format_age(now.saturating_sub(entry.created_at));
-                out!(
-                    "{:<32}  {:<10}  {:>10}  {:>10}  {:<8}  {age}",
-                    entry.handle,
-                    entry.format.as_str(),
-                    entry.original_bytes,
-                    entry.emitted_bytes,
-                    if entry.archived { "yes" } else { "no" },
-                )?;
-            }
-        }
+        print_entries_table(&entries, expired, unix_now_secs())?;
         if total > entries.len() {
-            let kind = if format.is_none() && !expired {
-                "active"
-            } else {
-                "matching"
-            };
+            let kind = list_kind(format, expired);
             out!(
                 "Showing {} of {total} {kind} records; use --limit 0 for all.",
                 entries.len()
@@ -971,6 +979,43 @@ fn cmd_list(
         }
     }
     Ok(0)
+}
+
+fn print_stats_details(
+    stats: &nikyu_store::Stats,
+    by_format: Option<&[nikyu_store::FormatStats]>,
+) -> Result<()> {
+    for (encoding, totals) in &stats.by_encoding {
+        out!(
+            "{encoding}: {} -> {} text tokens ({} saved)",
+            totals.original_tokens,
+            totals.emitted_tokens,
+            totals.saved_tokens
+        )?;
+    }
+    if let Some(formats) = by_format {
+        if formats.is_empty() {
+            out!("By format: (none)")?;
+        } else {
+            out!("By format:")?;
+            for entry in formats {
+                out!(
+                    "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
+                    entry.format.as_str(),
+                    entry.records,
+                    entry.compactions,
+                    entry.original_bytes,
+                    entry.emitted_bytes,
+                    entry.saved_bytes,
+                    entry.saved_tokens
+                )?;
+            }
+        }
+    }
+    out!(
+        "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
+    )?;
+    Ok(())
 }
 
 fn cmd_stats(ctx: &Context, by_format: bool, all_sessions: bool, json: bool) -> Result<i32> {
@@ -997,36 +1042,7 @@ fn cmd_stats(ctx: &Context, by_format: bool, all_sessions: bool, json: bool) -> 
                 stats.records,
                 stats.compactions
             )?;
-            for (encoding, totals) in &stats.by_encoding {
-                out!(
-                    "{encoding}: {} -> {} text tokens ({} saved)",
-                    totals.original_tokens,
-                    totals.emitted_tokens,
-                    totals.saved_tokens
-                )?;
-            }
-            if by_format {
-                if detailed.by_format.is_empty() {
-                    out!("By format: (none)")?;
-                } else {
-                    out!("By format:")?;
-                    for entry in &detailed.by_format {
-                        out!(
-                            "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
-                            entry.format.as_str(),
-                            entry.records,
-                            entry.compactions,
-                            entry.original_bytes,
-                            entry.emitted_bytes,
-                            entry.saved_bytes,
-                            entry.saved_tokens
-                        )?;
-                    }
-                }
-            }
-            out!(
-                "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
-            )?;
+            print_stats_details(stats, by_format.then_some(detailed.by_format.as_slice()))?;
         }
     } else {
         let detailed = store
@@ -1045,36 +1061,7 @@ fn cmd_stats(ctx: &Context, by_format: bool, all_sessions: bool, json: bool) -> 
                 stats.records,
                 stats.compactions
             )?;
-            for (encoding, totals) in &stats.by_encoding {
-                out!(
-                    "{encoding}: {} -> {} text tokens ({} saved)",
-                    totals.original_tokens,
-                    totals.emitted_tokens,
-                    totals.saved_tokens
-                )?;
-            }
-            if by_format {
-                if detailed.by_format.is_empty() {
-                    out!("By format: (none)")?;
-                } else {
-                    out!("By format:")?;
-                    for entry in &detailed.by_format {
-                        out!(
-                            "  {}: {} handles ({} compacted) | {} -> {} B ({} B saved) | {} text tokens saved",
-                            entry.format.as_str(),
-                            entry.records,
-                            entry.compactions,
-                            entry.original_bytes,
-                            entry.emitted_bytes,
-                            entry.saved_bytes,
-                            entry.saved_tokens
-                        )?;
-                    }
-                }
-            }
-            out!(
-                "Local output counts only. Excludes provider framing, caching, recovery calls, and unrecorded passthrough."
-            )?;
+            print_stats_details(stats, by_format.then_some(detailed.by_format.as_slice()))?;
         }
     }
     Ok(0)
