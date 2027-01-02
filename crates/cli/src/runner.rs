@@ -1715,12 +1715,79 @@ fn go_list_is_plain_modules_all(rest: &[std::borrow::Cow<'_, str>]) -> bool {
     has_m && positionals.as_slice() == ["all"]
 }
 
-/// Whether `rest` asks the .NET CLI for help before arguments forwarded after `--`.
-/// `build`/`test`/`publish`/`pack` do not take option values that plausibly equal these tokens.
+/// Options of `dotnet build`/`test`/`publish`/`pack` that require a separate value argument.
+/// Attached forms (`--output=x`, `-p:Foo=Bar`, `/p:Foo=Bar`) take no extra argument.
+const DOTNET_VALUE_FLAGS: &[&str] = &[
+    "-c",
+    "--configuration",
+    "-f",
+    "--framework",
+    "-o",
+    "--output",
+    "-r",
+    "--runtime",
+    "-v",
+    "--verbosity",
+    "-a",
+    "--arch",
+    "--os",
+    "-s",
+    "--source",
+    "--version-suffix",
+    "-l",
+    "--logger",
+    "--filter",
+    "--settings",
+    "-d",
+    "--diag",
+    "--results-directory",
+    "--collect",
+    "--blame-hang-timeout",
+    "--blame-crash-dump-type",
+    "--blame-hang-dump-type",
+    "-e",
+    "--environment",
+    "--test-adapter-path",
+    "--artifacts-path",
+    "--configfile",
+    "--packages",
+    "--manifest",
+];
+
+/// Whether `rest` asks the .NET CLI for help, or ends in a value option with no value, before
+/// arguments forwarded after `--`. Arguments before the verb are all scanned; after it, the
+/// argument following a required-value option (such as `-o -h`) is a value, not a help flag.
 fn dotnet_has_help_flag(rest: &Args<'_>) -> bool {
-    rest.iter()
-        .take_while(|s| s.as_ref() != "--")
-        .any(|s| matches!(s.as_ref(), "-h" | "--help" | "-?" | "/?" | "/h"))
+    let is_help = |s: &str| matches!(s, "-h" | "--help" | "-?" | "/?" | "/h");
+    let Some(verb_at) = rest.iter().position(|s| !s.starts_with('-')) else {
+        return rest
+            .iter()
+            .take_while(|s| s.as_ref() != "--")
+            .any(|s| is_help(s.as_ref()));
+    };
+    if rest[..verb_at].iter().any(|s| is_help(s.as_ref())) {
+        return true;
+    }
+    let after = &rest[verb_at + 1..];
+    let mut i = 0;
+    while i < after.len() {
+        let a = after[i].as_ref();
+        if a == "--" {
+            return false;
+        }
+        if DOTNET_VALUE_FLAGS.contains(&a) {
+            if i + 1 >= after.len() {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        if is_help(a) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// The `build`/`test`/`publish`/`pack` verb and following arguments, if `rest` names one.
@@ -4173,6 +4240,16 @@ mod tests {
             (&["dotnet", "pack", "/?"], Format::Raw),
             (&["dotnet", "build", "/h"], Format::Raw),
             (&["dotnet", "-h", "build"], Format::Raw),
+            (&["dotnet", "build", "-o", "-h"], Format::Dotnet),
+            (&["dotnet", "test", "--filter", "/h"], Format::Dotnet),
+            (&["dotnet", "test", "--logger", "-?"], Format::Dotnet),
+            (
+                &["dotnet", "publish", "-c", "Release", "-o", "/h"],
+                Format::Dotnet,
+            ),
+            (&["dotnet", "build", "--output=x", "-p:A=B"], Format::Dotnet),
+            (&["dotnet", "build", "-o", "x", "-h"], Format::Raw),
+            (&["dotnet", "build", "-o"], Format::Raw),
             (&["dotnet", "run"], Format::Raw),
             (&["dotnet", "new", "xunit"], Format::Raw),
             (&["dotnet", "watch", "test"], Format::Raw),
