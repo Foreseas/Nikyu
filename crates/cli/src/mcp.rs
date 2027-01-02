@@ -203,469 +203,493 @@ fn tools() -> Value {
     ]})
 }
 
-fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
-    let text = match name {
-        "nikyu_file" => {
-            let args: FileArgs = serde_json::from_value(args)?;
-            ensure!(args.max_tokens != Some(0), "max_tokens must be positive");
-            let selection = parse_selection(
-                args.start_line,
-                args.end_line,
-                args.head_lines,
-                args.tail_lines,
+#[derive(Clone, Copy)]
+struct GrepFlags {
+    context: Option<usize>,
+    before_context: Option<usize>,
+    after_context: Option<usize>,
+    ignore_case: Option<bool>,
+    fixed_strings: Option<bool>,
+    invert_match: Option<bool>,
+    max_matches: Option<usize>,
+    count_only: Option<bool>,
+}
+
+impl GrepFlags {
+    fn validate(&self, has_grep: bool) -> Result<()> {
+        ensure!(
+            has_grep
+                || (self.context.is_none()
+                    && self.before_context.is_none()
+                    && self.after_context.is_none()
+                    && self.ignore_case.is_none()
+                    && self.fixed_strings.is_none()
+                    && self.invert_match.is_none()
+                    && self.max_matches.is_none()
+                    && self.count_only.is_none()),
+            "context, before_context, after_context, ignore_case, fixed_strings, invert_match, max_matches, and count_only require grep"
+        );
+        ensure!(self.max_matches != Some(0), "max_matches must be positive");
+        Ok(())
+    }
+
+    fn count_only(&self) -> bool {
+        self.count_only.unwrap_or(false)
+    }
+
+    fn options(&self, start_line: usize) -> nikyu_core::GrepOptions {
+        nikyu_core::GrepOptions {
+            ignore_case: self.ignore_case.unwrap_or(false),
+            fixed_strings: self.fixed_strings.unwrap_or(false),
+            invert_match: self.invert_match.unwrap_or(false),
+            context: self.context.unwrap_or(0),
+            before_context: self.before_context.unwrap_or(0),
+            after_context: self.after_context.unwrap_or(0),
+            max_matches: self.max_matches,
+            count_only: self.count_only(),
+            start_line,
+            max_bytes: MAX_RESULT,
+        }
+    }
+}
+
+fn grep_text(result: nikyu_core::GrepOutput, count_only: bool) -> String {
+    if count_only {
+        format!("{}\n", result.matches)
+    } else if result.matches == 0 {
+        "[nikyu: no matching lines]".to_owned()
+    } else {
+        result.text
+    }
+}
+
+fn resolve_file_path(ctx: &Context, root: &Path, requested: &Path) -> Result<PathBuf> {
+    let path = root
+        .join(requested)
+        .canonicalize()
+        .context("file is not accessible")?;
+    ensure!(
+        path.starts_with(root),
+        "file is outside the configured MCP root"
+    );
+    let relative = path.strip_prefix(root)?;
+    ensure!(
+        !relative
+            .components()
+            .any(|c| c.as_os_str() == ".git" || c.as_os_str() == ".nikyu"),
+        "internal repository/store files are not exposed"
+    );
+    if let Ok(store) = ctx.store.canonicalize() {
+        ensure!(!path.starts_with(store), "store files are not exposed");
+    }
+    ensure!(fs::metadata(&path)?.is_file(), "path is not a regular file");
+    Ok(path)
+}
+
+fn read_file_slice(
+    path: &Path,
+    selection: &LineSelection,
+    format: Format,
+    max_tokens: Option<usize>,
+) -> Result<(String, usize)> {
+    Ok(match *selection {
+        LineSelection::Head(count) => {
+            let slice = nikyu_store::head_reader(File::open(path)?, count, MAX_RESULT)
+                .context("file must be UTF-8")?;
+            (slice.text, slice.start_line)
+        }
+        LineSelection::Tail(count) => {
+            let slice = nikyu_store::tail_reader(File::open(path)?, count, MAX_RESULT)
+                .context("file must be UTF-8")?;
+            (slice.text, slice.start_line)
+        }
+        LineSelection::Range(start, end) => {
+            let slice = nikyu_store::range_reader(
+                BufReader::new(File::open(path)?),
+                start,
+                end,
+                MAX_RESULT,
             )?;
-            ensure!(
-                args.grep.is_some()
-                    || (args.context.is_none()
-                        && args.before_context.is_none()
-                        && args.after_context.is_none()
-                        && args.ignore_case.is_none()
-                        && args.fixed_strings.is_none()
-                        && args.invert_match.is_none()
-                        && args.max_matches.is_none()
-                        && args.count_only.is_none()),
-                "context, before_context, after_context, ignore_case, fixed_strings, invert_match, max_matches, and count_only require grep"
-            );
-            ensure!(args.max_matches != Some(0), "max_matches must be positive");
-            if args.grep.is_some() {
-                ensure!(
-                    args.format == Format::Raw && args.keep.is_empty() && args.max_tokens.is_none(),
-                    "grep cannot be combined with format, keep, or max_tokens"
-                );
-            }
-            let path = root
-                .join(&args.path)
-                .canonicalize()
-                .context("file is not accessible")?;
-            ensure!(
-                path.starts_with(root),
-                "file is outside the configured MCP root"
-            );
-            let relative = path.strip_prefix(root)?;
-            ensure!(
-                !relative
-                    .components()
-                    .any(|c| c.as_os_str() == ".git" || c.as_os_str() == ".nikyu"),
-                "internal repository/store files are not exposed"
-            );
-            if let Ok(store) = ctx.store.canonicalize() {
-                ensure!(!path.starts_with(store), "store files are not exposed");
-            }
-            ensure!(fs::metadata(&path)?.is_file(), "path is not a regular file");
-            if let Some(pattern) = args.grep.as_deref()
-                && matches!(selection, LineSelection::All)
-            {
-                let count_only = args.count_only.unwrap_or(false);
-                let result = nikyu_core::grep_reader(
-                    BufReader::new(File::open(&path)?),
-                    pattern,
-                    nikyu_core::GrepOptions {
-                        ignore_case: args.ignore_case.unwrap_or(false),
-                        fixed_strings: args.fixed_strings.unwrap_or(false),
-                        invert_match: args.invert_match.unwrap_or(false),
-                        context: args.context.unwrap_or(0),
-                        before_context: args.before_context.unwrap_or(0),
-                        after_context: args.after_context.unwrap_or(0),
-                        max_matches: args.max_matches,
-                        count_only,
-                        start_line: 1,
-                        max_bytes: MAX_RESULT,
-                    },
-                )?;
-                return Ok(if count_only {
-                    format!("{}\n", result.matches)
-                } else if result.matches == 0 {
-                    "[nikyu: no matching lines]".to_owned()
-                } else {
-                    result.text
-                });
-            }
-            let (text, start_line) = match selection {
-                LineSelection::Head(count) => {
-                    let slice = nikyu_store::head_reader(File::open(&path)?, count, MAX_RESULT)
-                        .context("file must be UTF-8")?;
-                    (slice.text, slice.start_line)
-                }
-                LineSelection::Tail(count) => {
-                    let slice = nikyu_store::tail_reader(File::open(&path)?, count, MAX_RESULT)
-                        .context("file must be UTF-8")?;
-                    (slice.text, slice.start_line)
-                }
-                LineSelection::Range(start, end) => {
-                    let slice = nikyu_store::range_reader(
-                        BufReader::new(File::open(&path)?),
-                        start,
-                        end,
-                        MAX_RESULT,
-                    )?;
-                    (slice.text, slice.start_line)
-                }
-                LineSelection::All => {
-                    let limit = if args.format == Format::Raw && args.max_tokens.is_none() {
-                        MAX_RESULT
-                    } else {
-                        MAX_INPUT
-                    };
-                    let slice =
-                        nikyu_store::bounded_reader(BufReader::new(File::open(&path)?), limit)
-                            .context("file must be UTF-8")?;
-                    if slice.truncated {
-                        if limit == MAX_RESULT {
-                            bail!("result exceeds 128 KiB; request a smaller line range");
-                        }
-                        bail!("input exceeds {} MiB limit", MAX_INPUT / (1024 * 1024));
-                    }
-                    (slice.text, 1)
-                }
+            (slice.text, slice.start_line)
+        }
+        LineSelection::All => {
+            let limit = if format == Format::Raw && max_tokens.is_none() {
+                MAX_RESULT
+            } else {
+                MAX_INPUT
             };
-            if let Some(pattern) = args.grep.as_deref() {
-                let count_only = args.count_only.unwrap_or(false);
-                let result = nikyu_core::grep(
-                    &text,
-                    pattern,
-                    nikyu_core::GrepOptions {
-                        ignore_case: args.ignore_case.unwrap_or(false),
-                        fixed_strings: args.fixed_strings.unwrap_or(false),
-                        invert_match: args.invert_match.unwrap_or(false),
-                        context: args.context.unwrap_or(0),
-                        before_context: args.before_context.unwrap_or(0),
-                        after_context: args.after_context.unwrap_or(0),
-                        max_matches: args.max_matches,
-                        count_only,
-                        start_line,
-                        max_bytes: MAX_RESULT,
-                    },
-                )?;
-                if count_only {
-                    format!("{}\n", result.matches)
-                } else if result.matches == 0 {
-                    "[nikyu: no matching lines]".to_owned()
-                } else {
-                    result.text
+            let slice = nikyu_store::bounded_reader(BufReader::new(File::open(path)?), limit)
+                .context("file must be UTF-8")?;
+            if slice.truncated {
+                if limit == MAX_RESULT {
+                    bail!("result exceeds 128 KiB; request a smaller line range");
                 }
-            } else {
-                ctx.compact_limited(
-                    &text,
-                    args.format,
-                    &Policy {
-                        keep: args.keep,
-                        max_tokens: args.max_tokens,
-                        // A partial slice is not the whole output: a summary would speak
-                        // for the whole run (for example "cargo test: all passed").
-                        no_summary: !matches!(selection, LineSelection::All),
-                        ..Policy::default()
-                    },
-                    MAX_RESULT,
-                )
-                .map_err(|e| explain_busy(e, "file not compacted; retry the tool call"))?
-                .content
+                bail!("input exceeds {} MiB limit", MAX_INPUT / (1024 * 1024));
             }
+            (slice.text, 1)
         }
-        "nikyu_read" => {
-            let args: ReadArgs = serde_json::from_value(args)?;
-            let selection = parse_selection(
-                args.start_line,
-                args.end_line,
-                args.head_lines,
-                args.tail_lines,
-            )?;
-            ensure!(
-                args.grep.is_some()
-                    || (args.context.is_none()
-                        && args.before_context.is_none()
-                        && args.after_context.is_none()
-                        && args.ignore_case.is_none()
-                        && args.fixed_strings.is_none()
-                        && args.invert_match.is_none()
-                        && args.max_matches.is_none()
-                        && args.count_only.is_none()),
-                "context, before_context, after_context, ignore_case, fixed_strings, invert_match, max_matches, and count_only require grep"
-            );
-            ensure!(args.max_matches != Some(0), "max_matches must be positive");
-            if let Some(pattern) = args.grep.as_deref()
-                && matches!(selection, LineSelection::All)
-            {
-                let count_only = args.count_only.unwrap_or(false);
-                let result = ctx
-                    .open_store()?
-                    .grep(
-                        &args.handle,
-                        pattern,
-                        nikyu_core::GrepOptions {
-                            ignore_case: args.ignore_case.unwrap_or(false),
-                            fixed_strings: args.fixed_strings.unwrap_or(false),
-                            invert_match: args.invert_match.unwrap_or(false),
-                            context: args.context.unwrap_or(0),
-                            before_context: args.before_context.unwrap_or(0),
-                            after_context: args.after_context.unwrap_or(0),
-                            max_matches: args.max_matches,
-                            count_only,
-                            start_line: 1,
-                            max_bytes: MAX_RESULT,
-                        },
-                    )
-                    .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                return Ok(if count_only {
-                    format!("{}\n", result.matches)
-                } else if result.matches == 0 {
-                    "[nikyu: no matching lines]".to_owned()
-                } else {
-                    result.text
-                });
-            }
-            let (text, start_line) = match selection {
-                LineSelection::Head(count) => {
-                    let slice = ctx
-                        .open_store()?
-                        .read_head(&args.handle, count, MAX_RESULT)
-                        .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                    (slice.text, slice.start_line)
-                }
-                LineSelection::Tail(count) => {
-                    let slice = ctx
-                        .open_store()?
-                        .read_tail(&args.handle, count, MAX_RESULT)
-                        .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                    (slice.text, slice.start_line)
-                }
-                LineSelection::Range(start, end) => {
-                    let slice = ctx
-                        .open_store()?
-                        .read_range(&args.handle, start, end, MAX_RESULT)
-                        .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                    (slice.text, slice.start_line)
-                }
-                LineSelection::All => {
-                    let slice = ctx
-                        .open_store()?
-                        .read_bounded(&args.handle, MAX_RESULT)
-                        .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
-                    ensure!(
-                        !slice.truncated,
-                        "result exceeds 128 KiB; request a smaller line range"
-                    );
-                    (slice.text, 1)
-                }
-            };
-            if let Some(pattern) = args.grep.as_deref() {
-                let count_only = args.count_only.unwrap_or(false);
-                let result = nikyu_core::grep(
-                    &text,
-                    pattern,
-                    nikyu_core::GrepOptions {
-                        ignore_case: args.ignore_case.unwrap_or(false),
-                        fixed_strings: args.fixed_strings.unwrap_or(false),
-                        invert_match: args.invert_match.unwrap_or(false),
-                        context: args.context.unwrap_or(0),
-                        before_context: args.before_context.unwrap_or(0),
-                        after_context: args.after_context.unwrap_or(0),
-                        max_matches: args.max_matches,
-                        count_only,
-                        start_line,
-                        max_bytes: MAX_RESULT,
-                    },
-                )?;
-                if count_only {
-                    format!("{}\n", result.matches)
-                } else if result.matches == 0 {
-                    "[nikyu: no matching lines]".to_owned()
-                } else {
-                    result.text
-                }
-            } else {
-                text
-            }
-        }
-        "nikyu_info" => {
-            let args: InfoArgs = serde_json::from_value(args)?;
-            if args.all_sessions.unwrap_or(false) {
-                let info = ctx.open_store()?.info_all_sessions(&args.handle)?;
-                serde_json::to_string(&info)?
-            } else {
-                let info = ctx
-                    .open_store()?
-                    .info(&args.handle)
-                    .map_err(|e| explain_busy(e, "info unavailable; retry the tool call"))?;
-                serde_json::to_string(&info)?
-            }
-        }
-        "nikyu_list" => {
-            let args: ListArgs = serde_json::from_value(args)?;
-            let limit = args.limit.unwrap_or(20);
-            if args.all_sessions.unwrap_or(false) {
-                let list =
-                    ctx.open_store()?
-                        .list_all_sessions(&nikyu_store::AllSessionsListOptions {
-                            format: args.format,
-                            include_expired: args.include_expired.unwrap_or(false),
-                            limit: Some(limit),
-                        })?;
-                serde_json::to_string(&list)?
-            } else {
-                let mut entries = ctx
-                    .open_store()?
-                    .list_with(&nikyu_store::ListOptions {
-                        format: args.format,
-                        include_expired: args.include_expired.unwrap_or(false),
-                    })
-                    .map_err(|e| explain_busy(e, "list unavailable; retry the tool call"))?;
-                if limit > 0 && entries.len() > limit {
-                    entries.truncate(limit);
-                }
-                serde_json::to_string(&entries)?
-            }
-        }
-        "nikyu_stats" => {
-            let args: StatsArgs = serde_json::from_value(args)?;
-            let store = ctx.open_store()?;
-            if args.all_sessions.unwrap_or(false) {
-                let detailed = store
-                    .stats_all_sessions_detailed()
-                    .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
-                if args.by_format.unwrap_or(false) {
-                    serde_json::to_string(&detailed)?
-                } else {
-                    let summary = nikyu_store::AllSessionsStats {
-                        sessions_scanned: detailed.sessions_scanned,
-                        stats: detailed.stats,
-                    };
-                    serde_json::to_string(&summary)?
-                }
-            } else {
-                let detailed = store
-                    .stats_detailed()
-                    .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
-                if args.by_format.unwrap_or(false) {
-                    serde_json::to_string(&detailed)?
-                } else {
-                    serde_json::to_string(&detailed.stats)?
-                }
-            }
-        }
-        "nikyu_verify" => {
-            let args: VerifyArgs = serde_json::from_value(args)?;
-            if args.all_sessions.unwrap_or(false) {
-                let report = ctx.open_store()?.verify_all_sessions()?;
-                serde_json::to_string(&report)?
-            } else {
-                let report = ctx.open_store()?.verify().map_err(|e| {
-                    explain_busy(e, "store verification unavailable; retry the tool call")
-                })?;
-                serde_json::to_string(&report)?
-            }
-        }
-        "nikyu_prune" => {
-            let args: PruneArgs = serde_json::from_value(args)?;
-            let dry_run = args.dry_run.unwrap_or(false);
-            let all_sessions = args.all_sessions.unwrap_or(false);
-            let store = ctx.open_store()?;
-            if all_sessions {
-                let report = if dry_run {
-                    store.prune_all_sessions_dry_run().map_err(|e| {
-                        explain_busy(e, "prune preview unavailable; retry the tool call")
-                    })?
-                } else {
-                    store
-                        .prune_all_sessions()
-                        .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
-                };
-                serde_json::to_string(&report)?
-            } else {
-                let report = if dry_run {
-                    store.prune_dry_run().map_err(|e| {
-                        explain_busy(e, "prune preview unavailable; retry the tool call")
-                    })?
-                } else {
-                    store
-                        .prune_report()
-                        .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
-                };
-                serde_json::to_string(&report)?
-            }
-        }
-        "nikyu_doctor" => {
-            let _args: DoctorArgs = serde_json::from_value(args)?;
-            let stats = ctx
-                .open_store()?
-                .stats()
-                .map_err(|e| explain_busy(e, "store check incomplete; retry the tool call"))?;
-            serde_json::to_string(&json!({
-                "version": env!("CARGO_PKG_VERSION"),
-                "transform_version": TRANSFORM_VERSION,
-                "store": ctx.store,
-                "store_ok": true,
-                "session": ctx.session,
-                "tokenizer": ctx.tokenizer,
-                "count_kind": ctx.tokenizer.count_kind(),
-                "formats": Format::all_names(),
-                "ttl_seconds": ctx.ttl,
-                "quota_bytes": ctx.quota,
-                "records": stats.records,
-                "network": false,
-                "telemetry": false,
-            }))?
-        }
-        "nikyu_count" => {
-            let args: CountArgs = serde_json::from_value(args)?;
-            ensure!(args.text.len() <= MAX_MESSAGE, "text exceeds 1 MiB limit");
-            let tokens = Tokenizer::O200kBase.count(&args.text);
-            let bytes = args.text.len();
-            let lines = args.text.split_inclusive('\n').count();
-            serde_json::to_string(&json!({
-                "tokens": tokens,
-                "bytes": bytes,
-                "lines": lines,
-                "encoding": "o200k_base",
-            }))?
-        }
-        "nikyu_sessions" => {
-            let _args: SessionsArgs = serde_json::from_value(args)?;
-            let sessions = ctx.open_store()?.list_sessions()?;
-            serde_json::to_string(&sessions)?
-        }
-        "nikyu_delete_session" => {
-            let args: DeleteSessionArgs = serde_json::from_value(args)?;
-            ensure!(!args.session_id.is_empty(), "session_id must not be empty");
-            let report = ctx
-                .open_store()?
-                .delete_session(&args.session_id)
-                .map_err(|e| {
-                    explain_busy(e, "session deletion unavailable; retry the tool call")
-                })?;
-            serde_json::to_string(&report)?
-        }
-        "nikyu_delete" => {
-            let args: DeleteArgs = serde_json::from_value(args)?;
-            ensure!(!args.handle.is_empty(), "handle must not be empty");
-            let report = ctx
-                .open_store()?
-                .delete(&args.handle)
-                .map_err(|e| explain_busy(e, "delete unavailable; retry the tool call"))?;
-            serde_json::to_string(&report)?
-        }
-        "nikyu_export" => {
-            let args: ExportArgs = serde_json::from_value(args)?;
-            ensure!(!args.handle.is_empty(), "handle must not be empty");
-            let dest = resolve_export_destination(ctx, root, &args.path, args.overwrite)?;
-            let store = ctx.open_store()?;
-            let bytes = crate::write_output_atomically(&dest, args.overwrite, |file| {
-                store
-                    .export_to_writer(&args.handle, file)
-                    .map_err(|e| explain_busy(e, "export incomplete; retry the tool call"))
-            })?;
-            serde_json::to_string(&json!({
-                "handle": args.handle,
-                "path": dest.display().to_string(),
-                "bytes": bytes,
-            }))?
-        }
-        _ => bail!("unknown tool"),
-    };
+    })
+}
+
+fn ensure_result_size(text: String) -> Result<String> {
     ensure!(
         text.len() <= MAX_RESULT,
         "result exceeds 128 KiB; request a smaller line range"
     );
     Ok(text)
+}
+
+fn tool_file(ctx: &Context, root: &Path, args: Value) -> Result<String> {
+    let args: FileArgs = serde_json::from_value(args)?;
+    ensure!(args.max_tokens != Some(0), "max_tokens must be positive");
+    let selection = parse_selection(
+        args.start_line,
+        args.end_line,
+        args.head_lines,
+        args.tail_lines,
+    )?;
+    let flags = GrepFlags {
+        context: args.context,
+        before_context: args.before_context,
+        after_context: args.after_context,
+        ignore_case: args.ignore_case,
+        fixed_strings: args.fixed_strings,
+        invert_match: args.invert_match,
+        max_matches: args.max_matches,
+        count_only: args.count_only,
+    };
+    flags.validate(args.grep.is_some())?;
+    if args.grep.is_some() {
+        ensure!(
+            args.format == Format::Raw && args.keep.is_empty() && args.max_tokens.is_none(),
+            "grep cannot be combined with format, keep, or max_tokens"
+        );
+    }
+    let path = resolve_file_path(ctx, root, &args.path)?;
+    if let Some(pattern) = args.grep.as_deref()
+        && matches!(selection, LineSelection::All)
+    {
+        let result = nikyu_core::grep_reader(
+            BufReader::new(File::open(&path)?),
+            pattern,
+            flags.options(1),
+        )?;
+        return Ok(grep_text(result, flags.count_only()));
+    }
+    let (text, start_line) = read_file_slice(&path, &selection, args.format, args.max_tokens)?;
+    let text = if let Some(pattern) = args.grep.as_deref() {
+        let result = nikyu_core::grep(&text, pattern, flags.options(start_line))?;
+        grep_text(result, flags.count_only())
+    } else {
+        ctx.compact_limited(
+            &text,
+            args.format,
+            &Policy {
+                keep: args.keep,
+                max_tokens: args.max_tokens,
+                // A partial slice is not the whole output: a summary would speak
+                // for the whole run (for example "cargo test: all passed").
+                no_summary: !matches!(selection, LineSelection::All),
+                ..Policy::default()
+            },
+            MAX_RESULT,
+        )
+        .map_err(|e| explain_busy(e, "file not compacted; retry the tool call"))?
+        .content
+    };
+    ensure_result_size(text)
+}
+
+fn read_source_slice(
+    ctx: &Context,
+    handle: &str,
+    selection: &LineSelection,
+) -> Result<(String, usize)> {
+    Ok(match *selection {
+        LineSelection::Head(count) => {
+            let slice = ctx
+                .open_store()?
+                .read_head(handle, count, MAX_RESULT)
+                .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
+            (slice.text, slice.start_line)
+        }
+        LineSelection::Tail(count) => {
+            let slice = ctx
+                .open_store()?
+                .read_tail(handle, count, MAX_RESULT)
+                .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
+            (slice.text, slice.start_line)
+        }
+        LineSelection::Range(start, end) => {
+            let slice = ctx
+                .open_store()?
+                .read_range(handle, start, end, MAX_RESULT)
+                .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
+            (slice.text, slice.start_line)
+        }
+        LineSelection::All => {
+            let slice = ctx
+                .open_store()?
+                .read_bounded(handle, MAX_RESULT)
+                .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
+            ensure!(
+                !slice.truncated,
+                "result exceeds 128 KiB; request a smaller line range"
+            );
+            (slice.text, 1)
+        }
+    })
+}
+
+fn tool_read(ctx: &Context, args: Value) -> Result<String> {
+    let args: ReadArgs = serde_json::from_value(args)?;
+    let selection = parse_selection(
+        args.start_line,
+        args.end_line,
+        args.head_lines,
+        args.tail_lines,
+    )?;
+    let flags = GrepFlags {
+        context: args.context,
+        before_context: args.before_context,
+        after_context: args.after_context,
+        ignore_case: args.ignore_case,
+        fixed_strings: args.fixed_strings,
+        invert_match: args.invert_match,
+        max_matches: args.max_matches,
+        count_only: args.count_only,
+    };
+    flags.validate(args.grep.is_some())?;
+    if let Some(pattern) = args.grep.as_deref()
+        && matches!(selection, LineSelection::All)
+    {
+        let result = ctx
+            .open_store()?
+            .grep(&args.handle, pattern, flags.options(1))
+            .map_err(|e| explain_busy(e, "original not read; retry the tool call"))?;
+        return Ok(grep_text(result, flags.count_only()));
+    }
+    let (text, start_line) = read_source_slice(ctx, &args.handle, &selection)?;
+    let text = if let Some(pattern) = args.grep.as_deref() {
+        let result = nikyu_core::grep(&text, pattern, flags.options(start_line))?;
+        grep_text(result, flags.count_only())
+    } else {
+        text
+    };
+    ensure_result_size(text)
+}
+
+fn tool_info(ctx: &Context, args: Value) -> Result<String> {
+    let args: InfoArgs = serde_json::from_value(args)?;
+    if args.all_sessions.unwrap_or(false) {
+        let info = ctx.open_store()?.info_all_sessions(&args.handle)?;
+        Ok(serde_json::to_string(&info)?)
+    } else {
+        let info = ctx
+            .open_store()?
+            .info(&args.handle)
+            .map_err(|e| explain_busy(e, "info unavailable; retry the tool call"))?;
+        Ok(serde_json::to_string(&info)?)
+    }
+}
+
+fn tool_list(ctx: &Context, args: Value) -> Result<String> {
+    let args: ListArgs = serde_json::from_value(args)?;
+    let limit = args.limit.unwrap_or(20);
+    if args.all_sessions.unwrap_or(false) {
+        let list = ctx
+            .open_store()?
+            .list_all_sessions(&nikyu_store::AllSessionsListOptions {
+                format: args.format,
+                include_expired: args.include_expired.unwrap_or(false),
+                limit: Some(limit),
+            })?;
+        Ok(serde_json::to_string(&list)?)
+    } else {
+        let mut entries = ctx
+            .open_store()?
+            .list_with(&nikyu_store::ListOptions {
+                format: args.format,
+                include_expired: args.include_expired.unwrap_or(false),
+            })
+            .map_err(|e| explain_busy(e, "list unavailable; retry the tool call"))?;
+        if limit > 0 && entries.len() > limit {
+            entries.truncate(limit);
+        }
+        Ok(serde_json::to_string(&entries)?)
+    }
+}
+
+fn tool_stats(ctx: &Context, args: Value) -> Result<String> {
+    let args: StatsArgs = serde_json::from_value(args)?;
+    let store = ctx.open_store()?;
+    if args.all_sessions.unwrap_or(false) {
+        let detailed = store
+            .stats_all_sessions_detailed()
+            .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
+        if args.by_format.unwrap_or(false) {
+            Ok(serde_json::to_string(&detailed)?)
+        } else {
+            let summary = nikyu_store::AllSessionsStats {
+                sessions_scanned: detailed.sessions_scanned,
+                stats: detailed.stats,
+            };
+            Ok(serde_json::to_string(&summary)?)
+        }
+    } else {
+        let detailed = store
+            .stats_detailed()
+            .map_err(|e| explain_busy(e, "stats unavailable; retry the tool call"))?;
+        if args.by_format.unwrap_or(false) {
+            Ok(serde_json::to_string(&detailed)?)
+        } else {
+            Ok(serde_json::to_string(&detailed.stats)?)
+        }
+    }
+}
+
+fn tool_verify(ctx: &Context, args: Value) -> Result<String> {
+    let args: VerifyArgs = serde_json::from_value(args)?;
+    if args.all_sessions.unwrap_or(false) {
+        let report = ctx.open_store()?.verify_all_sessions()?;
+        Ok(serde_json::to_string(&report)?)
+    } else {
+        let report = ctx
+            .open_store()?
+            .verify()
+            .map_err(|e| explain_busy(e, "store verification unavailable; retry the tool call"))?;
+        Ok(serde_json::to_string(&report)?)
+    }
+}
+
+fn tool_prune(ctx: &Context, args: Value) -> Result<String> {
+    let args: PruneArgs = serde_json::from_value(args)?;
+    let dry_run = args.dry_run.unwrap_or(false);
+    let all_sessions = args.all_sessions.unwrap_or(false);
+    let store = ctx.open_store()?;
+    if all_sessions {
+        let report = if dry_run {
+            store
+                .prune_all_sessions_dry_run()
+                .map_err(|e| explain_busy(e, "prune preview unavailable; retry the tool call"))?
+        } else {
+            store
+                .prune_all_sessions()
+                .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
+        };
+        Ok(serde_json::to_string(&report)?)
+    } else {
+        let report = if dry_run {
+            store
+                .prune_dry_run()
+                .map_err(|e| explain_busy(e, "prune preview unavailable; retry the tool call"))?
+        } else {
+            store
+                .prune_report()
+                .map_err(|e| explain_busy(e, "nothing pruned; retry the tool call"))?
+        };
+        Ok(serde_json::to_string(&report)?)
+    }
+}
+
+fn tool_doctor(ctx: &Context, args: Value) -> Result<String> {
+    let _args: DoctorArgs = serde_json::from_value(args)?;
+    let stats = ctx
+        .open_store()?
+        .stats()
+        .map_err(|e| explain_busy(e, "store check incomplete; retry the tool call"))?;
+    Ok(serde_json::to_string(&json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "transform_version": TRANSFORM_VERSION,
+        "store": ctx.store,
+        "store_ok": true,
+        "session": ctx.session,
+        "tokenizer": ctx.tokenizer,
+        "count_kind": ctx.tokenizer.count_kind(),
+        "formats": Format::all_names(),
+        "ttl_seconds": ctx.ttl,
+        "quota_bytes": ctx.quota,
+        "records": stats.records,
+        "network": false,
+        "telemetry": false,
+    }))?)
+}
+
+fn tool_count(args: Value) -> Result<String> {
+    let args: CountArgs = serde_json::from_value(args)?;
+    ensure!(args.text.len() <= MAX_MESSAGE, "text exceeds 1 MiB limit");
+    let tokens = Tokenizer::O200kBase.count(&args.text);
+    let bytes = args.text.len();
+    let lines = args.text.split_inclusive('\n').count();
+    Ok(serde_json::to_string(&json!({
+        "tokens": tokens,
+        "bytes": bytes,
+        "lines": lines,
+        "encoding": "o200k_base",
+    }))?)
+}
+
+fn tool_sessions(ctx: &Context, args: Value) -> Result<String> {
+    let _args: SessionsArgs = serde_json::from_value(args)?;
+    let sessions = ctx.open_store()?.list_sessions()?;
+    Ok(serde_json::to_string(&sessions)?)
+}
+
+fn tool_delete_session(ctx: &Context, args: Value) -> Result<String> {
+    let args: DeleteSessionArgs = serde_json::from_value(args)?;
+    ensure!(!args.session_id.is_empty(), "session_id must not be empty");
+    let report = ctx
+        .open_store()?
+        .delete_session(&args.session_id)
+        .map_err(|e| explain_busy(e, "session deletion unavailable; retry the tool call"))?;
+    Ok(serde_json::to_string(&report)?)
+}
+
+fn tool_delete(ctx: &Context, args: Value) -> Result<String> {
+    let args: DeleteArgs = serde_json::from_value(args)?;
+    ensure!(!args.handle.is_empty(), "handle must not be empty");
+    let report = ctx
+        .open_store()?
+        .delete(&args.handle)
+        .map_err(|e| explain_busy(e, "delete unavailable; retry the tool call"))?;
+    Ok(serde_json::to_string(&report)?)
+}
+
+fn tool_export(ctx: &Context, root: &Path, args: Value) -> Result<String> {
+    let args: ExportArgs = serde_json::from_value(args)?;
+    ensure!(!args.handle.is_empty(), "handle must not be empty");
+    let dest = resolve_export_destination(ctx, root, &args.path, args.overwrite)?;
+    let store = ctx.open_store()?;
+    let bytes = crate::write_output_atomically(&dest, args.overwrite, |file| {
+        store
+            .export_to_writer(&args.handle, file)
+            .map_err(|e| explain_busy(e, "export incomplete; retry the tool call"))
+    })?;
+    Ok(serde_json::to_string(&json!({
+        "handle": args.handle,
+        "path": dest.display().to_string(),
+        "bytes": bytes,
+    }))?)
+}
+
+fn call(ctx: &Context, root: &Path, name: &str, args: Value) -> Result<String> {
+    let text = match name {
+        "nikyu_file" => return tool_file(ctx, root, args),
+        "nikyu_read" => return tool_read(ctx, args),
+        "nikyu_info" => tool_info(ctx, args)?,
+        "nikyu_list" => tool_list(ctx, args)?,
+        "nikyu_stats" => tool_stats(ctx, args)?,
+        "nikyu_verify" => tool_verify(ctx, args)?,
+        "nikyu_prune" => tool_prune(ctx, args)?,
+        "nikyu_doctor" => tool_doctor(ctx, args)?,
+        "nikyu_count" => tool_count(args)?,
+        "nikyu_sessions" => tool_sessions(ctx, args)?,
+        "nikyu_delete_session" => tool_delete_session(ctx, args)?,
+        "nikyu_delete" => tool_delete(ctx, args)?,
+        "nikyu_export" => tool_export(ctx, root, args)?,
+        _ => bail!("unknown tool"),
+    };
+    ensure_result_size(text)
 }
 
 fn resolve_export_destination(
